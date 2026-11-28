@@ -900,7 +900,12 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * colour mix thinned, with the alpha test (inside ps) left as the title's:
  * a pool that test keeps still has every pixel. Where the bent spot is
  * nearer than the surface (something above the water, in the copy) the
- * bed is read unbent. Receiver passes (tnear.x) return ps's depth as is.
+ * bed is read unbent. The thickness is measured where the bed is read
+ * (the bent spot, else the pixel's own): measured at the pixel's own spot
+ * while the bed came from the bent one, anything under the surface (a
+ * swimmer's legs, a fish) showed twice, bent in colour and as a clear
+ * hole of its own shape unbent (2026-11-28). Receiver passes (tnear.x)
+ * return ps's depth as is.
  *
  * K_FLUID (a coloured fluid: sewage, juice, slime, pools; WATER_W_FLUID):
  * the title's combiner run with the bed set to black and to white gives
@@ -974,8 +979,9 @@ HOSTFX_VIEW_HLSL
 "  float4 gu = gc;\n"
 "#endif\n"
 "  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
-"  float zb = w_dist((i.p.xy - wr.xy) * wt.z);\n"
-"  bool leak = w_dist(ub * wt.xy) < zs;\n"
+"  float zu = w_dist(ub * wt.xy);\n"
+"  bool leak = zu < zs;\n"
+"  float zb = leak ? w_dist((i.p.xy - wr.xy) * wt.z) : zu;\n"
 "  float4 bent = T[W_CS], bed = bent;\n"
 "  if (leak) {\n"
 "    bed = w_texel(W_CS, un, gu);\n"
@@ -1023,9 +1029,10 @@ HOSTFX_VIEW_HLSL
 "                       bmat[W_CS].y * du + bmat[W_CS].w * dv);\n"
 "  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
 "  float2 tp = (i.p.xy - wr.xy) * wt.z;\n"
-"  float zb = w_dist(tp);\n"
 "  float2 ub = (c.xy + bend) * tscale[W_CS].xy;\n"
-"  bool leak = w_dist(ub * wt.xy) < zs;\n"
+"  float zu = w_dist(ub * wt.xy);\n"
+"  bool leak = zu < zs;\n"
+"  float zb = leak ? w_dist(tp) : zu;\n"
 "  float4 bed = w_texel(W_CS, leak ? c.xy : c.xy + bend, gc);\n"
 "  if (m == 7) bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
 "  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
