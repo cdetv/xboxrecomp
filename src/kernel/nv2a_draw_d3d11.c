@@ -524,6 +524,8 @@ static struct {
     uint32_t water_passes, water_pass_nocopy;   /* NV_HOST_FX_WATER_PASS */
     uint32_t water_batches[4];          /* by kind; [0] other batches in it */
     uint32_t water_masked;              /* drawn tinted (NV_HOST_WATER_MASK) */
+    uint32_t water_drawn, water_waits;  /* clear by s_hlsl_water; its shader
+                                         * not ready yet (drawn as the title's) */
     uint32_t zeta_reads, zeta_unhandled;
     uint32_t stale_reads, rtt_old, rtt_twin;
     uint32_t evictions, evicted_reads;
@@ -638,12 +640,13 @@ static void ct_report(void)
  * reported with the [GPU] lines as [GPUTIME]. For frames the graphics card
  * makes slow: a big render size, see which draws fill the most. */
 enum { GT_OPAQUE, GT_BLEND, GT_COPY, GT_ZCOPY, GT_CLEAR, GT_DOF, GT_AO,
-       GT_MBLUR, GT_POST, GT_OVERLAY, GT_MOVIE, GT_WATER, GT_N };
+       GT_MBLUR, GT_POST, GT_OVERLAY, GT_MOVIE, GT_WATER, GT_WATERDRAW,
+       GT_N };
 static const char *const GT_NAME[GT_N] = {
     "opaque draws", "blended draws", "surface copies", "depth reads",
     "clears", "depth of field", "ambient occlusion", "motion blur",
     "frame to screen (filters)", "menus", "movie upscaling",
-    "water copies"
+    "water copies", "clear water draws"
 };
 #define GT_FRAMES 4
 #define GT_MARKS  4096
@@ -2111,10 +2114,18 @@ typedef struct {
  * (another name) is not marked and still goes. */
 #define PS_SPEC_MAX 2048                /* setups kept; past it, the one shader */
 #define PS_LIST_MAGIC 0x314B5350u       /* "PSK1" */
+/* Better water's setups (ps_spec_source_water) are listed in a file of their
+ * own, ps_water.bin: a header, then a PsKey and its water word each. Kept
+ * apart so ps_setups.bin keeps its layout (a build before them reads it
+ * as it was, and does not start it again) and is never asked to hold a
+ * record it cannot read. */
+#define PS_WLIST_MAGIC 0x31575350u      /* "PSW1" */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
                                          * (nv2a_vsh_lit_word; 0: ps) */
+    uint32_t water;                     /* better water's variant (K_WATER,
+                                         * ps_spec_source_water; 0: none) */
     uint64_t h;
     volatile LONG state;                /* PS_* */
     volatile LONG taken;                /* a worker has it (it can be queued
@@ -2230,14 +2241,52 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
     return src;
 }
 
-/* <cache folder>\ps_setups.bin, or 0 without a cache. */
-static int ps_list_path(char *path, size_t cap)
+/* Better water's variant of one setup: K_WATER ahead of the setup's source,
+ * then the entry ps_water (s_hlsl_water). Only water setups have it, so
+ * the plain source (and every cached shader's name) is untouched. */
+static char *ps_spec_source_water(const PsKey *k, uint32_t water)
+{
+    char *base = ps_spec_source(k), *src;
+    size_t bn, n;
+    int at;
+
+    if (!base)
+        return NULL;
+    bn = strlen(base);
+    n = bn + sizeof s_hlsl_water + 64;
+    if (!(src = (char *)malloc(n))) {
+        free(base);
+        return NULL;
+    }
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n", water);
+    memcpy(src + at, base, bn);
+    memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
+    free(base);
+    return src;
+}
+
+/* The source and entry of a table entry's shader. */
+static char *ps_entry_source(const PsKey *k, uint32_t lit, uint32_t water,
+                             const char **entry)
+{
+    *entry = water ? "ps_water" : lit ? "ps_lit" : "ps";
+    return water ? ps_spec_source_water(k, water) : ps_spec_source_lit(k, lit);
+}
+
+/* <cache folder>\<name> (ps_setups.bin, ps_water.bin), or 0 without a
+ * cache. */
+static int ps_cache_file(const char *name, char *path, size_t cap)
 {
     const char *dir = getenv("RECOMP_VSH_GPU_CACHE");
     if (!dir || !dir[0] || !strcmp(dir, "0") || strlen(dir) > MAX_PATH)
         return 0;
-    snprintf(path, cap, "%s\\ps_setups.bin", dir);
+    snprintf(path, cap, "%s\\%s", dir, name);
     return 1;
+}
+
+static int ps_list_path(char *path, size_t cap)
+{
+    return ps_cache_file("ps_setups.bin", path, cap);
 }
 
 /* A draw's setup got its shader: listed for the next run. Workers; one
@@ -2257,6 +2306,28 @@ static void ps_list_add(const PsKey *k)
             fwrite(hdr, sizeof hdr, 1, f);
         }
         fwrite(k, sizeof *k, 1, f);
+        fclose(f);
+    }
+    LeaveCriticalSection(&s_pss_fcs);
+}
+
+/* A water setup got its shader: listed in ps_water.bin (PS_WLIST_MAGIC). */
+static void ps_wlist_add(const PsKey *k, uint32_t water)
+{
+    char path[MAX_PATH + 32];
+    FILE *f;
+
+    if (!ps_cache_file("ps_water.bin", path, sizeof path))
+        return;
+    EnterCriticalSection(&s_pss_fcs);
+    if (!fopen_s(&f, path, "ab") && f) {
+        fseek(f, 0, SEEK_END);
+        if (ftell(f) == 0) {
+            uint32_t hdr[2] = { PS_WLIST_MAGIC, (uint32_t)sizeof *k + 4u };
+            fwrite(hdr, sizeof hdr, 1, f);
+        }
+        fwrite(k, sizeof *k, 1, f);
+        fwrite(&water, sizeof water, 1, f);
         fclose(f);
     }
     LeaveCriticalSection(&s_pss_fcs);
@@ -2318,10 +2389,13 @@ static DWORD WINAPI ps_spec_worker(LPVOID arg)
             continue;
         }
         QueryPerformanceCounter(&t0);
-        src = ps_spec_source_lit(&e->key, e->lit);
-        code = src ? compile_src_ex(src, e->lit ? "ps_lit" : "ps", "ps_4_0",
-                                    1, &loaded, pre ? s_pss_pre_flags : 0)
-                   : NULL;
+        {
+            const char *entry;
+            src = ps_entry_source(&e->key, e->lit, e->water, &entry);
+            code = src ? compile_src_ex(src, entry, "ps_4_0", 1, &loaded,
+                                        pre ? s_pss_pre_flags : 0)
+                       : NULL;
+        }
         free(src);
         if (code && FAILED(ID3D11Device_CreatePixelShader(s_dev,
                     ID3D10Blob_GetBufferPointer(code),
@@ -2346,9 +2420,14 @@ static DWORD WINAPI ps_spec_worker(LPVOID arg)
         InterlockedAdd64(&s_pss_us, us);
         InterlockedIncrement(e->ps ? (loaded ? &s_pss_loaded : &s_pss_compiled)
                                    : &s_pss_failed);
-        /* (A lit variant is not listed: the list holds setups only.) */
-        if (e->ps && !e->lit && !InterlockedExchange(&e->listed, 1))
-            ps_list_add(&e->key);
+        /* (A lit variant is not listed: the list holds setups only. A water
+         * variant goes in its own list.) */
+        if (e->ps && !e->lit && !InterlockedExchange(&e->listed, 1)) {
+            if (e->water)
+                ps_wlist_add(&e->key, e->water);
+            else
+                ps_list_add(&e->key);
+        }
         InterlockedExchange(&e->state, e->ps ? PS_READY : PS_FAILED);
         InterlockedDecrement(&s_pss_busy);
     }
@@ -2369,8 +2448,14 @@ static uint64_t ps_hash(const PsKey *key)
  * probe stops at the first PS_EMPTY). NULL: absent and not added (the
  * table stays half empty at most, so a probe always ends). Executor thread
  * only. */
-static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint64_t h, int add,
-                       int *fresh)
+static uint64_t ps_hash_of(const PsKey *key, uint32_t lit, uint32_t water)
+{
+    return ps_hash(key) ^ ((uint64_t)lit << 32)
+           ^ ((uint64_t)water * 0x9E3779B97F4A7C15ull);
+}
+
+static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint32_t water,
+                       uint64_t h, int add, int *fresh)
 {
     uint32_t i, at;
 
@@ -2380,6 +2465,7 @@ static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint64_t h, int add,
         if (s_pss[at].state == PS_EMPTY)
             break;
         if (s_pss[at].h == h && s_pss[at].lit == lit
+            && s_pss[at].water == water
             && !memcmp(&s_pss[at].key, key, sizeof *key))
             return &s_pss[at];
     }
@@ -2387,6 +2473,7 @@ static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint64_t h, int add,
         return NULL;
     s_pss[at].key = *key;
     s_pss[at].lit = lit;
+    s_pss[at].water = water;
     s_pss[at].h = h;
     s_pss_n++;
     *fresh = 1;
@@ -2403,7 +2490,78 @@ static void ps_queue(PsSpec *e)
     WakeConditionVariable(&s_pss_cv);
 }
 
-/* The list into the table, at the first draw (executor thread): queued to
+/* One listed setup (water: its water word, 0 a plain one) into the table:
+ * queued to be made ahead (pre: onto *t), or PS_IDLE; with touch (a
+ * pre-compile pass) its file marked used, counted in *kept. 1 added, 0 a
+ * repeat, -1 the table's half is full. */
+static int ps_list_entry(const PsKey *k, uint32_t water, int pre, int touch,
+                         uint32_t *t, uint32_t *kept)
+{
+    int fresh;
+    PsSpec *e = ps_find(k, 0, water, ps_hash_of(k, 0, water), 1, &fresh);
+
+    if (!e)
+        return -1;
+    if (!fresh)
+        return 0;
+    e->listed = 1;
+    s_pss_listed++;
+    if (touch) {
+        /* A pre-compile pass: its file counts as used (kept). */
+        char cso[MAX_PATH + 32];
+        const char *entry;
+        char *src = ps_entry_source(k, 0, water, &entry);
+        if (src && shader_path(src, entry, "ps_4_0", cso, sizeof cso)
+            && nv2a_vsh_gpu_cache_touch(cso))
+            (*kept)++;
+        free(src);
+    }
+    if (pre) {
+        e->state = PS_QUEUED;
+        s_pss_pq[(*t)++ % PS_SPEC_MAX] = (uint32_t)(e - s_pss);
+    } else {
+        e->state = PS_IDLE;
+    }
+    return 1;
+}
+
+/* ps_water.bin into the table (ps_list_entry); a file of another layout is
+ * started again. How many it added. */
+static uint32_t ps_wlist_load(int pre, int touch, uint32_t *t, uint32_t *kept)
+{
+    char path[MAX_PATH + 32];
+    uint32_t hdr[2], water, n = 0;
+    PsKey k;
+    FILE *f;
+
+    if (!ps_cache_file("ps_water.bin", path, sizeof path)
+        || fopen_s(&f, path, "rb") || !f)
+        return 0;
+    if (fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != PS_WLIST_MAGIC
+        || hdr[1] != sizeof k + 4u) {
+        fclose(f);
+        if (!fopen_s(&f, path, "wb") && f) {
+            hdr[0] = PS_WLIST_MAGIC;
+            hdr[1] = (uint32_t)sizeof k + 4u;
+            fwrite(hdr, sizeof hdr, 1, f);
+            fclose(f);
+        }
+        fprintf(stderr, "[GPU] d3d11: better water's setups list of another"
+                " layout: started again%c", 10);
+        return 0;
+    }
+    while (fread(&k, sizeof k, 1, f) == 1
+           && fread(&water, sizeof water, 1, f) == 1) {
+        int r = water ? ps_list_entry(&k, water, pre, touch, t, kept) : 0;
+        if (r < 0)
+            break;
+        n += r > 0;
+    }
+    fclose(f);
+    return n;
+}
+
+/* The lists into the table, at the first draw (executor thread): queued to
  * be made ahead, or PS_IDLE (made when drawn) without the preload. */
 static void ps_list_load(void)
 {
@@ -2411,8 +2569,8 @@ static void ps_list_load(void)
     const char *tv = getenv("RECOMP_SHADER_CACHE_TOUCH");
     int touch = tv && atoi(tv) != 0;
     int pre = !(pv && pv[0] == '0') && !touch;
-    char path[MAX_PATH + 32], cso[MAX_PATH + 32];
-    uint32_t hdr[2], t = s_pss_pqt, dup = 0, kept = 0;
+    char path[MAX_PATH + 32];
+    uint32_t hdr[2], t = s_pss_pqt, dup = 0, kept = 0, wn;
     PsKey k;
     FILE *f;
 
@@ -2440,34 +2598,16 @@ static void ps_list_load(void)
     }
     QueryPerformanceCounter(&s_pss_pre_t0);
     while (fread(&k, sizeof k, 1, f) == 1) {
-        int fresh;
-        PsSpec *e = ps_find(&k, 0, ps_hash(&k), 1, &fresh);
-        if (!e)
+        int r = ps_list_entry(&k, 0, pre, touch, &t, &kept);
+        if (r < 0)
             break;                      /* the table's half is full */
-        if (!fresh) {
-            dup++;                      /* two games appended it */
-            continue;
-        }
-        e->listed = 1;
-        s_pss_listed++;
-        if (touch) {
-            /* A pre-compile pass: its file counts as used (kept). */
-            char *src = ps_spec_source(&k);
-            if (src && shader_path(src, "ps", "ps_4_0", cso, sizeof cso)
-                && nv2a_vsh_gpu_cache_touch(cso))
-                kept++;
-            free(src);
-        }
-        if (pre) {
-            e->state = PS_QUEUED;
-            s_pss_pq[t++ % PS_SPEC_MAX] = (uint32_t)(e - s_pss);
-        } else {
-            e->state = PS_IDLE;
-        }
+        dup += r == 0;                  /* two games appended it */
     }
     fclose(f);
+    wn = ps_wlist_load(pre, touch, &t, &kept);
     fprintf(stderr, "[GPU] d3d11: combiner setups listed in the shader"
-            " cache: %u%s, %s%c", s_pss_listed, dup ? " (and repeats)" : "",
+            " cache: %u%s (%u of them better water's), %s%c", s_pss_listed,
+            dup ? " (and repeats)" : "", wn,
             pre ? (s_pss_pre_flags & CS_LOAD_ONLY
                    ? "loading them ahead (RECOMP_PS_PRELOAD=2: load only)"
                    : "making them ahead (RECOMP_PS_PRELOAD)")
@@ -2492,22 +2632,29 @@ static void ps_list_load(void)
  * variant (ps_spec_source_lit), 0 the plain one; *last remembers the
  * caller's last entry. Executor thread only. */
 static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
-                                      PsSpec **lastp);
+                                      uint32_t water, PsSpec **lastp);
 
 static ID3D11PixelShader *ps_spec(const GpuConsts *k)
 {
     static PsSpec *last;
-    return ps_spec_for(k, 0, &last);
+    return ps_spec_for(k, 0, 0, &last);
 }
 
 static ID3D11PixelShader *ps_spec_lit(const GpuConsts *k, uint32_t lit)
 {
     static PsSpec *last;
-    return lit ? ps_spec_for(k, lit, &last) : NULL;
+    return lit ? ps_spec_for(k, lit, 0, &last) : NULL;
+}
+
+/* Better water's variant of k's setup (K_WATER word water), when ready. */
+static ID3D11PixelShader *ps_spec_water(const GpuConsts *k, uint32_t water)
+{
+    static PsSpec *last;
+    return water ? ps_spec_for(k, 0, water, &last) : NULL;
 }
 
 static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
-                                      PsSpec **lastp)
+                                      uint32_t water, PsSpec **lastp)
 {
     PsSpec *last = *lastp;
     PsKey key;
@@ -2544,10 +2691,11 @@ static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
         || (s_pss_on == 2 && (g_pb.flips & 1)))
         return NULL;
     ps_key(k, &key);
-    if (last && last->lit == lit && !memcmp(&last->key, &key, sizeof key)) {
+    if (last && last->lit == lit && last->water == water
+        && !memcmp(&last->key, &key, sizeof key)) {
         e = last;
     } else {
-        e = ps_find(&key, lit, ps_hash(&key) ^ ((uint64_t)lit << 32), 1,
+        e = ps_find(&key, lit, water, ps_hash_of(&key, lit, water), 1,
                     &fresh);
         if (!e)
             return NULL;
@@ -5677,16 +5825,29 @@ static int batch_is_movie(uint32_t bound)
 
 /* NV_HOST_FX_WATER_COPY / _PASS (nv2a_pb_state.h): the title's water bends
  * a copy of the frame it took before drawing the water. At its copy the
- * back end keeps twins of the colour surface and its depth buffer (the bed
- * under the water, at full size: the title's copy is a small blurred one),
- * and inside the water window that follows it tells water batches by the
- * copy texture they read. A depth twin, not the buffer itself: a water batch draws with
- * that buffer bound for its depth test, and D3D11 reads a bound depth
- * buffer as nothing. Taken again at every copy mark; forgotten at the
- * present. */
+ * back end makes its own of the view's rectangle -- the part the title's
+ * copy holds: its water maps the view's screen spots 0..1 onto it -- in
+ * one pass (water_take, s_hlsl_wshrink): the colour (the bed, sharp: the
+ * title's is a small blurred one) and, from the depth buffer, the distance
+ * in front of the camera (a water batch draws with that buffer bound for
+ * its depth test, and D3D11 reads a bound depth buffer as nothing). At
+ * full size or half (NV_HOST_WATER_HALF: a quarter of the pixels written
+ * and read again), and only the view, not the whole surface (Conker's
+ * frame is 640 of its 1024-wide surface). Inside the water window that
+ * follows it tells water batches by the copy texture they read; clear
+ * water draws with better water's shader (s_hlsl_water) on the two.
+ * Taken again at every copy mark; forgotten at the present. */
 typedef struct {
-    ID3D11Texture2D *tex, *ztex;        /* colour and depth twins */
-    ID3D11ShaderResourceView *srv, *zsrv;   /* zsrv: R24_UNORM_X8 */
+    ID3D11Texture2D *tex, *ztex;        /* colour and distance twins */
+    ID3D11RenderTargetView *rtv, *zrtv;
+    ID3D11ShaderResourceView *srv, *zsrv;
+    DXGI_FORMAT fmt;                    /* the colour twin's */
+    uint32_t tw, th;                    /* the twins' size */
+    ID3D11Buffer *cb;                   /* cbuffer W (s_hlsl_water) */
+    ID3D11Buffer *scb;                  /* cbuffer WS (s_hlsl_wshrink) */
+    ID3D11VertexShader *svs;            /* the copy pass's */
+    ID3D11PixelShader *sps;
+    int setup_tried;
     uint32_t p[NV_HOST_PARAMS];         /* the last copy mark's */
     uint32_t copy_addr;                 /* p0: the title's copy texture */
     uint32_t surf_addr;                 /* the colour surface copied */
@@ -5694,6 +5855,7 @@ typedef struct {
     int pending;                        /* a copy mark held (pend_*) */
     int pend_si, pend_zi;
     uint32_t pend_addr;                 /* s_surf[pend_si].addr then */
+    uint32_t pend_clip[4];              /* g_pb.clip_* then */
     int open;                           /* inside the water window */
     uint32_t pass_batches;              /* water batches in this window */
     uint32_t presents;                  /* counted at each present */
@@ -5706,93 +5868,226 @@ static int s_wmask_tried;
  * water batch needs it (d3d_host_water_copy). */
 #define WATER_IDLE 120u
 
-/* *twin made (again) as src's size and format, readable by shaders through
- * *srv (view format fmt; DXGI_FORMAT_UNKNOWN = the texture's own). 0: it
- * could not be made. */
-static int tex_twin(ID3D11Texture2D *src, ID3D11Texture2D **twin,
-                    ID3D11ShaderResourceView **srv, DXGI_FORMAT fmt)
-{
-    D3D11_TEXTURE2D_DESC d, td;
-    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+static float host_float(uint32_t bits);
 
-    ID3D11Texture2D_GetDesc(src, &d);
-    if (*twin) {
-        ID3D11Texture2D_GetDesc(*twin, &td);
-        if (td.Width == d.Width && td.Height == d.Height
-            && td.Format == d.Format && td.MipLevels == d.MipLevels)
-            return 1;
-        if (*srv)
-            ID3D11ShaderResourceView_Release(*srv);
-        ID3D11Texture2D_Release(*twin);
-        *srv = NULL;
-        *twin = NULL;
+/* The copy pass's shaders and the two constant buffers, once. */
+static int water_setup(void)
+{
+    D3D11_BUFFER_DESC bd;
+    ID3DBlob *vs, *ps;
+
+    if (s_water.setup_tried)
+        return s_water.sps != NULL;
+    s_water.setup_tried = 1;
+    vs = compile_src(s_hlsl_wshrink, "hfx_vs", "vs_4_0", 1, NULL);
+    ps = compile_src(s_hlsl_wshrink, "ws_ps", "ps_4_0", 1, NULL);
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = 64;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (!vs || !ps
+        || FAILED(ID3D11Device_CreateVertexShader(s_dev,
+                ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs),
+                NULL, &s_water.svs))
+        || FAILED(ID3D11Device_CreatePixelShader(s_dev,
+                ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps),
+                NULL, &s_water.sps))
+        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.cb))
+        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.scb))) {
+        if (s_water.sps)
+            ID3D11PixelShader_Release(s_water.sps);
+        s_water.sps = NULL;
     }
-    td = d;
+    if (vs)
+        ID3D10Blob_Release(vs);
+    if (ps)
+        ID3D10Blob_Release(ps);
+    fprintf(stderr, "[GPU] d3d11: better water's copy pass %s%c",
+            s_water.sps ? "ready" : "failed (water drawn as the title's)", 10);
+    return s_water.sps != NULL;
+}
+
+/* One twin: a w x h texture of format fmt, drawn into and read. */
+static int water_twin(ID3D11Texture2D **tex, ID3D11RenderTargetView **rtv,
+                      ID3D11ShaderResourceView **srv, DXGI_FORMAT fmt,
+                      uint32_t w, uint32_t h)
+{
+    D3D11_TEXTURE2D_DESC td;
+
+    if (*rtv) ID3D11RenderTargetView_Release(*rtv);
+    if (*srv) ID3D11ShaderResourceView_Release(*srv);
+    if (*tex) ID3D11Texture2D_Release(*tex);
+    *rtv = NULL;
+    *srv = NULL;
+    *tex = NULL;
+    memset(&td, 0, sizeof td);
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
     td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    td.CPUAccessFlags = 0;
-    td.MiscFlags = 0;
-    memset(&vd, 0, sizeof vd);
-    vd.Format = fmt;
-    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    vd.Texture2D.MipLevels = (UINT)-1;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, twin))) {
-        *twin = NULL;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, tex))) {
+        *tex = NULL;
         return 0;
     }
-    if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
-            (ID3D11Resource *)*twin, fmt == DXGI_FORMAT_UNKNOWN ? NULL : &vd,
-            srv))) {
-        ID3D11Texture2D_Release(*twin);
-        *twin = NULL;
+    if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev,
+            (ID3D11Resource *)*tex, NULL, rtv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+            (ID3D11Resource *)*tex, NULL, srv))) {
+        if (*rtv) ID3D11RenderTargetView_Release(*rtv);
+        ID3D11Texture2D_Release(*tex);
+        *rtv = NULL;
         *srv = NULL;
+        *tex = NULL;
         return 0;
     }
     return 1;
 }
 
-/* The water copy taken: colour surface si and depth buffer zi into the
- * twins (late: at the window's first water batch, the mark held). */
-static void water_take(int si, int zi, int late)
+/* The water copy taken (s_hlsl_wshrink): the rectangle clip (guest pixels:
+ * x, y, w, h) of colour surface si and depth buffer zi into the twins, and
+ * cbuffer W filled for the water batches (late: at the window's first
+ * water batch, the mark held). Leaves no target or view bound; every batch
+ * sets the rest of the state it uses. */
+static void water_take(int si, int zi, const uint32_t clip[4], int late)
 {
     static uint32_t said_addr, said_n;
-    D3D11_TEXTURE2D_DESC d, zd;
+    static ID3D11ShaderResourceView *const none[2] = { NULL, NULL };
+    const float zn = host_float(s_water.p[2]), zf = host_float(s_water.p[3]);
+    const float m00 = host_float(s_water.p[4]), m11 = host_float(s_water.p[5]);
+    float x0, y0, w, h, scale, sk[8], wk[16], len, least;
+    uint32_t tw, th;
+    D3D11_TEXTURE2D_DESC sd;
+    D3D11_MAPPED_SUBRESOURCE map;
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+    ID3D11RenderTargetView *rtv[2];
+    ID3D11ShaderResourceView *srv[2];
 
-    if (!tex_twin(s_surf[si].tex, &s_water.tex, &s_water.srv,
-                  DXGI_FORMAT_UNKNOWN)
-        || !tex_twin(s_zeta[zi].tex, &s_water.ztex, &s_water.zsrv,
-                     DXGI_FORMAT_R24_UNORM_X8_TYPELESS)) {
+    x0 = (float)to_host(clip[0], surf_sx(si));
+    y0 = (float)to_host(clip[1], surf_sy(si));
+    w = (float)to_host(clip[0] + clip[2], surf_sx(si)) - x0;
+    h = (float)to_host(clip[1] + clip[3], surf_sy(si)) - y0;
+    scale = (s_water.p[1] & NV_HOST_WATER_HALF) ? 0.5f : 1.0f;
+    tw = (uint32_t)ceilf(w * scale);
+    th = (uint32_t)ceilf(h * scale);
+    ID3D11Texture2D_GetDesc(s_surf[si].tex, &sd);
+    if (w < 16.0f || h < 16.0f || zn <= 0.0f || zf <= zn || m00 == 0.0f
+        || m11 == 0.0f || !s_bsamp || !water_setup()
+        || (!s_surf[si].srv
+            && FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                    (ID3D11Resource *)s_surf[si].tex, NULL, &s_surf[si].srv)))) {
         s_stat.water_skipped++;
         return;
     }
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_water.tex,
-                                     (ID3D11Resource *)s_surf[si].tex);
-    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_water.ztex,
-                                     (ID3D11Resource *)s_zeta[zi].tex);
+    if (tw != s_water.tw || th != s_water.th || sd.Format != s_water.fmt
+        || !s_water.tex || !s_water.ztex) {
+        if (!water_twin(&s_water.tex, &s_water.rtv, &s_water.srv, sd.Format,
+                        tw, th)
+            || !water_twin(&s_water.ztex, &s_water.zrtv, &s_water.zsrv,
+                           DXGI_FORMAT_R32_FLOAT, tw, th)) {
+            s_water.tw = s_water.th = 0;
+            s_stat.water_skipped++;
+            return;
+        }
+        s_water.tw = tw;
+        s_water.th = th;
+        s_water.fmt = sd.Format;
+    }
+
+    sk[0] = x0; sk[1] = y0; sk[2] = 1.0f / scale; sk[3] = 0.0f;
+    sk[4] = 1.0f / (float)sd.Width; sk[5] = 1.0f / (float)sd.Height;
+    sk[6] = zn; sk[7] = zf;
+    if (!buf_fill(s_water.scb, sk, sizeof sk)) {
+        s_stat.water_skipped++;
+        return;
+    }
+    rtv[0] = s_water.rtv;
+    rtv[1] = s_water.zrtv;
+    srv[0] = s_surf[si].srv;
+    srv[1] = s_zeta[zi].srv_z;
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = (float)tw;
+    vp.Height = (float)th;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    sc.left = 0;
+    sc.top = 0;
+    sc.right = (LONG)tw;
+    sc.bottom = (LONG)th;
+    /* The targets first: the surface and its depth buffer leave the output
+     * stage before they are read. */
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 2, rtv, NULL);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_water.svs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_water.sps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 2, 1, &s_water.scb);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 2, srv);
+    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_bsamp);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 2, none);
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+    /* A traced frame with RECOMP_FTRACE_DUMP: the copy and the frame it
+     * came from, side by side with the title's copy's dump. */
+    ftdump_tex("water_copy", s_water.tex, tw, th, 0);
+    ftdump_tex("water_frame", s_surf[si].tex, (uint32_t)(x0 + w),
+               (uint32_t)(y0 + h), 0);
+
+    /* cbuffer W: the rectangle, the camera, the tuning, the twins. */
+    len = host_float(s_water.p[7]);
+    least = host_float(s_water.p[8]);
+    if (!(len > 0.0f))
+        len = 250.0f;
+    least = least > 0.0f ? (least < 1.0f ? least : 1.0f) : 0.0f;
+    wk[0] = x0; wk[1] = y0; wk[2] = w; wk[3] = h;
+    wk[4] = zn; wk[5] = zf;
+    wk[6] = 1.0f / fabsf(m00); wk[7] = 1.0f / fabsf(m11);
+    wk[8] = 1.0f / len; wk[9] = least;
+    wk[10] = 0.8f * zf; wk[11] = 0.95f * zf;
+    wk[12] = (float)tw; wk[13] = (float)th; wk[14] = scale;
+    wk[15] = (float)(s_water.p[9] & 3u);
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+        s_stat.water_skipped++;
+        return;
+    }
+    memcpy(map.pData, wk, sizeof wk);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_water.cb, 0);
+
     s_water.surf_addr = s_surf[si].addr;
     s_water.valid = 1;
     s_stat.water_copies++;
     if (late)
         s_stat.water_late++;
     gt_mark(GT_WATER, GT_KEYS);
-    ID3D11Texture2D_GetDesc(s_water.tex, &d);
-    ID3D11Texture2D_GetDesc(s_water.ztex, &zd);
     if (s_water.copy_addr != said_addr && said_n < 40) {
         said_addr = s_water.copy_addr;
         said_n++;
         fprintf(stderr, "[GPU] d3d11: water: the title's copy texture is %08X;"
-                " surface %08X kept at %ux%u, depth at %ux%u (flags %u, kind"
-                " %u)%c", s_water.copy_addr, s_surf[si].addr, d.Width,
-                d.Height, zd.Width, zd.Height, s_water.p[1], s_water.p[15],
-                10);
+                " surface %08X, the view %.0f,%.0f %.0fx%.0f kept at %ux%u"
+                " (flags %u, kind %u, depth scale %g, least %g)%c",
+                s_water.copy_addr, s_surf[si].addr, (double)x0, (double)y0,
+                (double)w, (double)h, tw, th, s_water.p[1], s_water.p[15],
+                (double)len, (double)least, 10);
     }
     if (g_pb_ftrace == 2)
-        fprintf(stderr, "[FTRACE]     host water copy%s on %08X (%ux%u, depth"
-                " %ux%u) for the title's copy %08X, flags %u%c",
-                late ? " (held, taken now)" : "", s_surf[si].addr, d.Width,
-                d.Height, zd.Width, zd.Height, s_water.copy_addr,
-                s_water.p[1], 10);
+        fprintf(stderr, "[FTRACE]     host water copy%s on %08X: the view"
+                " %.0f,%.0f %.0fx%.0f kept at %ux%u, for the title's copy %08X,"
+                " flags %u%c", late ? " (held, taken now)" : "",
+                s_surf[si].addr, (double)x0, (double)y0, (double)w, (double)h,
+                tw, th, s_water.copy_addr, s_water.p[1], 10);
 }
 
 /* A water batch inside the window: water is in view (copies are taken at
@@ -5803,7 +6098,7 @@ static void water_seen(void)
     if (s_water.pending) {
         s_water.pending = 0;
         if (s_surf[s_water.pend_si].addr == s_water.pend_addr)
-            water_take(s_water.pend_si, s_water.pend_zi, 1);
+            water_take(s_water.pend_si, s_water.pend_zi, s_water.pend_clip, 1);
         else
             s_stat.water_skipped++;
     }
@@ -5815,6 +6110,23 @@ static void water_seen(void)
 #define TSM_BUMP     6u
 #define TSM_BUMP_LUM 7u
 #define TSM_DOT_ST   9u
+
+/* Clear water drawn by better water's shader (s_hlsl_water) for this batch:
+ * its K_WATER word, or 0 (drawn as the title's: no copy this frame, not
+ * asked for, a copy stage the shader does not take). cs: the stage that
+ * reads the title's copy. */
+static uint32_t water_word(uint32_t kind, int cs, uint32_t prog)
+{
+    uint32_t m = cs > 0 && cs < 4 ? (prog >> (cs * 5)) & 31u : 0u;
+
+    if (kind != NV_HOST_WATER_KIND_CLEAR || !s_water.valid
+        || !(s_water.p[1] & NV_HOST_WATER_CLEAR)
+        || (s_water.p[1] & NV_HOST_WATER_MASK) || !s_water.srv
+        || !s_water.zsrv || !s_water.cb
+        || (m != TSM_BUMP && m != TSM_BUMP_LUM))
+        return 0;
+    return 0x10u | (uint32_t)cs;
+}
 
 /* Inside the water pass: this batch's water kind (NV_HOST_WATER_KIND_*),
  * or 0 when it is no water batch. *copy_st: the stage that reads the
@@ -7295,6 +7607,9 @@ static void d3d_draw(void)
     ID3D11VertexShader *gvs = NULL;     /* the program on the GPU */
     ID3D11VertexShader *lit_vs;         /* per-pixel lighting's pair, */
     ID3D11PixelShader *lit_ps;          /*   when this batch uses it */
+    ID3D11PixelShader *water_ps = NULL; /* better water's (s_hlsl_water) */
+    ID3D11PixelShader *mask_ps = NULL;  /* the water debug view's */
+    int water_cs = -1;                  /* the stage reading the copy then */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -7901,6 +8216,52 @@ static void d3d_draw(void)
             }
         }
     }
+    if (s_water.open) {
+        /* NV_HOST_FX_WATER_PASS: which water this batch is (WaterState),
+         * decided before the constants go up: clear water drawn by better
+         * water's shader reads the back end's copy of the view in place of
+         * the title's small one, 0..1 over it as the title's (the copy
+         * stage's scale 1, no clamp or fill of a surface read as it is). */
+        int cs = -1, cc = -1;
+        uint32_t wk = bound ? batch_water_kind(bound, k.stage[0], &cs, &cc)
+                            : 0;
+        s_stat.water_batches[wk]++;
+        if (wk) {
+            uint32_t word;
+            water_seen();               /* a held copy is taken now */
+            s_water.pass_batches++;
+            word = lit_ps ? 0 : water_word(wk, cs, k.stage[0]);
+            if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
+                mask_ps = water_mask_ps(wk);
+                if (mask_ps)
+                    s_stat.water_masked++;
+            } else if (word) {
+                water_ps = ps_spec_water(&k, word);
+                if (water_ps) {
+                    /* The copy's format flags (alpha reads 1, red / blue)
+                     * stay the title's copy's: ours holds the same frame. */
+                    water_cs = cs;
+                    k.tscale[cs][0] = k.tscale[cs][1] = 1.0f;
+                    memset(s_cbd.tclamp[cs], 0, sizeof s_cbd.tclamp[cs]);
+                    memset(s_cbd.tfill[cs], 0, sizeof s_cbd.tfill[cs]);
+                    memset(s_cbd.tsmooth[cs], 0, sizeof s_cbd.tsmooth[cs]);
+                    s_stat.water_drawn++;
+                } else {
+                    s_stat.water_waits++;
+                }
+            }
+        }
+        if (g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     water pass batch: %s (program"
+                    " %05X, copy read in stage %d, colour stage %d %ux%u)%s%c",
+                    wk == 1 ? "clear water" : wk == 2 ? "coloured fluid"
+                    : wk == 3 ? "water left as drawn" : "not water",
+                    k.stage[0] & 0xFFFFFu, cs, cc,
+                    cc >= 0 ? g_pb.texs[cc].width : 0u,
+                    cc >= 0 ? g_pb.texs[cc].height : 0u,
+                    water_ps ? ", drawn clear" : mask_ps ? ", tinted" : "",
+                    10);
+    }
     {
         uint64_t ct0 = ct_now();
         int ok = consts_put(&k);
@@ -7977,34 +8338,10 @@ static void d3d_draw(void)
     ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib_ring.b,
                                          DXGI_FORMAT_R32_UINT, ib_offset);
     {
-        /* A lit batch (decided above, before the constants went up). */
-        ID3D11PixelShader *sp = lit_ps ? lit_ps : ps_spec(&k);
-        if (s_water.open) {
-            /* NV_HOST_FX_WATER_PASS: which water this batch is (WaterState). */
-            int cs = -1, cc = -1;
-            uint32_t wk = bound ? batch_water_kind(bound, k.stage[0], &cs, &cc)
-                                : 0;
-            s_stat.water_batches[wk]++;
-            if (wk) {
-                water_seen();
-                s_water.pass_batches++;
-                if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
-                    ID3D11PixelShader *mp = water_mask_ps(wk);
-                    if (mp) {
-                        sp = mp;
-                        s_stat.water_masked++;
-                    }
-                }
-            }
-            if (g_pb_ftrace == 2)
-                fprintf(stderr, "[FTRACE]     water pass batch: %s (program"
-                        " %05X, copy read in stage %d, colour stage %d %ux%u)%c",
-                        wk == 1 ? "clear water" : wk == 2 ? "coloured fluid"
-                        : wk == 3 ? "water left as drawn" : "not water",
-                        k.stage[0] & 0xFFFFFu, cs, cc,
-                        cc >= 0 ? g_pb.texs[cc].width : 0u,
-                        cc >= 0 ? g_pb.texs[cc].height : 0u, 10);
-        }
+        /* A lit batch or water (decided above, before the constants went
+         * up). */
+        ID3D11PixelShader *sp = water_ps ? water_ps : mask_ps ? mask_ps
+                              : lit_ps ? lit_ps : ps_spec(&k);
         ID3D11DeviceContext_VSSetShader(s_ctx, lit_vs ? lit_vs
                                                : gvs ? gvs : s_vs, NULL, 0);
         consts_bind_vs();
@@ -8028,6 +8365,13 @@ static void d3d_draw(void)
      * target, so the batch read black (rain ripples as black discs). */
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_surf[si].rtv,
             zi >= 0 ? s_zeta[zi].dsv : NULL);
+    if (water_ps) {
+        /* Better water: the view's sharp copy where the title's copy was,
+         * the distance twin at t5, cbuffer W at b4 (s_hlsl_water). */
+        srv[water_cs] = s_water.srv;
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 5, 1, &s_water.zsrv);
+        ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 4, 1, &s_water.cb);
+    }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, vsrv);
     if (bound & 0xF00u)
@@ -8078,7 +8422,8 @@ static void d3d_draw(void)
         cutout_depth(&k, cut, nidx);
     if (gt_on()) {
         gt_frame_begin();
-        gt_mark(g_pb.blend_enable ? GT_BLEND : GT_OPAQUE, gt_draw_key());
+        gt_mark(water_ps ? GT_WATERDRAW : g_pb.blend_enable ? GT_BLEND
+                                         : GT_OPAQUE, gt_draw_key());
     }
     if (zi >= 0)
         s_stat.zeta_draws++;
@@ -8086,6 +8431,8 @@ static void d3d_draw(void)
      * sampled without D3D refusing the overlap. */
     memset(srv, 0, sizeof srv);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
+    if (water_ps)
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 5, 1, srv);
     if (bound & 0xF0u)
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, srv);
     if (bound & 0xF00u)
@@ -9473,13 +9820,15 @@ static void d3d_report(void)
                 " needed (no water drawn), %u not (not the frame or no depth"
                 " buffer); %u windows, %u without a copy; water batches %u"
                 " clear, %u coloured, %u left as drawn, %u other batches in"
-                " the windows; %u drawn tinted (debug view)%c",
+                " the windows; %u drawn tinted (debug view), %u drawn clear,"
+                " %u as the title's while their shader was made%c",
                 s_stat.water_copies, s_stat.water_late,
                 s_stat.water_held - s_stat.water_late, s_stat.water_skipped,
                 s_stat.water_passes, s_stat.water_pass_nocopy,
                 s_stat.water_batches[1], s_stat.water_batches[2],
                 s_stat.water_batches[3], s_stat.water_batches[0],
-                s_stat.water_masked, 10);
+                s_stat.water_masked, s_stat.water_drawn, s_stat.water_waits,
+                10);
     fprintf(stderr, "[GPU] d3d11: %u texture reads (once per texture per"
             " flip) from guest memory inside a GPU surface or zeta buffer"
             " (stale); surface binds:"
@@ -9789,8 +10138,14 @@ static void d3d_host_water_copy(const uint32_t *p)
     }
     memcpy(s_water.p, p, sizeof s_water.p);
     s_water.copy_addr = p[0];
+    /* The view: the clip now, as the title's copy takes it (0x00064B60 of
+     * Conker blits the view's rectangle). */
+    s_water.pend_clip[0] = g_pb.clip_x;
+    s_water.pend_clip[1] = g_pb.clip_y;
+    s_water.pend_clip[2] = g_pb.clip_w;
+    s_water.pend_clip[3] = g_pb.clip_h;
     if (s_water.seen_at && s_water.presents - s_water.seen_at <= WATER_IDLE) {
-        water_take(si, zi, 0);
+        water_take(si, zi, s_water.pend_clip, 0);
         return;
     }
     s_water.pending = 1;

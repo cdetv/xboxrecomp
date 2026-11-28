@@ -453,10 +453,10 @@ typedef struct {
  *                     (a full-screen wash drawn after it belongs to the
  *                     picture). A frame without one is all 2D. No params.
  *   NV_HOST_FX_WATER_COPY the title copies the frame for its water now (its
- *                     refraction picture): the back end copies the current
- *                     colour surface and its depth buffer as they are (the
- *                     water's bed, before anything the water hides), for the
- *                     water window that follows. Only on a frame-sized
+ *                     refraction picture): the back end copies the view (the
+ *                     clip) of the current colour surface and of its depth
+ *                     buffer as they are (the water's bed, before anything
+ *                     the water hides), for the water window that follows. Only on a frame-sized
  *                     surface with a depth buffer, and only while the title
  *                     drew water lately: otherwise the copy is taken at the
  *                     window's first water batch (a title or view without
@@ -467,10 +467,20 @@ typedef struct {
  *                     water batch tinted by its kind, a debug view), p2/p3
  *                     the camera's near/far planes, p4/p5 its projection's x
  *                     / y scale (m00, m11), p6 the title's clock in seconds
- *                     (standing still while the game is paused), p7-p14
- *                     reserved (0), p15 the kind for every water batch of
- *                     this frame (NV_HOST_WATER_KIND_*: 0 by the rule below).
- *                     Floats: p2-p6.
+ *                     (standing still while the game is paused), p7 clear
+ *                     water's depth scale L (world units: water t thick
+ *                     keeps 1 - exp(-t / L) of the title's look over its
+ *                     bed; 0 = 250), p8 the least of it anywhere (0..1, the
+ *                     shore), p9 a debug view of clear water (0 off, 1 that
+ *                     share in grey, 2 red where the bent spot is above the
+ *                     water), p10-p14 reserved (0), p15 the kind for every
+ *                     water batch of this frame (NV_HOST_WATER_KIND_*: 0 by
+ *                     the rule below). Floats: p2-p8. Bit 4 of p1
+ *                     (NV_HOST_WATER_HALF): the copy at half size (a quarter
+ *                     of the pixels; for weak graphics cards). Clear water
+ *                     (bit 0) draws a clear batch with the back end's water
+ *                     shader on the copy; without bit 0 the copy only tells
+ *                     batches apart (the debug view).
  *   NV_HOST_FX_WATER_PASS p0 = 1: the water window opens (the title's draws
  *                     that may hold water follow; ask for it right after
  *                     the title's copy), p0 = 0: it closes. Between them, a
@@ -495,6 +505,7 @@ typedef struct {
 #define NV_HOST_WATER_RIPPLES 2u
 #define NV_HOST_WATER_VIEW    4u
 #define NV_HOST_WATER_MASK    8u
+#define NV_HOST_WATER_HALF    16u
 #define NV_HOST_WATER_KIND_RULE     0u  /* NV_HOST_FX_WATER_COPY p15 */
 #define NV_HOST_WATER_KIND_CLEAR    1u
 #define NV_HOST_WATER_KIND_COLOURED 2u

@@ -33,6 +33,8 @@
 #ifndef NV2A_DRAW_D3D11_HLSL_H
 #define NV2A_DRAW_D3D11_HLSL_H
 
+#include "hostfx_view.h"                /* HOSTFX_VIEW_HLSL: better water's */
+
 /* What both vertex shaders need -- this one (vs) and the one compiled per
  * vertex program (vs_gpu, s_hlsl_vsh_draw) -- and the pixel shader reads:
  * the constant buffer, the vertex the pixel shader takes, the fog unit. */
@@ -879,6 +881,108 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "    lit_colours(n, i.lp.xyz, i.lf, ramp, knee, v.d0, v.d1);\n"
 "  }\n"
 "  return ps(v);\n"
+"}\n";
+
+/* Better water's pixel shader entry (NV_HOST_FX_WATER_COPY / _PASS,
+ * ps_spec_source_water), appended after s_hlsl with a setup's K_ literals
+ * and K_WATER ahead: bits 0-1 the stage that reads the title's copy of the
+ * frame through bump-env, bit 4 on. Only water setups get it, so every
+ * other shader's text, and its cached file, stays as it was.
+ *
+ * The title's own shading runs as it is (ps), with the sharp copy of the
+ * bed (the back end's, made at the title's copy) bound in place of the
+ * title's small blurred one. Then the pixel goes back toward the bed by
+ * how thin the water is there: o = lerp(bed, ps, f), f = 1 - exp(-t / L),
+ * t the water's thickness along the view ray from the distance twin (wz,
+ * made with the copy). Deep water stays the title's; at the bank the bed
+ * shows. The bed is the sample ps itself took (same coordinates, same
+ * bend), so for a title that mixes lerp(copy, colour, a) this is the
+ * colour mix thinned, with the alpha test (inside ps) left as the title's:
+ * a pool that test keeps still has every pixel. Where the bent spot is
+ * nearer than the surface (something above the water, in the copy) the
+ * bed is read unbent. Receiver passes (tnear.x) return ps's depth as is. */
+static const char s_hlsl_water[] =
+HOSTFX_VIEW_HLSL
+"Texture2D<float> wz : register(t5);\n"
+"cbuffer W : register(b4) {\n"
+"  float4 wr;  /* the copy's rectangle on the surface: x0, y0, w, h (host px) */\n"
+"  float4 wc;  /* near, far, 1 / m00, 1 / m11 */\n"
+"  float4 wk;  /* 1 / L, least f, far fade start, end (distances) */\n"
+"  float4 wt;  /* the twins' size in texels w, h; texels per host px; view */\n"
+"};\n"
+"#define W_CS (K_WATER & 3u)\n"
+"float4 w_texel(uint st, float2 c, float4 g) {\n"
+"  if (st == 1) return texel(t1, s1, 1, c, g);\n"
+"  if (st == 2) return texel(t2, s2, 2, c, g);\n"
+"  return texel(t3, s3, 3, c, g);\n"
+"}\n"
+"float w_dist(float2 tc) {\n"
+"  int2 p = clamp(int2(tc), int2(0, 0), int2(wt.xy) - 1);\n"
+"  return wz.Load(int3(p, 0));\n"
+"}\n"
+"float4 ps_water(V i) : SV_Target {\n"
+"  float4 T[4];\n"
+"  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
+"  float4 g0 = grad(0, i.t0), g1 = grad(1, i.t1), g2 = grad(2, i.t2);\n"
+"  float4 gc = grad(W_CS, c);\n"
+"  T[0] = T[1] = T[2] = T[3] = float4(0, 0, 0, 1);\n"
+"  T[0] = stage_fetch(t0, v0, c0, s0, 0, i.t0, g0, T);\n"
+"  if (W_CS > 1) T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
+"  if (W_CS > 2) T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
+"  uint m = (K_PROG >> (W_CS * 5)) & 31, ip = (uint)bsc[W_CS].z;\n"
+"  uint im = (uint)bsc[ip].w;\n"
+"  float4 p = T[ip];\n"
+"  float du = (im & 8) ? SG[ip].b : sign3(p.b);\n"
+"  float dv = (im & 4) ? SG[ip].g : sign3(p.g);\n"
+"  float2 bend = float2(bmat[W_CS].x * du + bmat[W_CS].z * dv,\n"
+"                       bmat[W_CS].y * du + bmat[W_CS].w * dv);\n"
+"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
+"  float2 tp = (i.p.xy - wr.xy) * wt.z;\n"
+"  float zb = w_dist(tp);\n"
+"  float2 ub = (c.xy + bend) * tscale[W_CS].xy;\n"
+"  bool leak = w_dist(ub * wt.xy) < zs;\n"
+"  float4 bed = w_texel(W_CS, leak ? c.xy : c.xy + bend, gc);\n"
+"  if (m == 7) bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
+"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
+"  float f = max(1.0 - exp(-t * wk.x), wk.y);\n"
+"  f = lerp(f, 1.0, saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)));\n"
+"  float4 o = ps(i);\n"
+"  if (tnear.x != 0.0) return o;\n"
+"  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
+"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
+"  return o;\n"
+"}\n";
+
+/* Better water's copy (water_take): the view's rectangle of the colour
+ * surface and its depth buffer into the two twins the water shader reads,
+ * at full or half size: the colour sampled (at half size the 2 x 2 average,
+ * one bilinear tap at their shared corner), the depth as the distance in
+ * front of the camera (hfx_dist; at half size the farthest of the 2 x 2,
+ * so a bank's edge does not thin the water beside it). One pass in place
+ * of two whole-surface copies. sr: the rectangle's x0, y0 (host px), host
+ * px per twin texel; sk: 1 / the surface texture's size, near, far. */
+static const char s_hlsl_wshrink[] =
+HOSTFX_VIEW_HLSL
+"Texture2D wsc : register(t0); Texture2D<float> wsz : register(t1);\n"
+"SamplerState wss : register(s0);\n"
+"cbuffer WS : register(b2) { float4 sr; float4 sk; };\n"
+"struct WSO { float4 c : SV_Target0; float z : SV_Target1; };\n"
+"WSO ws_ps(float4 pos : SV_Position) {\n"
+"  WSO o;\n"
+"  float2 src = sr.xy + pos.xy * sr.z;\n"
+"  o.c = wsc.SampleLevel(wss, src * sk.xy, 0);\n"
+"  if (sr.z > 1.0) {\n"
+"    int2 b = int2(floor(src - 0.5));\n"
+"    float d = max(max(wsz.Load(int3(b, 0)), wsz.Load(int3(b + int2(1, 0), 0))),\n"
+"                  max(wsz.Load(int3(b + int2(0, 1), 0)),\n"
+"                      wsz.Load(int3(b + int2(1, 1), 0))));\n"
+"    o.z = hfx_dist(d, sk.z, sk.w);\n"
+"  } else {\n"
+"    o.z = hfx_dist(wsz.Load(int3(int2(src), 0)), sk.z, sk.w);\n"
+"  }\n"
+"  return o;\n"
 "}\n";
 
 #endif
