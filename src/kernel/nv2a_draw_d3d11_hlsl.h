@@ -917,14 +917,23 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * the fluid's colour where it is thinnest (a shallow trough of juice). The
  * bed is read unbent where the bent spot is above the fluid; far away
  * (wk.zw) the title's look over the bent copy. K_WDOT: the copy is read
- * through DOT_ST at (the previous stage's dot, its own), so the unbent
- * spot is the pixel's own. ps itself runs only for what it alone does:
+ * through DOT_ST at (the previous stage's dot, its own), which in Conker
+ * spans only a corner of it (dots 0..0.03: no picture of the bed). Read
+ * as a bent spot, the bed and its distance came from that corner, so the
+ * look changed with whatever was there as the camera moved (Conker's
+ * prune juice flipped between clear and the title's look, split by hard
+ * lines; 2026-11-28). So the stage keeps the title's own copy (the look
+ * exactly the title's) and the bed is the back end's copy at t6 (wcol)
+ * under the pixel, its distance there. ps itself runs only for what it alone does:
  * an alpha test (mode.z), the receiver passes (tnear). Debug views as
  * clear water's. Clear water's text, as the preprocessor leaves it, is
  * unchanged by this (its shaders keep their cached names). */
 static const char s_hlsl_water[] =
 HOSTFX_VIEW_HLSL
 "Texture2D<float> wz : register(t5);\n"
+"#ifdef K_WDOT\n"
+"Texture2D wcol : register(t6); SamplerState wsm : register(s4);\n"
+"#endif\n"
 "cbuffer W : register(b4) {\n"
 "  float4 wr;  /* the copy's rectangle on the surface: x0, y0, w, h (host px) */\n"
 "  float4 wc;  /* near, far, 1 / m00, 1 / m11 */\n"
@@ -962,10 +971,13 @@ HOSTFX_VIEW_HLSL
 "  T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
 "  T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
 "  T[3] = stage_fetch(t3, v3, c3, s3, 3, i.t3, g3, T);\n"
+"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
+"  float4 lb = combine(i.d0, i.d1, i.fog, T), ld = lb;\n"
 "#ifdef K_WDOT\n"
-"  float2 ub = float2(DOT[W_CS - 1], DOT[W_CS]) * tscale[W_CS].xy;\n"
-"  float2 un = (i.p.xy - wr.xy) / wr.zw;\n"
-"  float4 gu = float4(0, 0, 0, 0);\n"
+"  bool leak = false;\n"
+"  float zb = w_dist((i.p.xy - wr.xy) * wt.z);\n"
+"  float4 bed = wcol.SampleLevel(wsm, (i.p.xy - wr.xy) / wr.zw, 0);\n"
+"  if (tscale[W_CS].w != 0.0) bed = bed.bgra;\n"
 "#else\n"
 "  uint ip = (uint)bsc[W_CS].z, im = (uint)bsc[ip].w;\n"
 "  float4 p = T[ip];\n"
@@ -974,28 +986,20 @@ HOSTFX_VIEW_HLSL
 "  float2 ub = (c.xy + float2(bmat[W_CS].x * du + bmat[W_CS].z * dv,\n"
 "                             bmat[W_CS].y * du + bmat[W_CS].w * dv))\n"
 "              * tscale[W_CS].xy;\n"
-"  float2 un = c.xy;\n"
-"  float4 gu = gc;\n"
-"#endif\n"
-"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
 "  float zu = w_dist(ub * wt.xy);\n"
 "  bool leak = zu < zs;\n"
 "  float zb = leak ? w_dist((i.p.xy - wr.xy) * wt.z) : zu;\n"
 "  float4 bent = T[W_CS], bed = bent;\n"
 "  if (leak) {\n"
-"    bed = w_texel(W_CS, un, gu);\n"
-"#ifndef K_WDOT\n"
+"    bed = w_texel(W_CS, c.xy, gc);\n"
 "    if (((K_PROG >> (W_CS * 5)) & 31) == 7)\n"
 "      bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
-"#endif\n"
-"  }\n"
-"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
-"  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
-"  float4 lb = combine(i.d0, i.d1, i.fog, T), ld = lb;\n"
-"  if (leak) {\n"
 "    T[W_CS] = float4(bed.rgb, bent.a);\n"
 "    ld = combine(i.d0, i.d1, i.fog, T);\n"
 "  }\n"
+"#endif\n"
+"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
 "  if (!own) o.a = lb.a;\n"
 "  float fa = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
 "  float f = max(1.0 - exp(-t * wf.x), wf.y);\n"

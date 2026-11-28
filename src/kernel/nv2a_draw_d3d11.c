@@ -8285,12 +8285,19 @@ static void d3d_draw(void)
                 water_ps = ps_spec_water(&k, word);
                 if (water_ps) {
                     /* The copy's format flags (alpha reads 1, red / blue)
-                     * stay the title's copy's: ours holds the same frame. */
-                    water_cs = cs;
-                    k.tscale[cs][0] = k.tscale[cs][1] = 1.0f;
-                    memset(s_cbd.tclamp[cs], 0, sizeof s_cbd.tclamp[cs]);
-                    memset(s_cbd.tfill[cs], 0, sizeof s_cbd.tfill[cs]);
-                    memset(s_cbd.tsmooth[cs], 0, sizeof s_cbd.tsmooth[cs]);
+                     * stay the title's copy's: ours holds the same frame.
+                     * A DOT_ST read keeps the title's copy at its stage, as
+                     * the title reads it (Conker's dots span a corner of
+                     * it, no picture of the bed): ours goes to t6 for the
+                     * bed under each pixel (water_cs stays -1). */
+                    if (!(word & WATER_W_DOT)) {
+                        water_cs = cs;
+                        k.tscale[cs][0] = k.tscale[cs][1] = 1.0f;
+                        memset(s_cbd.tclamp[cs], 0, sizeof s_cbd.tclamp[cs]);
+                        memset(s_cbd.tfill[cs], 0, sizeof s_cbd.tfill[cs]);
+                        memset(s_cbd.tsmooth[cs], 0,
+                               sizeof s_cbd.tsmooth[cs]);
+                    }
                     s_stat.water_drawn++;
                     if (word & WATER_W_FLUID)
                         s_stat.water_fluids++;
@@ -8415,9 +8422,16 @@ static void d3d_draw(void)
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_surf[si].rtv,
             zi >= 0 ? s_zeta[zi].dsv : NULL);
     if (water_ps) {
-        /* Better water: the view's sharp copy where the title's copy was,
+        /* Better water: the view's sharp copy where the title's copy was
+         * (a DOT_ST fluid: at t6 with the bilinear clamp sampler at s4),
          * the distance twin at t5, cbuffer W at b4 (s_hlsl_water). */
-        srv[water_cs] = s_water.srv;
+        if (water_cs >= 0) {
+            srv[water_cs] = s_water.srv;
+        } else {
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 6, 1,
+                                                     &s_water.srv);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 4, 1, &s_bsamp);
+        }
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 5, 1, &s_water.zsrv);
         ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 4, 1, &s_water.cb);
     }
