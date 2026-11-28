@@ -526,6 +526,7 @@ static struct {
     uint32_t water_masked;              /* drawn tinted (NV_HOST_WATER_MASK) */
     uint32_t water_drawn, water_waits;  /* clear by s_hlsl_water; its shader
                                          * not ready yet (drawn as the title's) */
+    uint32_t water_fluids;              /* of water_drawn: coloured fluids */
     uint32_t zeta_reads, zeta_unhandled;
     uint32_t stale_reads, rtt_old, rtt_twin;
     uint32_t evictions, evicted_reads;
@@ -2120,6 +2121,11 @@ typedef struct {
  * as it was, and does not start it again) and is never asked to hold a
  * record it cannot read. */
 #define PS_WLIST_MAGIC 0x31575350u      /* "PSW1" */
+/* A water word (K_WATER): bits 0-1 the stage that reads the title's copy,
+ * then these. */
+#define WATER_W_ON    0x10u             /* better water's shader */
+#define WATER_W_FLUID 0x20u             /* a coloured fluid (K_FLUID) */
+#define WATER_W_DOT   0x40u             /* its copy read through DOT_ST */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
@@ -2243,7 +2249,11 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
 
 /* Better water's variant of one setup: K_WATER ahead of the setup's source,
  * then the entry ps_water (s_hlsl_water). Only water setups have it, so
- * the plain source (and every cached shader's name) is untouched. */
+ * the plain source (and every cached shader's name) is untouched. A
+ * coloured fluid's word (WATER_W_FLUID) adds K_FLUID, one that reads the
+ * copy through DOT_ST (WATER_W_DOT) K_WDOT: their code sits behind those,
+ * so clear water's text, as the preprocessor leaves it, and its shaders'
+ * names stay as they were. */
 static char *ps_spec_source_water(const PsKey *k, uint32_t water)
 {
     char *base = ps_spec_source(k), *src;
@@ -2253,12 +2263,14 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
     if (!base)
         return NULL;
     bn = strlen(base);
-    n = bn + sizeof s_hlsl_water + 64;
+    n = bn + sizeof s_hlsl_water + 128;
     if (!(src = (char *)malloc(n))) {
         free(base);
         return NULL;
     }
-    at = snprintf(src, n, "#define K_WATER 0x%Xu\n", water);
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s", water,
+                  (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
+                  (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "");
     memcpy(src + at, base, bn);
     memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
     free(base);
@@ -5867,6 +5879,8 @@ static int s_wmask_tried;
 /* Presents without a water batch after which a copy mark is held until a
  * water batch needs it (d3d_host_water_copy). */
 #define WATER_IDLE 120u
+/* cbuffer W's floats (s_hlsl_water): wr wc wk wt, then wf (fluids). */
+#define WATER_CB_FLOATS 20u
 
 static float host_float(uint32_t bits);
 
@@ -5893,8 +5907,9 @@ static int water_setup(void)
         || FAILED(ID3D11Device_CreatePixelShader(s_dev,
                 ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps),
                 NULL, &s_water.sps))
-        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.cb))
-        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.scb))) {
+        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.scb))
+        || (bd.ByteWidth = WATER_CB_FLOATS * 4u,
+            FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.cb)))) {
         if (s_water.sps)
             ID3D11PixelShader_Release(s_water.sps);
         s_water.sps = NULL;
@@ -5959,7 +5974,8 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     static ID3D11ShaderResourceView *const none[2] = { NULL, NULL };
     const float zn = host_float(s_water.p[2]), zf = host_float(s_water.p[3]);
     const float m00 = host_float(s_water.p[4]), m11 = host_float(s_water.p[5]);
-    float x0, y0, w, h, scale, sk[8], wk[16], len, least;
+    float x0, y0, w, h, scale, sk[8], wk[WATER_CB_FLOATS], len, least;
+    float fd, fe, fk, fl;
     uint32_t tw, th;
     D3D11_TEXTURE2D_DESC sd;
     D3D11_MAPPED_SUBRESOURCE map;
@@ -6058,6 +6074,15 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     wk[10] = 0.8f * zf; wk[11] = 0.95f * zf;
     wk[12] = (float)tw; wk[13] = (float)th; wk[14] = scale;
     wk[15] = (float)(s_water.p[9] & 3u);
+    /* Coloured fluids (p10-p13; water_word draws none while p10 is 0). */
+    fd = host_float(s_water.p[10]);
+    fe = host_float(s_water.p[11]);
+    fk = host_float(s_water.p[12]);
+    fl = host_float(s_water.p[13]);
+    wk[16] = fd > 0.0f ? 1.0f / fd : 0.0f;
+    wk[17] = 1.0f / (fe > 0.0f ? fe : 40.0f);
+    wk[18] = fk > 0.0f ? (fk < 2.0f ? fk : 2.0f) : 0.0f;
+    wk[19] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &map))) {
         s_stat.water_skipped++;
@@ -6077,10 +6102,12 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
         said_n++;
         fprintf(stderr, "[GPU] d3d11: water: the title's copy texture is %08X;"
                 " surface %08X, the view %.0f,%.0f %.0fx%.0f kept at %ux%u"
-                " (flags %u, kind %u, depth scale %g, least %g)%c",
+                " (flags %u, kind %u, depth scale %g, least %g; fluids depth"
+                " %g, edge %g, dark %g, least %g)%c",
                 s_water.copy_addr, s_surf[si].addr, (double)x0, (double)y0,
                 (double)w, (double)h, tw, th, s_water.p[1], s_water.p[15],
-                (double)len, (double)least, 10);
+                (double)len, (double)least, (double)fd, (double)fe,
+                (double)fk, (double)fl, 10);
     }
     if (g_pb_ftrace == 2)
         fprintf(stderr, "[FTRACE]     host water copy%s on %08X: the view"
@@ -6111,21 +6138,31 @@ static void water_seen(void)
 #define TSM_BUMP_LUM 7u
 #define TSM_DOT_ST   9u
 
-/* Clear water drawn by better water's shader (s_hlsl_water) for this batch:
- * its K_WATER word, or 0 (drawn as the title's: no copy this frame, not
- * asked for, a copy stage the shader does not take). cs: the stage that
- * reads the title's copy. */
+/* Clear water or a coloured fluid drawn by better water's shader
+ * (s_hlsl_water) for this batch: its K_WATER word (WATER_W_*), or 0 (drawn
+ * as the title's: no copy this frame, not asked for, a copy stage the
+ * shader does not take). cs: the stage that reads the title's copy.
+ * Clear water reads it through bump-env; a fluid (only while p10 asks for
+ * fluids) through bump-env or DOT_ST (the slime). */
 static uint32_t water_word(uint32_t kind, int cs, uint32_t prog)
 {
     uint32_t m = cs > 0 && cs < 4 ? (prog >> (cs * 5)) & 31u : 0u;
 
-    if (kind != NV_HOST_WATER_KIND_CLEAR || !s_water.valid
-        || !(s_water.p[1] & NV_HOST_WATER_CLEAR)
+    if (!s_water.valid || !(s_water.p[1] & NV_HOST_WATER_CLEAR)
         || (s_water.p[1] & NV_HOST_WATER_MASK) || !s_water.srv
-        || !s_water.zsrv || !s_water.cb
-        || (m != TSM_BUMP && m != TSM_BUMP_LUM))
+        || !s_water.zsrv || !s_water.cb)
         return 0;
-    return 0x10u | (uint32_t)cs;
+    if (kind == NV_HOST_WATER_KIND_CLEAR)
+        return m == TSM_BUMP || m == TSM_BUMP_LUM
+               ? WATER_W_ON | (uint32_t)cs : 0;
+    if (kind == NV_HOST_WATER_KIND_COLOURED
+        && host_float(s_water.p[10]) > 0.0f) {
+        if (m == TSM_BUMP || m == TSM_BUMP_LUM)
+            return WATER_W_ON | WATER_W_FLUID | (uint32_t)cs;
+        if (m == TSM_DOT_ST && cs >= 2)
+            return WATER_W_ON | WATER_W_FLUID | WATER_W_DOT | (uint32_t)cs;
+    }
+    return 0;
 }
 
 /* Inside the water pass: this batch's water kind (NV_HOST_WATER_KIND_*),
@@ -6154,8 +6191,13 @@ static uint32_t batch_water_kind(uint32_t bound, uint32_t prog, int *copy_st,
     if (s_water.p[15] >= NV_HOST_WATER_KIND_CLEAR
         && s_water.p[15] <= NV_HOST_WATER_KIND_ORIGINAL)
         return s_water.p[15];
-    return cc >= 0 && g_pb.texs[cc].width <= 64u && g_pb.texs[cc].height <= 64u
-           ? NV_HOST_WATER_KIND_COLOURED : NV_HOST_WATER_KIND_CLEAR;
+    /* A blended batch with a small tile is no fluid's surface (those are
+     * unblended): small sprites that bend the copy (a title's 4-corner ones
+     * with a 64x64 mask round a swimmer: ripple rings or splashes). */
+    if (cc >= 0 && g_pb.texs[cc].width <= 64u && g_pb.texs[cc].height <= 64u)
+        return g_pb.blend_enable ? NV_HOST_WATER_KIND_ORIGINAL
+                                 : NV_HOST_WATER_KIND_COLOURED;
+    return NV_HOST_WATER_KIND_CLEAR;
 }
 
 /* The debug view's shaders (NV_HOST_WATER_MASK): the batch's own colour
@@ -8221,13 +8263,14 @@ static void d3d_draw(void)
          * decided before the constants go up: clear water drawn by better
          * water's shader reads the back end's copy of the view in place of
          * the title's small one, 0..1 over it as the title's (the copy
-         * stage's scale 1, no clamp or fill of a surface read as it is). */
+         * stage's scale 1, no clamp or fill of a surface read as it is).
+         * A coloured fluid the same way, with its own shader. */
         int cs = -1, cc = -1;
         uint32_t wk = bound ? batch_water_kind(bound, k.stage[0], &cs, &cc)
                             : 0;
+        uint32_t word = 0;
         s_stat.water_batches[wk]++;
         if (wk) {
-            uint32_t word;
             water_seen();               /* a held copy is taken now */
             s_water.pass_batches++;
             word = lit_ps ? 0 : water_word(wk, cs, k.stage[0]);
@@ -8246,6 +8289,8 @@ static void d3d_draw(void)
                     memset(s_cbd.tfill[cs], 0, sizeof s_cbd.tfill[cs]);
                     memset(s_cbd.tsmooth[cs], 0, sizeof s_cbd.tsmooth[cs]);
                     s_stat.water_drawn++;
+                    if (word & WATER_W_FLUID)
+                        s_stat.water_fluids++;
                 } else {
                     s_stat.water_waits++;
                 }
@@ -8259,8 +8304,9 @@ static void d3d_draw(void)
                     k.stage[0] & 0xFFFFFu, cs, cc,
                     cc >= 0 ? g_pb.texs[cc].width : 0u,
                     cc >= 0 ? g_pb.texs[cc].height : 0u,
-                    water_ps ? ", drawn clear" : mask_ps ? ", tinted" : "",
-                    10);
+                    !water_ps ? (mask_ps ? ", tinted" : "")
+                    : (word & WATER_W_FLUID) ? ", drawn as a fluid"
+                    : ", drawn clear", 10);
     }
     {
         uint64_t ct0 = ct_now();
@@ -9820,15 +9866,16 @@ static void d3d_report(void)
                 " needed (no water drawn), %u not (not the frame or no depth"
                 " buffer); %u windows, %u without a copy; water batches %u"
                 " clear, %u coloured, %u left as drawn, %u other batches in"
-                " the windows; %u drawn tinted (debug view), %u drawn clear,"
-                " %u as the title's while their shader was made%c",
+                " the windows; %u drawn tinted (debug view), %u drawn clear"
+                " (%u of them coloured fluids), %u as the title's while their"
+                " shader was made%c",
                 s_stat.water_copies, s_stat.water_late,
                 s_stat.water_held - s_stat.water_late, s_stat.water_skipped,
                 s_stat.water_passes, s_stat.water_pass_nocopy,
                 s_stat.water_batches[1], s_stat.water_batches[2],
                 s_stat.water_batches[3], s_stat.water_batches[0],
-                s_stat.water_masked, s_stat.water_drawn, s_stat.water_waits,
-                10);
+                s_stat.water_masked, s_stat.water_drawn, s_stat.water_fluids,
+                s_stat.water_waits, 10);
     fprintf(stderr, "[GPU] d3d11: %u texture reads (once per texture per"
             " flip) from guest memory inside a GPU surface or zeta buffer"
             " (stale); surface binds:"

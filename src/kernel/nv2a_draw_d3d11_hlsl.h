@@ -900,7 +900,24 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * colour mix thinned, with the alpha test (inside ps) left as the title's:
  * a pool that test keeps still has every pixel. Where the bent spot is
  * nearer than the surface (something above the water, in the copy) the
- * bed is read unbent. Receiver passes (tnear.x) return ps's depth as is. */
+ * bed is read unbent. Receiver passes (tnear.x) return ps's depth as is.
+ *
+ * K_FLUID (a coloured fluid: sewage, juice, slime, pools; WATER_W_FLUID):
+ * the title's combiner run with the bed set to black and to white gives
+ * the fluid's look over any bed, P + K * bed, exactly where its water
+ * mixes lerp(copy, colour, a) and then fogs, and from it the fluid's own
+ * colour X = P / (1 - K). Deep, the look goes over to X times wf.z (the
+ * darkness) by 1 - exp(-t * wf.x); at the bank the bed shows, by the edge
+ * share 1 - exp(-t * wf.y) (at least wf.w). Where the title made the fluid
+ * clear (1 - K near 0: a vertex alpha of 0) it stays the title's mix. The
+ * bed is the sharp copy, read unbent where the bent spot is above the
+ * fluid; far away (wk.zw) the title's look. K_WDOT: the copy is read
+ * through DOT_ST at (the previous stage's dot, its own), so the unbent
+ * spot is the pixel's own. ps itself runs only for what it alone does:
+ * an alpha test (mode.z), the receiver passes (tnear). Debug views: share
+ * = the edge share red, the deep share green; leak as clear water's.
+ * Clear water's text, as the preprocessor leaves it, is unchanged by this
+ * (its shaders keep their cached names). */
 static const char s_hlsl_water[] =
 HOSTFX_VIEW_HLSL
 "Texture2D<float> wz : register(t5);\n"
@@ -909,6 +926,9 @@ HOSTFX_VIEW_HLSL
 "  float4 wc;  /* near, far, 1 / m00, 1 / m11 */\n"
 "  float4 wk;  /* 1 / L, least f, far fade start, end (distances) */\n"
 "  float4 wt;  /* the twins' size in texels w, h; texels per host px; view */\n"
+"#ifdef K_FLUID\n"
+"  float4 wf;  /* fluids: 1 / depth, 1 / edge, darkness, least edge share */\n"
+"#endif\n"
 "};\n"
 "#define W_CS (K_WATER & 3u)\n"
 "float4 w_texel(uint st, float2 c, float4 g) {\n"
@@ -920,6 +940,71 @@ HOSTFX_VIEW_HLSL
 "  int2 p = clamp(int2(tc), int2(0, 0), int2(wt.xy) - 1);\n"
 "  return wz.Load(int3(p, 0));\n"
 "}\n"
+"#ifdef K_FLUID\n"
+"float4 ps_water(V i) : SV_Target {\n"
+"  float4 T[4], Z[4], O[4], o = float4(0, 0, 0, 1);\n"
+"  bool own = mode.z != 0 || tnear.x != 0.0 || tnear.y != 0.0;\n"
+"  if (own) {\n"
+"    o = ps(i);\n"
+"    if (tnear.x != 0.0) return o;\n"
+"  }\n"
+"  PIX = i.p.xy;\n"
+"  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
+"  float4 g0 = grad(0, i.t0), g1 = grad(1, i.t1);\n"
+"  float4 g2 = grad(2, i.t2), g3 = grad(3, i.t3);\n"
+"  float4 gc = grad(W_CS, c);\n"
+"  T[0] = T[1] = T[2] = T[3] = float4(0, 0, 0, 1);\n"
+"  T[0] = stage_fetch(t0, v0, c0, s0, 0, i.t0, g0, T);\n"
+"  T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
+"  T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
+"  T[3] = stage_fetch(t3, v3, c3, s3, 3, i.t3, g3, T);\n"
+"#ifdef K_WDOT\n"
+"  float2 ub = float2(DOT[W_CS - 1], DOT[W_CS]) * tscale[W_CS].xy;\n"
+"  float2 un = (i.p.xy - wr.xy) / wr.zw;\n"
+"  float4 gu = float4(0, 0, 0, 0);\n"
+"#else\n"
+"  uint ip = (uint)bsc[W_CS].z, im = (uint)bsc[ip].w;\n"
+"  float4 p = T[ip];\n"
+"  float du = (im & 8) ? SG[ip].b : sign3(p.b);\n"
+"  float dv = (im & 4) ? SG[ip].g : sign3(p.g);\n"
+"  float2 ub = (c.xy + float2(bmat[W_CS].x * du + bmat[W_CS].z * dv,\n"
+"                             bmat[W_CS].y * du + bmat[W_CS].w * dv))\n"
+"              * tscale[W_CS].xy;\n"
+"  float2 un = c.xy;\n"
+"  float4 gu = gc;\n"
+"#endif\n"
+"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
+"  float zb = w_dist((i.p.xy - wr.xy) * wt.z);\n"
+"  bool leak = w_dist(ub * wt.xy) < zs;\n"
+"  float4 bent = T[W_CS], bed = bent;\n"
+"  if (leak) {\n"
+"    bed = w_texel(W_CS, un, gu);\n"
+"#ifndef K_WDOT\n"
+"    if (((K_PROG >> (W_CS * 5)) & 31) == 7)\n"
+"      bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
+"#endif\n"
+"  }\n"
+"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
+"  Z[0] = O[0] = T[0]; Z[1] = O[1] = T[1];\n"
+"  Z[2] = O[2] = T[2]; Z[3] = O[3] = T[3];\n"
+"  Z[W_CS] = float4(0, 0, 0, bent.a); O[W_CS] = float4(1, 1, 1, bent.a);\n"
+"  float4 pz = combine(i.d0, i.d1, i.fog, Z);\n"
+"  float3 k = combine(i.d0, i.d1, i.fog, O).rgb - pz.rgb;\n"
+"  if (!own) o.a = pz.a;\n"
+"  float op = 1.0 - (k.r + k.g + k.b) / 3.0;\n"
+"  float3 x = saturate(pz.rgb / max(op, 1.0 / 256.0));\n"
+"  float fe = max(1.0 - exp(-t * wf.y), wf.w);\n"
+"  float fd = (1.0 - exp(-t * wf.x)) * saturate(op * 16.0);\n"
+"  float fa = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
+"  float3 r = lerp(pz.rgb + k * bed.rgb, x * wf.z, fd);\n"
+"  r = lerp(bed.rgb, r, fe);\n"
+"  r = lerp(r, pz.rgb + k * bent.rgb, fa);\n"
+"  if (wt.w == 1.0) return float4(fe, fd, 0.0, o.a);\n"
+"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, fe, 0.0, o.a);\n"
+"  return float4(saturate(r), o.a);\n"
+"}\n"
+"#else\n"
 "float4 ps_water(V i) : SV_Target {\n"
 "  float4 T[4];\n"
 "  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
@@ -953,7 +1038,8 @@ HOSTFX_VIEW_HLSL
 "  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
 "  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
 "  return o;\n"
-"}\n";
+"}\n"
+"#endif\n";
 
 /* Better water's copy (water_take): the view's rectangle of the colour
  * surface and its depth buffer into the two twins the water shader reads,

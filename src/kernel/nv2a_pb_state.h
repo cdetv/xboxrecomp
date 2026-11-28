@@ -473,14 +473,22 @@ typedef struct {
  *                     bed; 0 = 250), p8 the least of it anywhere (0..1, the
  *                     shore), p9 a debug view of clear water (0 off, 1 that
  *                     share in grey, 2 red where the bent spot is above the
- *                     water), p10-p14 reserved (0), p15 the kind for every
+ *                     water), p10 coloured fluids' depth scale (world
+ *                     units: fluid t thick goes 1 - exp(-t / p10) of the
+ *                     way to its own colour times p12; 0 = fluids drawn as
+ *                     the title's), p11 their edge scale (the bank shows
+ *                     its bed until the fluid is about p11 thick; 0 = 40),
+ *                     p12 the darkness of their deep colour (0..2, 1 = the
+ *                     fluid's own colour), p13 the least edge share (0..1),
+ *                     p14 reserved (0), p15 the kind for every
  *                     water batch of this frame (NV_HOST_WATER_KIND_*: 0 by
- *                     the rule below). Floats: p2-p8. Bit 4 of p1
+ *                     the rule below). Floats: p2-p8, p10-p13. Bit 4 of p1
  *                     (NV_HOST_WATER_HALF): the copy at half size (a quarter
  *                     of the pixels; for weak graphics cards). Clear water
  *                     (bit 0) draws a clear batch with the back end's water
- *                     shader on the copy; without bit 0 the copy only tells
- *                     batches apart (the debug view).
+ *                     shader on the copy (and, while p10 is set, a coloured
+ *                     one with its fluid variant); without bit 0 the copy
+ *                     only tells batches apart (the debug view).
  *   NV_HOST_FX_WATER_PASS p0 = 1: the water window opens (the title's draws
  *                     that may hold water follow; ask for it right after
  *                     the title's copy), p0 = 0: it closes. Between them, a
@@ -489,8 +497,9 @@ typedef struct {
  *                     dot-product stage is a water batch; its kind by rule:
  *                     coloured when its colour texture (the last bound 2D
  *                     stage after that one) is at most 64 texels on both
- *                     sides (a fluid's tile), else clear (a light map, or
- *                     none).
+ *                     sides (a fluid's tile) and it is unblended (a blended
+ *                     one is a small sprite bending the copy: left as
+ *                     drawn), else clear (a light map, or none).
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 14 or more. */
 #define NV_HOST_SUBCH    7u
