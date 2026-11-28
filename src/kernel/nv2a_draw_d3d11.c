@@ -5975,7 +5975,7 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     const float zn = host_float(s_water.p[2]), zf = host_float(s_water.p[3]);
     const float m00 = host_float(s_water.p[4]), m11 = host_float(s_water.p[5]);
     float x0, y0, w, h, scale, sk[8], wk[WATER_CB_FLOATS], len, least;
-    float fd, fe, fk, fl;
+    float fd, fl;
     uint32_t tw, th;
     D3D11_TEXTURE2D_DESC sd;
     D3D11_MAPPED_SUBRESOURCE map;
@@ -6074,15 +6074,13 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     wk[10] = 0.8f * zf; wk[11] = 0.95f * zf;
     wk[12] = (float)tw; wk[13] = (float)th; wk[14] = scale;
     wk[15] = (float)(s_water.p[9] & 3u);
-    /* Coloured fluids (p10-p13; water_word draws none while p10 is 0). */
+    /* Coloured fluids (p10 depth, p11 least; water_word draws none while
+     * p10 is 0). */
     fd = host_float(s_water.p[10]);
-    fe = host_float(s_water.p[11]);
-    fk = host_float(s_water.p[12]);
-    fl = host_float(s_water.p[13]);
+    fl = host_float(s_water.p[11]);
     wk[16] = fd > 0.0f ? 1.0f / fd : 0.0f;
-    wk[17] = 1.0f / (fe > 0.0f ? fe : 40.0f);
-    wk[18] = fk > 0.0f ? (fk < 2.0f ? fk : 2.0f) : 0.0f;
-    wk[19] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
+    wk[17] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
+    wk[18] = wk[19] = 0.0f;
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &map))) {
         s_stat.water_skipped++;
@@ -6103,11 +6101,10 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
         fprintf(stderr, "[GPU] d3d11: water: the title's copy texture is %08X;"
                 " surface %08X, the view %.0f,%.0f %.0fx%.0f kept at %ux%u"
                 " (flags %u, kind %u, depth scale %g, least %g; fluids depth"
-                " %g, edge %g, dark %g, least %g)%c",
+                " %g, least %g)%c",
                 s_water.copy_addr, s_surf[si].addr, (double)x0, (double)y0,
                 (double)w, (double)h, tw, th, s_water.p[1], s_water.p[15],
-                (double)len, (double)least, (double)fd, (double)fe,
-                (double)fk, (double)fl, 10);
+                (double)len, (double)least, (double)fd, (double)fl, 10);
     }
     if (g_pb_ftrace == 2)
         fprintf(stderr, "[FTRACE]     host water copy%s on %08X: the view"
@@ -6191,6 +6188,12 @@ static uint32_t batch_water_kind(uint32_t bound, uint32_t prog, int *copy_st,
     if (s_water.p[15] >= NV_HOST_WATER_KIND_CLEAR
         && s_water.p[15] <= NV_HOST_WATER_KIND_ORIGINAL)
         return s_water.p[15];
+    /* The copy read through DOT_ST is a fluid's whatever its colour tile:
+     * Conker's slime has a 64-texel one, its prune juice trough a larger one
+     * (taken for clear water, which reads through bump-env only, it was
+     * drawn as the title's; 2026-11-28). */
+    if (((prog >> (cs * 5)) & 31u) == TSM_DOT_ST)
+        return NV_HOST_WATER_KIND_COLOURED;
     /* A blended batch with a small tile is no fluid's surface (those are
      * unblended): small sprites that bend the copy (a title's 4-corner ones
      * with a 64x64 mask round a swimmer: ripple rings or splashes). */

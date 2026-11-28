@@ -908,21 +908,20 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * return ps's depth as is.
  *
  * K_FLUID (a coloured fluid: sewage, juice, slime, pools; WATER_W_FLUID):
- * the title's combiner run with the bed set to black and to white gives
- * the fluid's look over any bed, P + K * bed, exactly where its water
- * mixes lerp(copy, colour, a) and then fogs, and from it the fluid's own
- * colour X = P / (1 - K). Deep, the look goes over to X times wf.z (the
- * darkness) by 1 - exp(-t * wf.x); at the bank the bed shows, by the edge
- * share 1 - exp(-t * wf.y) (at least wf.w). Where the title made the fluid
- * clear (1 - K near 0: a vertex alpha of 0) it stays the title's mix. The
- * bed is the sharp copy, read unbent where the bent spot is above the
- * fluid; far away (wk.zw) the title's look. K_WDOT: the copy is read
+ * clear water's rule with the fluid's own values: o = lerp(bed, look, f),
+ * f = max(1 - exp(-t * wf.x), wf.y), the look the title's combiner run
+ * over the sharp bed. Deep, the fluid is the title's look, never murkier:
+ * a first version went over to an opaque deep colour, which hid what the
+ * title shows through the fluid (UBend's pipe a dark blob, the slime seen
+ * at a low angle a flat picture; Conker 2026-11-28). wf.y keeps some of
+ * the fluid's colour where it is thinnest (a shallow trough of juice). The
+ * bed is read unbent where the bent spot is above the fluid; far away
+ * (wk.zw) the title's look over the bent copy. K_WDOT: the copy is read
  * through DOT_ST at (the previous stage's dot, its own), so the unbent
  * spot is the pixel's own. ps itself runs only for what it alone does:
- * an alpha test (mode.z), the receiver passes (tnear). Debug views: share
- * = the edge share red, the deep share green; leak as clear water's.
- * Clear water's text, as the preprocessor leaves it, is unchanged by this
- * (its shaders keep their cached names). */
+ * an alpha test (mode.z), the receiver passes (tnear). Debug views as
+ * clear water's. Clear water's text, as the preprocessor leaves it, is
+ * unchanged by this (its shaders keep their cached names). */
 static const char s_hlsl_water[] =
 HOSTFX_VIEW_HLSL
 "Texture2D<float> wz : register(t5);\n"
@@ -932,7 +931,7 @@ HOSTFX_VIEW_HLSL
 "  float4 wk;  /* 1 / L, least f, far fade start, end (distances) */\n"
 "  float4 wt;  /* the twins' size in texels w, h; texels per host px; view */\n"
 "#ifdef K_FLUID\n"
-"  float4 wf;  /* fluids: 1 / depth, 1 / edge, darkness, least edge share */\n"
+"  float4 wf;  /* fluids: 1 / depth, the least share, 0, 0 */\n"
 "#endif\n"
 "};\n"
 "#define W_CS (K_WATER & 3u)\n"
@@ -947,7 +946,7 @@ HOSTFX_VIEW_HLSL
 "}\n"
 "#ifdef K_FLUID\n"
 "float4 ps_water(V i) : SV_Target {\n"
-"  float4 T[4], Z[4], O[4], o = float4(0, 0, 0, 1);\n"
+"  float4 T[4], o = float4(0, 0, 0, 1);\n"
 "  bool own = mode.z != 0 || tnear.x != 0.0 || tnear.y != 0.0;\n"
 "  if (own) {\n"
 "    o = ps(i);\n"
@@ -992,22 +991,17 @@ HOSTFX_VIEW_HLSL
 "  }\n"
 "  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
 "  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
-"  Z[0] = O[0] = T[0]; Z[1] = O[1] = T[1];\n"
-"  Z[2] = O[2] = T[2]; Z[3] = O[3] = T[3];\n"
-"  Z[W_CS] = float4(0, 0, 0, bent.a); O[W_CS] = float4(1, 1, 1, bent.a);\n"
-"  float4 pz = combine(i.d0, i.d1, i.fog, Z);\n"
-"  float3 k = combine(i.d0, i.d1, i.fog, O).rgb - pz.rgb;\n"
-"  if (!own) o.a = pz.a;\n"
-"  float op = 1.0 - (k.r + k.g + k.b) / 3.0;\n"
-"  float3 x = saturate(pz.rgb / max(op, 1.0 / 256.0));\n"
-"  float fe = max(1.0 - exp(-t * wf.y), wf.w);\n"
-"  float fd = (1.0 - exp(-t * wf.x)) * saturate(op * 16.0);\n"
+"  float4 lb = combine(i.d0, i.d1, i.fog, T), ld = lb;\n"
+"  if (leak) {\n"
+"    T[W_CS] = float4(bed.rgb, bent.a);\n"
+"    ld = combine(i.d0, i.d1, i.fog, T);\n"
+"  }\n"
+"  if (!own) o.a = lb.a;\n"
 "  float fa = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
-"  float3 r = lerp(pz.rgb + k * bed.rgb, x * wf.z, fd);\n"
-"  r = lerp(bed.rgb, r, fe);\n"
-"  r = lerp(r, pz.rgb + k * bent.rgb, fa);\n"
-"  if (wt.w == 1.0) return float4(fe, fd, 0.0, o.a);\n"
-"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, fe, 0.0, o.a);\n"
+"  float f = max(1.0 - exp(-t * wf.x), wf.y);\n"
+"  if (wt.w == 1.0) return float4((float3)lerp(f, 1.0, fa), o.a);\n"
+"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"  float3 r = lerp(lerp(bed.rgb, ld.rgb, f), lb.rgb, fa);\n"
 "  return float4(saturate(r), o.a);\n"
 "}\n"
 "#else\n"

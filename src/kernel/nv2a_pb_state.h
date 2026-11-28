@@ -474,15 +474,13 @@ typedef struct {
  *                     shore), p9 a debug view of clear water (0 off, 1 that
  *                     share in grey, 2 red where the bent spot is above the
  *                     water), p10 coloured fluids' depth scale (world
- *                     units: fluid t thick goes 1 - exp(-t / p10) of the
- *                     way to its own colour times p12; 0 = fluids drawn as
- *                     the title's), p11 their edge scale (the bank shows
- *                     its bed until the fluid is about p11 thick; 0 = 40),
- *                     p12 the darkness of their deep colour (0..2, 1 = the
- *                     fluid's own colour), p13 the least edge share (0..1),
- *                     p14 reserved (0), p15 the kind for every
- *                     water batch of this frame (NV_HOST_WATER_KIND_*: 0 by
- *                     the rule below). Floats: p2-p8, p10-p13. Bit 4 of p1
+ *                     units, as p7 for clear water: fluid t thick keeps
+ *                     1 - exp(-t / p10) of the title's look over its bed;
+ *                     0 = fluids drawn as the title's), p11 their least
+ *                     share (0..1, as p8), p12-p14 reserved (0), p15 the
+ *                     kind for every water batch of this frame
+ *                     (NV_HOST_WATER_KIND_*: 0 by the rule below). Floats:
+ *                     p2-p8, p10-p11. Bit 4 of p1
  *                     (NV_HOST_WATER_HALF): the copy at half size (a quarter
  *                     of the pixels; for weak graphics cards). Clear water
  *                     (bit 0) draws a clear batch with the back end's water
@@ -495,7 +493,8 @@ typedef struct {
  *                     batch that reads the last
  *                     WATER_COPY's texture (p0 there) through a bump-env or
  *                     dot-product stage is a water batch; its kind by rule:
- *                     coloured when its colour texture (the last bound 2D
+ *                     coloured when it reads the copy through DOT_ST, or
+ *                     when its colour texture (the last bound 2D
  *                     stage after that one) is at most 64 texels on both
  *                     sides (a fluid's tile) and it is unblended (a blended
  *                     one is a small sprite bending the copy: left as
