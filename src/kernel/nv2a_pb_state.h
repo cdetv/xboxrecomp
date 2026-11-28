@@ -452,8 +452,37 @@ typedef struct {
  *                     for again in a frame, the earlier one is forgotten
  *                     (a full-screen wash drawn after it belongs to the
  *                     picture). A frame without one is all 2D. No params.
- * Numbers 5..7 are taken on the frame-interpolation branch, 8 / 9 are kept
- * for water: a new effect takes 14 or more. */
+ *   NV_HOST_FX_WATER_COPY the title copies the frame for its water now (its
+ *                     refraction picture): the back end copies the current
+ *                     colour surface and its depth buffer as they are (the
+ *                     water's bed, before anything the water hides), for the
+ *                     water window that follows. Only on a frame-sized
+ *                     surface with a depth buffer, and only while the title
+ *                     drew water lately: otherwise the copy is taken at the
+ *                     window's first water batch (a title or view without
+ *                     water costs nothing). p0 the guest address of the
+ *                     title's own copy texture (the one its water batches
+ *                     read), p1 flags (NV_HOST_WATER_*: bit 0 clear water,
+ *                     bit 1 ripples, bit 2 not the first view, bit 3 every
+ *                     water batch tinted by its kind, a debug view), p2/p3
+ *                     the camera's near/far planes, p4/p5 its projection's x
+ *                     / y scale (m00, m11), p6 the title's clock in seconds
+ *                     (standing still while the game is paused), p7-p14
+ *                     reserved (0), p15 the kind for every water batch of
+ *                     this frame (NV_HOST_WATER_KIND_*: 0 by the rule below).
+ *                     Floats: p2-p6.
+ *   NV_HOST_FX_WATER_PASS p0 = 1: the water window opens (the title's draws
+ *                     that may hold water follow; ask for it right after
+ *                     the title's copy), p0 = 0: it closes. Between them, a
+ *                     batch that reads the last
+ *                     WATER_COPY's texture (p0 there) through a bump-env or
+ *                     dot-product stage is a water batch; its kind by rule:
+ *                     coloured when its colour texture (the last bound 2D
+ *                     stage after that one) is at most 64 texels on both
+ *                     sides (a fluid's tile), else clear (a light map, or
+ *                     none).
+ * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
+ * takes 14 or more. */
 #define NV_HOST_SUBCH    7u
 #define NV_HOST_PARAMS   16u            /* 0x0800..0x083C, below NV_HOST_EFFECT */
 #define NV_HOST_PARAM(i) (0x0800u + 4u * (i))
@@ -461,6 +490,16 @@ typedef struct {
 #define NV_HOST_FX_DOF   1u
 #define NV_HOST_FX_WIRE  2u
 #define NV_HOST_FX_ASPECT 3u
+#define NV_HOST_FX_WATER_COPY 8u
+#define NV_HOST_WATER_CLEAR   1u        /* NV_HOST_FX_WATER_COPY p1 bits */
+#define NV_HOST_WATER_RIPPLES 2u
+#define NV_HOST_WATER_VIEW    4u
+#define NV_HOST_WATER_MASK    8u
+#define NV_HOST_WATER_KIND_RULE     0u  /* NV_HOST_FX_WATER_COPY p15 */
+#define NV_HOST_WATER_KIND_CLEAR    1u
+#define NV_HOST_WATER_KIND_COLOURED 2u
+#define NV_HOST_WATER_KIND_ORIGINAL 3u
+#define NV_HOST_FX_WATER_PASS 9u
 #define NV_HOST_FX_AO    10u
 #define NV_HOST_AO_ALONE   1u           /* NV_HOST_FX_AO p6 bits */
 #define NV_HOST_AO_STENCIL 2u
