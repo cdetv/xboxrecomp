@@ -5890,8 +5890,12 @@ static int s_wmask_tried;
 /* Presents without a water batch after which a copy mark is held until a
  * water batch needs it (d3d_host_water_copy). */
 #define WATER_IDLE 120u
-/* cbuffer W's floats (s_hlsl_water): wr wc wk wt, then wf (fluids). */
-#define WATER_CB_FLOATS 20u
+/* cbuffer W's floats (s_hlsl_water): wr wc wk wt wu, then wf (fluids). */
+#define WATER_CB_FLOATS 24u
+/* The view from under water (wu.w): the eye counts as below the surface
+ * only when more than this many world units below it (and the pixel's spot
+ * as many above the eye), so the eye at the surface's height keeps one look. */
+#define WATER_UNDER_MARGIN 1.0f
 
 static float host_float(uint32_t bits);
 
@@ -6085,13 +6089,22 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     wk[10] = 0.8f * zf; wk[11] = 0.95f * zf;
     wk[12] = (float)tw; wk[13] = (float)th; wk[14] = scale;
     wk[15] = (float)(s_water.p[9] & 3u);
+    /* The world's up in camera space (p16-p18; all 0: not known, no guard)
+     * and the margin: where the eye is below the surface the title's look is
+     * kept (ps_water's w_below). */
+    wk[16] = host_float(s_water.p[16]);
+    wk[17] = host_float(s_water.p[17]);
+    wk[18] = host_float(s_water.p[18]);
+    if (!(wk[16] == wk[16]) || !(wk[17] == wk[17]) || !(wk[18] == wk[18]))
+        wk[16] = wk[17] = wk[18] = 0.0f;
+    wk[19] = WATER_UNDER_MARGIN;
     /* Coloured fluids (p10 depth, p11 least; water_word draws none while
      * p10 is 0). */
     fd = host_float(s_water.p[10]);
     fl = host_float(s_water.p[11]);
-    wk[16] = fd > 0.0f ? 1.0f / fd : 0.0f;
-    wk[17] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
-    wk[18] = wk[19] = 0.0f;
+    wk[20] = fd > 0.0f ? 1.0f / fd : 0.0f;
+    wk[21] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
+    wk[22] = wk[23] = 0.0f;
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &map))) {
         s_stat.water_skipped++;

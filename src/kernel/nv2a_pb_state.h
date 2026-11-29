@@ -377,7 +377,7 @@ typedef struct {
  * state. Not 0x0100: the walk (nv2a_pb_scan.c) takes a NO_OPERATION with
  * a parameter on any subchannel for a software-method trap, and a float
  * parameter there sent the title's interrupt handler garbage (a crash).
- *   NV_HOST_PARAM(i)  0x0800 + 4 i, i < NV_HOST_PARAMS (16): parameter i;
+ *   NV_HOST_PARAM(i)  0x0800 + 4 i, i < NV_HOST_PARAMS (32): parameter i;
  *                     each keeps its value until set again
  *   NV_HOST_EFFECT    0x0880: run effect `param` with the parameters set
  * Effects (back end host_effect):
@@ -488,8 +488,17 @@ typedef struct {
  *                     / 160) and the shade on their slopes (bits 24-31,
  *                     percent lighter / darker), p15 the
  *                     kind for every water batch of this frame
- *                     (NV_HOST_WATER_KIND_*: 0 by the rule below). Floats:
- *                     p2-p8, p10-p13. The ripples drift along the current
+ *                     (NV_HOST_WATER_KIND_*: 0 by the rule below), p16-p18
+ *                     the world's up in the camera space of hostfx_view.h (x
+ *                     right, y up, z the distance in front): the world
+ *                     height of a point v over the camera's is dot(p16-p18,
+ *                     v); all 0 = not known. Where the eye is below the water
+ *                     surface (the pixel's spot above the eye and the eye
+ *                     under the surface's own plane, both by more than a
+ *                     world unit) a water batch keeps the title's look: from
+ *                     below, the copy behind the surface holds what is above
+ *                     the water, not its bed. Floats: p2-p8, p10-p13,
+ *                     p16-p18. The ripples drift along the current
  *                     the back end works out per water mesh from the
  *                     title's swirl and the mesh (water_flow.c), on the
  *                     title's clock (p6). Bit 4 of p1
@@ -555,7 +564,7 @@ typedef struct {
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
-#define NV_HOST_PARAMS   16u            /* 0x0800..0x083C, below NV_HOST_EFFECT */
+#define NV_HOST_PARAMS   32u            /* 0x0800..0x087C, below NV_HOST_EFFECT */
 #define NV_HOST_PARAM(i) (0x0800u + 4u * (i))
 #define NV_HOST_EFFECT   0x0880u
 #define NV_HOST_FX_DOF   1u

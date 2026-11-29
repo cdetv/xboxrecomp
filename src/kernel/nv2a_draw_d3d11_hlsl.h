@@ -939,7 +939,13 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * receiver passes itself with that bend (ps would take the title's), then
  * clear water's lerp to the bed, a shade by the slope (fe.x: the surface,
  * which shows on deep water too) and sparkles (fd.z). Behind its own
- * #ifdef like the fluids': clear water without ripples keeps its text. */
+ * #ifdef like the fluids': clear water without ripples keeps its text.
+ *
+ * Every variant first asks w_below: where the eye is below the surface (a
+ * free or photo camera under the water while the title still draws as if
+ * above it) the title's look is kept (ps), as the copy behind the surface
+ * then holds what is above the water, not its bed: thinned by that "depth"
+ * the surface's underside became a clear window onto the world above. */
 static const char s_hlsl_water[] =
 HOSTFX_VIEW_HLSL
 "Texture2D<float> wz : register(t5);\n"
@@ -974,6 +980,7 @@ HOSTFX_VIEW_HLSL
 "  float4 wc;  /* near, far, 1 / m00, 1 / m11 */\n"
 "  float4 wk;  /* 1 / L, least f, far fade start, end (distances) */\n"
 "  float4 wt;  /* the twins' size in texels w, h; texels per host px; view */\n"
+"  float4 wu;  /* the world's up in camera space (0: not known); margin */\n"
 "#ifdef K_FLUID\n"
 "  float4 wf;  /* fluids: 1 / depth, the least share, 0, 0 */\n"
 "#endif\n"
@@ -987,6 +994,30 @@ HOSTFX_VIEW_HLSL
 "float w_dist(float2 tc) {\n"
 "  int2 p = clamp(int2(tc), int2(0, 0), int2(wt.xy) - 1);\n"
 "  return wz.Load(int3(p, 0));\n"
+"}\n"
+"/* The eye below the water surface (the view from under water). Seen from\n"
+"   below, the copy behind the surface holds what is above the water\n"
+"   (farther than the surface: the thickness comes out positive), not the\n"
+"   bed, so the title's look is kept there. Below: the pixel's spot more\n"
+"   than wu.w above the eye in the world (wu.xyz the world's up in camera\n"
+"   space) and the eye more than wu.w under the surface's own plane there\n"
+"   (the height alone would take the top of a river rising away from a low\n"
+"   camera for its underside). wu.xyz 0: not known, never below. */\n"
+"bool w_below(float4 pos) {\n"
+"  float zs = hfx_dist(pos.z, wc.x, wc.y);\n"
+"  float2 ndc = (pos.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float3 v = float3(ndc * wc.zw * zs, zs);\n"
+"  float3 n = cross(ddx(v), ddy(v));\n"
+"  if (dot(n, wu.xyz) < 0.0) n = -n;\n"
+"  return dot(wu.xyz, wu.xyz) > 0.0 && dot(v, wu.xyz) > wu.w\n"
+"         && dot(n, v) > wu.w * length(n);\n"
+"}\n"
+"/* The title's look where the eye is below the surface; the debug views\n"
+"   (share, leak, flow) show those pixels blue. */\n"
+"float4 w_under(V i) {\n"
+"  float4 o = ps(i);\n"
+"  if (tnear.x == 0.0 && wt.w != 0.0) o.rgb = float3(0.1, 0.35, 1.0);\n"
+"  return o;\n"
 "}\n"
 "#ifdef K_RING\n"
 "float w_rh(float2 u) {\n"
@@ -1047,6 +1078,7 @@ HOSTFX_VIEW_HLSL
 "#endif\n"
 "#ifdef K_FLUID\n"
 "float4 ps_water(V i) : SV_Target {\n"
+"  if (w_below(i.p)) return w_under(i);\n"
 "  float4 T[4], o = float4(0, 0, 0, 1);\n"
 "  bool own = mode.z != 0 || tnear.x != 0.0 || tnear.y != 0.0;\n"
 "  if (own) {\n"
@@ -1120,6 +1152,7 @@ HOSTFX_VIEW_HLSL
 "  return (a * (1.0 - w) + b * w) * rsqrt((1.0 - w) * (1.0 - w) + w * w);\n"
 "}\n"
 "float4 ps_water(V i) : SV_Target {\n"
+"  if (w_below(i.p)) return w_under(i);\n"
 "  float4 T[4];\n"
 "  PIX = i.p.xy;\n"
 "  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
@@ -1225,6 +1258,7 @@ HOSTFX_VIEW_HLSL
 "}\n"
 "#else\n"
 "float4 ps_water(V i) : SV_Target {\n"
+"  if (w_below(i.p)) return w_under(i);\n"
 "  float4 T[4];\n"
 "  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
 "  float4 g0 = grad(0, i.t0), g1 = grad(1, i.t1), g2 = grad(2, i.t2);\n"
