@@ -529,6 +529,9 @@ static struct {
                                          * not ready yet (drawn as the title's) */
     uint32_t water_fluids;              /* of water_drawn: coloured fluids */
     uint32_t water_flow;                /* of water_drawn: with ripples */
+    uint32_t water_rings;               /* of water_drawn: with the rings */
+    uint32_t rip_steps, rip_rings;      /* ring sheet steps; rings taken */
+    uint32_t rip_resets, rip_idle;      /* sheets cleared; marks, no water */
     uint32_t zeta_reads, zeta_unhandled;
     uint32_t stale_reads, rtt_old, rtt_twin;
     uint32_t evictions, evicted_reads;
@@ -644,12 +647,12 @@ static void ct_report(void)
  * makes slow: a big render size, see which draws fill the most. */
 enum { GT_OPAQUE, GT_BLEND, GT_COPY, GT_ZCOPY, GT_CLEAR, GT_DOF, GT_AO,
        GT_MBLUR, GT_POST, GT_OVERLAY, GT_MOVIE, GT_WATER, GT_WATERDRAW,
-       GT_N };
+       GT_RINGS, GT_N };
 static const char *const GT_NAME[GT_N] = {
     "opaque draws", "blended draws", "surface copies", "depth reads",
     "clears", "depth of field", "ambient occlusion", "motion blur",
     "frame to screen (filters)", "menus", "movie upscaling",
-    "water copies", "clear water draws"
+    "water copies", "clear water draws", "water ring steps"
 };
 #define GT_FRAMES 4
 #define GT_MARKS  4096
@@ -2129,6 +2132,7 @@ typedef struct {
 #define WATER_W_FLUID 0x20u             /* a coloured fluid (K_FLUID) */
 #define WATER_W_DOT   0x40u             /* its copy read through DOT_ST */
 #define WATER_W_FLOW  0x80u             /* clear water's ripples (K_FLOW) */
+#define WATER_W_RING  0x100u            /* the rings' wave sheet (K_RING) */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
@@ -2255,7 +2259,8 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
  * the plain source (and every cached shader's name) is untouched. A
  * coloured fluid's word (WATER_W_FLUID) adds K_FLUID, one that reads the
  * copy through DOT_ST (WATER_W_DOT) K_WDOT, clear water with ripples
- * (WATER_W_FLOW) K_FLOW: their code sits behind those, so clear water's
+ * (WATER_W_FLOW) K_FLOW, any of them with the rings' wave sheet
+ * (WATER_W_RING) K_RING: their code sits behind those, so clear water's
  * text, as the preprocessor leaves it, and its shaders' names stay as they
  * were. */
 static char *ps_spec_source_water(const PsKey *k, uint32_t water)
@@ -2267,15 +2272,16 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
     if (!base)
         return NULL;
     bn = strlen(base);
-    n = bn + sizeof s_hlsl_water + 160;
+    n = bn + sizeof s_hlsl_water + 200;
     if (!(src = (char *)malloc(n))) {
         free(base);
         return NULL;
     }
-    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s", water,
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s", water,
                   (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
                   (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "",
-                  (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "");
+                  (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "",
+                  (water & WATER_W_RING) ? "#define K_RING 1\n" : "");
     memcpy(src + at, base, bn);
     memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
     free(base);
@@ -6651,6 +6657,322 @@ static int wflow_constants(const WFlowState *st)
     return 1;
 }
 
+/* Better water's rings (NV_HOST_FX_WATER_RIPPLES / _RINGS): rings spreading
+ * where bodies and drops meet the water. Per view a wave sheet of RIP_N x
+ * RIP_N cells of RIP_CELL world units round the player, in two RG32F
+ * textures, each texel the height now (r) and a step before (g). A step
+ * (s_hlsl_rsheet) is the wave equation with a damping, at a fixed RIP_STEP
+ * of the title's clock, at most RIP_MAX_STEPS a frame: 30 and 240 fps give
+ * the same rings, and photo mode (the clock stands still) freezes them. New
+ * rings dip it at the frame's first step. It moves with the player in whole
+ * cells, its content shifted the other way (rings stay where they are in
+ * the world), and its border soaks rings up. The water shader (K_RING)
+ * reads it at each pixel's spot in the world -- the pixel's camera-space
+ * point from its own depth (as for the thickness) through the rows the
+ * title sends -- blended between the last two steps by how far the clock
+ * is past the newest, so it moves smoothly at any frame rate. Rings carry
+ * numbers: one already taken is never taken again (a frame drawn twice
+ * adds nothing). Only while water was drawn lately: a level without water
+ * steps nothing. */
+#define RIP_N 256
+#define RIP_CELL 4.0f
+#define RIP_STEP (1.0 / 60.0)
+#define RIP_MAX_STEPS 4
+#define RIP_PEND 96                     /* rings waiting for a step */
+#define RIP_SPLATS 32                   /* rings into one step (cbuffer RS) */
+#define RIP_CB_FLOATS 24                /* cbuffer WR: ra rb rc rd re rf */
+#define RIP_JUMP 512.0f                 /* the player moved this far in one
+                                         * frame: a warp, a new level */
+typedef struct {
+    float x, z, r, a;                   /* world spot, radius, dip */
+} RipRing;
+typedef struct {
+    ID3D11Texture2D *tex[2];
+    ID3D11RenderTargetView *rtv[2];
+    ID3D11ShaderResourceView *srv[2];
+    int cur;                            /* the texture with the newest step */
+    int have;                           /* stepped since it was cleared */
+    int ox, oz;                         /* its corner, in cells of the world */
+    float cx, cz;                       /* the centre asked for last */
+    double t;                           /* the title's clock at the newest */
+    uint32_t seq;                       /* the last ring number taken */
+    int seq_have;
+    RipRing pend[RIP_PEND];
+    int npend;
+} RipView;
+static RipView s_rip[4];
+static int s_rip_view = -1;             /* this frame's view with rings on */
+static ID3D11VertexShader *s_rip_vs;
+static ID3D11PixelShader *s_rip_ps;
+static ID3D11Buffer *s_rip_scb;         /* cbuffer RS (the step) */
+static ID3D11Buffer *s_rip_cb;          /* cbuffer WR (the water shader) */
+static int s_rip_tried;
+
+/* The step pass's shaders and the two cbuffers, once. */
+static int rip_setup(void)
+{
+    D3D11_BUFFER_DESC bd;
+    ID3DBlob *vs, *ps;
+
+    if (s_rip_tried)
+        return s_rip_ps != NULL;
+    s_rip_tried = 1;
+    vs = compile_src(s_hlsl_rsheet, "hfx_vs", "vs_4_0", 1, NULL);
+    ps = compile_src(s_hlsl_rsheet, "rs_ps", "ps_4_0", 1, NULL);
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = (2u + RIP_SPLATS) * 16u;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (!vs || !ps
+        || FAILED(ID3D11Device_CreateVertexShader(s_dev,
+                ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs),
+                NULL, &s_rip_vs))
+        || FAILED(ID3D11Device_CreatePixelShader(s_dev,
+                ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps),
+                NULL, &s_rip_ps))
+        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_rip_scb))
+        || (bd.ByteWidth = RIP_CB_FLOATS * 4u,
+            FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_rip_cb)))) {
+        if (s_rip_ps)
+            ID3D11PixelShader_Release(s_rip_ps);
+        s_rip_ps = NULL;
+    }
+    if (vs)
+        ID3D10Blob_Release(vs);
+    if (ps)
+        ID3D10Blob_Release(ps);
+    fprintf(stderr, "[GPU] d3d11: better water's rings %s%c",
+            s_rip_ps ? "ready" : "failed (water without them)", 10);
+    return s_rip_ps != NULL;
+}
+
+/* rv's two textures, once; cleared. */
+static int rip_textures(RipView *rv)
+{
+    static const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    int i;
+
+    if (rv->srv[1])
+        return 1;
+    for (i = 0; i < 2; i++)
+        if (!water_twin(&rv->tex[i], &rv->rtv[i], &rv->srv[i],
+                        DXGI_FORMAT_R32G32_FLOAT, RIP_N, RIP_N))
+            return 0;
+    for (i = 0; i < 2; i++)
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rv->rtv[i], zero);
+    return 1;
+}
+
+/* One step of rv's sheet into its other texture: its corner moved to
+ * (nx, nz) (the content shifted the other way), with its waiting rings
+ * when rings (into its new cells), c2 the wave's (speed x step / cell)^2,
+ * damp what is left of a wave after the step. Leaves no target or view
+ * bound, as water_take. */
+static void rip_step(RipView *rv, int nx, int nz, int rings, float c2,
+                     float damp, float dip)
+{
+    static ID3D11ShaderResourceView *const none[1] = { NULL };
+    float cb[(2 + RIP_SPLATS) * 4];
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+    int i, n = 0, dst = 1 - rv->cur;
+
+    memset(cb, 0, sizeof cb);
+    cb[0] = (float)(nx - rv->ox);
+    cb[1] = (float)(nz - rv->oz);
+    cb[2] = c2;
+    cb[3] = damp;
+    if (rings) {
+        for (i = 0; i < rv->npend && n < RIP_SPLATS; i++) {
+            const RipRing *g = &rv->pend[i];
+            float r = g->r / RIP_CELL, *o = &cb[(2 + n) * 4];
+            if (r < 0.75f)
+                r = 0.75f;
+            o[0] = g->x / RIP_CELL - (float)nx;
+            o[1] = g->z / RIP_CELL - (float)nz;
+            o[2] = 1.0f / (r * r);
+            o[3] = g->a * dip;
+            if (o[0] > -8.0f && o[1] > -8.0f && o[0] < RIP_N + 8.0f
+                && o[1] < RIP_N + 8.0f && o[3] > 0.0f)
+                n++;
+        }
+        s_stat.rip_rings += (uint32_t)n;
+        rv->npend = 0;
+    }
+    cb[4] = (float)n;
+    rv->ox = nx;
+    rv->oz = nz;
+    if (!buf_fill(s_rip_scb, cb, sizeof cb))
+        return;
+    vp.TopLeftX = vp.TopLeftY = 0.0f;
+    vp.Width = vp.Height = (float)RIP_N;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    sc.left = sc.top = 0;
+    sc.right = sc.bottom = RIP_N;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rv->rtv[dst], NULL);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_rip_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_rip_ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 2, 1, &s_rip_scb);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &rv->srv[rv->cur]);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, none);
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+    rv->cur = dst;
+    s_stat.rip_steps++;
+    gt_mark(GT_RINGS, GT_KEYS);
+}
+
+/* NV_HOST_FX_WATER_RINGS: new rings for a view's sheet, each taken once
+ * (by its number). */
+static void d3d_host_water_rings(const uint32_t *p)
+{
+    RipView *rv = &s_rip[p[0] & 3u];
+    uint32_t n = (p[0] >> 2) & 15u, seq0 = p[0] >> 8, i;
+    const float bx = host_float(p[1]), bz = host_float(p[2]);
+
+    if (n > NV_HOST_RINGS_MAX)
+        n = NV_HOST_RINGS_MAX;
+    for (i = 0; i < n; i++) {
+        const uint32_t s = (seq0 + i) & 0xFFFFFFu, w = p[3 + i];
+        int dx = (int)(w & 0x7FFu), dz = (int)((w >> 11) & 0x7FFu);
+        float a;
+        RipRing *g;
+        if (rv->seq_have && ((s - rv->seq - 1u) & 0xFFFFFFu) >= 0x800000u)
+            continue;                   /* taken already */
+        rv->seq = s;
+        rv->seq_have = 1;
+        if (rv->npend >= RIP_PEND)
+            continue;
+        if (dx >= 1024)
+            dx -= 2048;
+        if (dz >= 1024)
+            dz -= 2048;
+        a = (float)(w >> 27) / 31.0f;
+        g = &rv->pend[rv->npend++];
+        g->x = bx + (float)dx;
+        g->z = bz + (float)dz;
+        g->r = (float)(((w >> 22) & 31u) + 1u) * 2.0f;
+        g->a = a * a * 8.0f;
+    }
+}
+
+/* NV_HOST_FX_WATER_RIPPLES: a view's sheet stepped to the title's clock,
+ * and cbuffer WR filled for the water window that follows. */
+static void d3d_host_water_ripples(const uint32_t *p)
+{
+    const uint32_t v = p[14] & 3u;
+    RipView *rv = &s_rip[v];
+    const double clock = (double)host_float(p[10]);
+    const float cx = host_float(p[8]), cz = host_float(p[9]);
+    const float speed = host_float(p[13]), fade = host_float(p[12]);
+    int nx, nz, steps, k;
+    float c2, damp, cb[RIP_CB_FLOATS], frac;
+
+    s_rip_view = -1;
+    if (!s_water.seen_at || s_water.presents - s_water.seen_at > WATER_IDLE) {
+        rv->npend = 0;                  /* no water lately: nothing to do */
+        rv->have = 0;
+        s_stat.rip_idle++;
+        return;
+    }
+    if (!rip_setup() || !rip_textures(rv))
+        return;
+    nx = (int)floorf(cx / RIP_CELL) - RIP_N / 2;
+    nz = (int)floorf(cz / RIP_CELL) - RIP_N / 2;
+    if (!rv->have || clock < rv->t - 0.001 || clock - rv->t > 1.0
+        || fabsf(cx - rv->cx) > RIP_JUMP || fabsf(cz - rv->cz) > RIP_JUMP) {
+        static const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rv->rtv[0], zero);
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rv->rtv[1], zero);
+        if (rv->have)
+            s_stat.rip_resets++;
+        rv->have = 1;
+        rv->t = clock;
+        rv->ox = nx;
+        rv->oz = nz;
+        rv->npend = 0;
+    }
+    rv->cx = cx;
+    rv->cz = cz;
+    steps = (int)floor((clock - rv->t) / RIP_STEP);
+    if (steps > RIP_MAX_STEPS) {        /* a slow frame: catch up, no more */
+        rv->t = clock - RIP_MAX_STEPS * RIP_STEP;
+        steps = RIP_MAX_STEPS;
+    }
+    c2 = speed > 0.0f ? speed * (float)RIP_STEP / RIP_CELL : 0.5f;
+    c2 = c2 * c2 < 0.45f ? c2 * c2 : 0.45f;
+    damp = fade > 0.05f ? expf(-3.0f * (float)RIP_STEP / fade) : 0.9f;
+    for (k = 0; k < steps; k++) {
+        rip_step(rv, k ? rv->ox : nx, k ? rv->oz : nz, k == 0, c2, damp,
+                 host_float(p[15]) > 0.0f ? host_float(p[15]) : 1.0f);
+        rv->t += RIP_STEP;
+    }
+    frac = (float)((clock - rv->t) / RIP_STEP);
+    frac = frac < 0.0f ? 0.0f : frac > 1.0f ? 1.0f : frac;
+    /* cbuffer WR (s_hlsl_water, K_RING): the rows, the sheet, the values. */
+    for (k = 0; k < 8; k++)
+        cb[k] = host_float(p[k]);
+    cb[8] = (float)rv->ox * RIP_CELL;
+    cb[9] = (float)rv->oz * RIP_CELL;
+    cb[10] = 1.0f / ((float)RIP_N * RIP_CELL);
+    cb[11] = frac;
+    cb[12] = host_float(p[11]);                         /* bend */
+    cb[13] = (float)((p[14] >> 16) & 0xFFu) / 100.0f;   /* shade */
+    cb[14] = (float)(p[14] >> 24) / 100.0f;             /* sparkle */
+    cb[15] = (p[14] & NV_HOST_RIPPLES_CHECKER) ? 1.0f : 0.0f;
+    cb[16] = cx;
+    cb[17] = cz;
+    cb[18] = 1.0f / (float)RIP_N;                       /* one cell, in uv */
+    cb[19] = 0.5f / RIP_CELL;                           /* slope per height */
+    cb[20] = cb[21] = cb[22] = cb[23] = 0.0f;
+    if (!buf_fill(s_rip_cb, cb, sizeof cb))
+        return;
+    s_rip_view = (int)v;
+    {
+        /* RECOMP_WATER_LOG=1: every 10 s, the steps against the title's
+         * clock (60 a second of it at any frame rate) and the frames. */
+        static int log = -1;
+        static ULONGLONG t0;
+        static uint32_t st0, pr0;
+        static double c0;
+        ULONGLONG now = GetTickCount64();
+        if (log < 0) {
+            const char *e = getenv("RECOMP_WATER_LOG");
+            log = e && *e == '1';
+        }
+        if (log && v == 0 && !t0) {
+            t0 = now;
+            st0 = s_stat.rip_steps;
+            pr0 = s_water.presents;
+            c0 = clock;
+        } else if (log && v == 0 && now - t0 >= 10000) {
+            fprintf(stderr, "[GPU] d3d11: water rings: %u steps over %.2f s of"
+                    " the title's clock in %u frames (%u rings taken so far,"
+                    " %u sheets cleared)%c", s_stat.rip_steps - st0,
+                    clock - c0, s_water.presents - pr0, s_stat.rip_rings,
+                    s_stat.rip_resets, 10);
+            t0 = now;
+            st0 = s_stat.rip_steps;
+            pr0 = s_water.presents;
+            c0 = clock;
+        }
+    }
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host water ripples, view %u: %d steps"
+                " (clock %.3f), sheet corner %d,%d cells, centre %.0f,%.0f%c",
+                v, steps, clock, rv->ox, rv->oz, (double)cx, (double)cz, 10);
+}
+
 /* The debug view's shaders (NV_HOST_WATER_MASK): the batch's own colour
  * (the one shader's, so slow; a debug view) with its kind's tint over it,
  * blue clear, orange coloured, magenta left as the title draws it (also
@@ -8104,6 +8426,7 @@ static void d3d_draw(void)
     ID3D11PixelShader *mask_ps = NULL;  /* the water debug view's */
     int water_cs = -1;                  /* the stage reading the copy then */
     WFlowState *wflow = NULL;           /* its ripples' flow (K_FLOW) */
+    RipView *wrip = NULL;               /* its view's ring sheet (K_RING) */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -8737,20 +9060,35 @@ static void d3d_draw(void)
                 else
                     wflow = NULL;
             }
+            /* The rings (K_RING): this view's sheet stepped this frame. */
+            if (word && s_rip_view >= 0
+                && !(s_water.p[1] & NV_HOST_WATER_MASK)
+                && s_rip[s_rip_view].have && s_rip_cb)
+                word |= WATER_W_RING;
             if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
                 mask_ps = water_mask_ps(wk);
                 if (mask_ps)
                     s_stat.water_masked++;
             } else if (word) {
                 water_ps = ps_spec_water(&k, word);
+                if (!water_ps && (word & WATER_W_RING)) {
+                    word &= ~WATER_W_RING;      /* still being made */
+                    water_ps = ps_spec_water(&k, word);
+                }
+                if (word & WATER_W_RING)
+                    wrip = &s_rip[s_rip_view];
                 if (!water_ps && (word & WATER_W_FLOW)) {
                     word &= ~WATER_W_FLOW;      /* still being made */
                     wflow = NULL;
                     water_ps = ps_spec_water(&k, word);
                 }
+                if (!water_ps)
+                    wrip = NULL;
                 if (water_ps) {
                     if (wflow)
                         s_stat.water_flow++;
+                    if (wrip)
+                        s_stat.water_rings++;
                     /* The copy's format flags (alpha reads 1, red / blue)
                      * stay the title's copy's: ours holds the same frame.
                      * A DOT_ST read keeps the title's copy at its stage, as
@@ -8782,8 +9120,12 @@ static void d3d_draw(void)
                     cc >= 0 ? g_pb.texs[cc].width : 0u,
                     cc >= 0 ? g_pb.texs[cc].height : 0u,
                     !water_ps ? (mask_ps ? ", tinted" : "")
-                    : (word & WATER_W_FLUID) ? ", drawn as a fluid"
-                    : wflow ? ", drawn clear with ripples" : ", drawn clear",
+                    : (word & WATER_W_FLUID)
+                      ? (wrip ? ", drawn as a fluid with rings"
+                              : ", drawn as a fluid")
+                    : wflow ? (wrip ? ", drawn clear with ripples and rings"
+                                    : ", drawn clear with ripples")
+                    : wrip ? ", drawn clear with rings" : ", drawn clear",
                     10);
     }
     {
@@ -8910,6 +9252,14 @@ static void d3d_draw(void)
             ID3D11DeviceContext_PSSetSamplers(s_ctx, 4, 1, &s_bsamp);
             ID3D11DeviceContext_PSSetSamplers(s_ctx, 5, 1, &s_wrap_samp);
             ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 5, 1, &s_wflow_cb);
+        }
+        if (wrip) {
+            /* The rings (K_RING): the view's sheet at t18 (bilinear clamp,
+             * s6), cbuffer WR at b6. */
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 18, 1,
+                                                     &wrip->srv[wrip->cur]);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 6, 1, &s_bsamp);
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 6, 1, &s_rip_cb);
         }
     }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
@@ -10205,6 +10555,7 @@ static void d3d_present(void)
     s_water.pending = 0;
     s_water.open = 0;
     s_water.presents++;
+    s_rip_view = -1;                    /* and marks its own rings */
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
@@ -10370,6 +10721,13 @@ static void d3d_report(void)
                 s_stat.water_batches[3], s_stat.water_batches[0],
                 s_stat.water_masked, s_stat.water_drawn, s_stat.water_fluids,
                 s_stat.water_flow, s_stat.water_waits, 10);
+    if (s_stat.rip_steps || s_stat.rip_rings || s_stat.rip_idle
+        || s_stat.water_rings)
+        fprintf(stderr, "[GPU] d3d11: water rings: %u sheet steps, %u rings"
+                " taken, %u sheets cleared, %u marks without water lately;"
+                " %u water batches drawn with them%c", s_stat.rip_steps,
+                s_stat.rip_rings, s_stat.rip_resets, s_stat.rip_idle,
+                s_stat.water_rings, 10);
     fprintf(stderr, "[GPU] d3d11: %u texture reads (once per texture per"
             " flip) from guest memory inside a GPU surface or zeta buffer"
             " (stale); surface binds:"
@@ -10722,6 +11080,7 @@ static void d3d_host_water_pass(const uint32_t *p)
                 s_water.pending ? " (the held copy was not needed)" : "", 10);
     s_water.open = 0;
     s_water.pending = 0;
+    s_rip_view = -1;                    /* the next view marks its own */
 }
 
 static void d3d_host_effect(uint32_t id, const uint32_t *p)
@@ -10735,6 +11094,14 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_WATER_PASS) {
         d3d_host_water_pass(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WATER_RINGS) {
+        d3d_host_water_rings(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WATER_RIPPLES) {
+        d3d_host_water_ripples(p);
         return;
     }
 
