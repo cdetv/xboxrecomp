@@ -471,16 +471,28 @@ typedef struct {
  *                     water's depth scale L (world units: water t thick
  *                     keeps 1 - exp(-t / L) of the title's look over its
  *                     bed; 0 = 250), p8 the least of it anywhere (0..1, the
- *                     shore), p9 a debug view of clear water (0 off, 1 that
- *                     share in grey, 2 red where the bent spot is above the
- *                     water), p10 coloured fluids' depth scale (world
+ *                     shore), p9 bits 0-1 a debug view of clear water (0
+ *                     off, 1 that share in grey, 2 red where the bent spot
+ *                     is above the water, 3 the ripples: red / green their
+ *                     slope, blue the current's speed), bits 8-15 the
+ *                     ripples' sparkle (percent), bits 16-27 their speed
+ *                     (percent of the swirl's), p10 coloured fluids' depth scale (world
  *                     units, as p7 for clear water: fluid t thick keeps
  *                     1 - exp(-t / p10) of the title's look over its bed;
  *                     0 = fluids drawn as the title's), p11 their least
- *                     share (0..1, as p8), p12-p14 reserved (0), p15 the
+ *                     share (0..1, as p8), p12 clear water's ripples, layer
+ *                     A's strength (0 = none: the water's own swirl only;
+ *                     added to the swirl's du / dv, 1 = as much again), p13
+ *                     layer B's (0 = one layer), p14 their wave lengths
+ *                     (world units, A in bits 0-11, B in bits 12-23; 0 = 60
+ *                     / 160) and the shade on their slopes (bits 24-31,
+ *                     percent lighter / darker), p15 the
  *                     kind for every water batch of this frame
  *                     (NV_HOST_WATER_KIND_*: 0 by the rule below). Floats:
- *                     p2-p8, p10-p11. Bit 4 of p1
+ *                     p2-p8, p10-p13. The ripples drift along the current
+ *                     the back end works out per water mesh from the
+ *                     title's swirl and the mesh (water_flow.c), on the
+ *                     title's clock (p6). Bit 4 of p1
  *                     (NV_HOST_WATER_HALF): the copy at half size (a quarter
  *                     of the pixels; for weak graphics cards). Clear water
  *                     (bit 0) draws a clear batch with the back end's water

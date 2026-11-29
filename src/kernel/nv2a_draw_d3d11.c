@@ -55,6 +55,7 @@
 #include "vsync_d3d11.h"
 #include "hdr_d3d11.h"
 #include "tex_replace.h"
+#include "water_flow.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowStart(void);
@@ -527,6 +528,7 @@ static struct {
     uint32_t water_drawn, water_waits;  /* clear by s_hlsl_water; its shader
                                          * not ready yet (drawn as the title's) */
     uint32_t water_fluids;              /* of water_drawn: coloured fluids */
+    uint32_t water_flow;                /* of water_drawn: with ripples */
     uint32_t zeta_reads, zeta_unhandled;
     uint32_t stale_reads, rtt_old, rtt_twin;
     uint32_t evictions, evicted_reads;
@@ -2126,6 +2128,7 @@ typedef struct {
 #define WATER_W_ON    0x10u             /* better water's shader */
 #define WATER_W_FLUID 0x20u             /* a coloured fluid (K_FLUID) */
 #define WATER_W_DOT   0x40u             /* its copy read through DOT_ST */
+#define WATER_W_FLOW  0x80u             /* clear water's ripples (K_FLOW) */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
@@ -2251,9 +2254,10 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
  * then the entry ps_water (s_hlsl_water). Only water setups have it, so
  * the plain source (and every cached shader's name) is untouched. A
  * coloured fluid's word (WATER_W_FLUID) adds K_FLUID, one that reads the
- * copy through DOT_ST (WATER_W_DOT) K_WDOT: their code sits behind those,
- * so clear water's text, as the preprocessor leaves it, and its shaders'
- * names stay as they were. */
+ * copy through DOT_ST (WATER_W_DOT) K_WDOT, clear water with ripples
+ * (WATER_W_FLOW) K_FLOW: their code sits behind those, so clear water's
+ * text, as the preprocessor leaves it, and its shaders' names stay as they
+ * were. */
 static char *ps_spec_source_water(const PsKey *k, uint32_t water)
 {
     char *base = ps_spec_source(k), *src;
@@ -2263,14 +2267,15 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
     if (!base)
         return NULL;
     bn = strlen(base);
-    n = bn + sizeof s_hlsl_water + 128;
+    n = bn + sizeof s_hlsl_water + 160;
     if (!(src = (char *)malloc(n))) {
         free(base);
         return NULL;
     }
-    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s", water,
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s", water,
                   (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
-                  (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "");
+                  (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "",
+                  (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "");
     memcpy(src + at, base, bn);
     memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
     free(base);
@@ -6203,6 +6208,449 @@ static uint32_t batch_water_kind(uint32_t bound, uint32_t prog, int *copy_st,
     return NV_HOST_WATER_KIND_CLEAR;
 }
 
+/* Better water's flow (water_flow.c): clear water's ripples drift along the
+ * current. A title's swirl scrolls the coordinates its bump stage reads at
+ * a fixed rate, one way for a whole mesh (on a winding river: along some
+ * stretches, across or up others). Per water mesh, found again by its
+ * arrays and first vertex, the back end measures that rate from the scroll
+ * constants' change over the title's clock (the copy mark's p6; a jump by a
+ * whole number undone: the texture repeats), then once makes the mesh's
+ * flow map from its own vertices and the triangles of this batch: along the
+ * banks, downhill, one way round each channel, the swirl's own way in open
+ * water. The shader (K_FLOW) reads it at the swirl's coordinates without
+ * the scroll. Those coordinates are stage 0's, written by the vertex
+ * program as dp4(an input, a constant) for x and y (the scroll the
+ * constants' w); positions are input 0 times the constant the program
+ * scales it by. A batch made otherwise, or merged with others, has none. */
+#define WFLOW_MESHES 16
+#define WFLOW_TA 1.2f                   /* seconds a ripple cycle, layer A */
+#define WFLOW_TB 1.7f                   /*   layer B */
+#define WFLOW_CB_FLOATS 20u             /* cbuffer WF: fa fb fc fd fe */
+#define WFLOW_RATE_SECS 1.0f            /* the rate measured over this long */
+typedef struct {
+    uint32_t a0, au, n, check;          /* the arrays, indices, 1st vertex */
+    int used;
+    uint32_t seen;                      /* presents at the last sight */
+    float scroll[2], clock;             /* at the last sight the clock ran */
+    float cur[2];                       /* the scroll at the last sight */
+    float moved[2], secs;               /* the scroll's change and the time
+                                         * it took, added up sight by sight */
+    int have, rated, built;
+    float rate[2];                      /* the scroll's rate, uv a second */
+    float uv0[2], uvk[2], tile, speed;
+    ID3D11Texture2D *tex;
+    ID3D11ShaderResourceView *srv;
+} WFlowState;
+static WFlowState s_wflow[WFLOW_MESHES];
+static ID3D11Texture2D *s_wrip_tex;
+static ID3D11ShaderResourceView *s_wrip_srv;
+static ID3D11SamplerState *s_wrap_samp;
+static ID3D11Buffer *s_wflow_cb;
+static int s_wflow_tried;
+
+/* The ripple texture (wflow_ripples, all its mip levels), its wrapping
+ * sampler and cbuffer WF, once. */
+static int wflow_setup(void)
+{
+    const uint32_t n = WFLOW_RIPPLES;
+    D3D11_SUBRESOURCE_DATA sd[12];
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SAMPLER_DESC smp;
+    D3D11_BUFFER_DESC bd;
+    int8_t *lv[12];
+    uint32_t levels = 0, s, x, y;
+
+    if (s_wflow_tried)
+        return s_wrip_srv && s_wrap_samp && s_wflow_cb;
+    s_wflow_tried = 1;
+    memset(lv, 0, sizeof lv);
+    for (s = n; s; s >>= 1) {
+        lv[levels] = (int8_t *)malloc((size_t)s * s * 2);
+        if (!lv[levels])
+            goto out;
+        if (!levels) {
+            wflow_ripples(lv[0], n, 1);
+        } else {                        /* each level the 2 x 2 mean */
+            const int8_t *u = lv[levels - 1];
+            const uint32_t p = s * 2;
+            for (y = 0; y < s; y++)
+                for (x = 0; x < s; x++) {
+                    int c;
+                    for (c = 0; c < 2; c++) {
+                        int t = u[((2 * y) * p + 2 * x) * 2 + c]
+                              + u[((2 * y) * p + 2 * x + 1) * 2 + c]
+                              + u[((2 * y + 1) * p + 2 * x) * 2 + c]
+                              + u[((2 * y + 1) * p + 2 * x + 1) * 2 + c];
+                        lv[levels][(y * s + x) * 2 + c] =
+                            (int8_t)(t >= 0 ? (t + 2) / 4 : -((-t + 2) / 4));
+                    }
+                }
+        }
+        sd[levels].pSysMem = lv[levels];
+        sd[levels].SysMemPitch = s * 2;
+        sd[levels].SysMemSlicePitch = 0;
+        levels++;
+    }
+    memset(&td, 0, sizeof td);
+    td.Width = td.Height = n;
+    td.MipLevels = levels;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8_SNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, sd, &s_wrip_tex))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+               (ID3D11Resource *)s_wrip_tex, NULL, &s_wrip_srv)))
+        goto out;
+    memset(&smp, 0, sizeof smp);
+    smp.Filter = D3D11_FILTER_ANISOTROPIC;
+    smp.MaxAnisotropy = 4;
+    smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    smp.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    smp.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(ID3D11Device_CreateSamplerState(s_dev, &smp, &s_wrap_samp)))
+        goto out;
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = WFLOW_CB_FLOATS * 4u;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_wflow_cb)))
+        s_wflow_cb = NULL;
+out:
+    for (s = 0; s < 12; s++)
+        free(lv[s]);
+    fprintf(stderr, "[GPU] d3d11: better water's ripples %s%c",
+            s_wrip_srv && s_wrap_samp && s_wflow_cb
+            ? "ready" : "failed (clear water without them)", 10);
+    return s_wrip_srv && s_wrap_samp && s_wflow_cb;
+}
+
+/* The current vertex program's swirl: the input and the constants of the
+ * dp4s that write oT0.x and oT0.y, and the constant it scales input 0 (the
+ * position) by (1: none). 0 when its stage-0 coordinates are made
+ * otherwise. */
+static int wflow_program(uint32_t *uvin, uint32_t *cu, uint32_t *cv,
+                         float *pscale)
+{
+    uint32_t cnt, i;
+    uint64_t h;
+    const Nv2aVshIns *p = nv2a_vsh_decoded(&cnt, &h);
+    int fu = -1, fv = -1, inu = -1, inv = -1, scaled = 0;
+
+    *pscale = 1.0f;
+    if (!p)
+        return 0;
+    for (i = 0; i < cnt; i++) {
+        const Nv2aVshIns *I = &p[i];
+        int s, in = 0, cn = 0;
+        for (s = 0; s < 3; s++) {
+            if (!((I->need >> s) & 1))
+                continue;
+            if (I->src[s].mux == 2)
+                in = 1;
+            else if (I->src[s].mux != 1)
+                cn = 1;
+        }
+        if (I->rel || !in || !cn)
+            continue;
+        if (I->mac == 7 && I->out_o && I->oaddr == 9) {     /* dp4 to oT0 */
+            if (I->omask & 8) { fu = I->cidx; inu = I->iidx; }
+            if (I->omask & 4) { fv = I->cidx; inv = I->iidx; }
+        }
+        if (I->mac == 2 && I->iidx == 0 && !scaled) {       /* mul v0, c */
+            *pscale = nv2a_vsh_constant(I->cidx)[0];
+            scaled = 1;
+        }
+    }
+    if (fu < 0 || fv < 0 || inu != inv || inu <= 0 || inu >= NV_VERTEX_ATTRS
+        || !(*pscale > 0.0f))
+        return 0;
+    *uvin = (uint32_t)inu;
+    *cu = (uint32_t)fu;
+    *cv = (uint32_t)fv;
+    return 1;
+}
+
+static uint32_t f_bits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+/* The mesh's flow map from this batch (n indices of g_pb.idx, g_pb.prim):
+ * its triangles, their vertices' positions and swirl coordinates. */
+static void wflow_make(WFlowState *st, uint32_t n, uint32_t uvin,
+                       const float *ku, const float *kv, float ps)
+{
+    static int dump = -1;
+    const uint32_t *x = g_pb.idx;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0, i, nt = 0, nv = 0, cap;
+    uint32_t *map = NULL, *tri = NULL;
+    float (*pos)[3] = NULL, (*uv)[2] = NULL;
+    WFlowMesh m;
+    WFlowMap fm;
+
+    st->built = 1;                      /* once, made or not */
+    for (i = 0; i < n; i++) {
+        if (x[i] < lo) lo = x[i];
+        if (x[i] > hi) hi = x[i];
+    }
+    if (hi < lo || hi - lo > (1u << 20))
+        return;
+    cap = g_pb.prim == NV_PRIM_TRIANGLES ? n / 3
+        : g_pb.prim == NV_PRIM_TRIANGLE_STRIP || g_pb.prim == NV_PRIM_TRIANGLE_FAN
+          ? n - 2 : g_pb.prim == NV_PRIM_QUADS ? n / 2 : 0;
+    if (!cap)
+        return;
+    map = (uint32_t *)malloc((size_t)(hi - lo + 1) * sizeof *map);
+    tri = (uint32_t *)malloc((size_t)cap * 3 * sizeof *tri);
+    pos = malloc((size_t)(hi - lo + 1) * sizeof *pos);
+    uv = malloc((size_t)(hi - lo + 1) * sizeof *uv);
+    if (!map || !tri || !pos || !uv)
+        goto out;
+    memset(map, 0xFF, (size_t)(hi - lo + 1) * sizeof *map);
+#define WF_PUT(a, b, c) do { if ((a) != (b) && (b) != (c) && (a) != (c)) {   \
+        tri[nt * 3] = (a); tri[nt * 3 + 1] = (b); tri[nt * 3 + 2] = (c);      \
+        nt++; } } while (0)
+    switch (g_pb.prim) {
+    case NV_PRIM_TRIANGLES:
+        for (i = 0; i + 2 < n; i += 3) WF_PUT(x[i], x[i + 1], x[i + 2]);
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        for (i = 0; i + 2 < n; i++) WF_PUT(x[i], x[i + 1], x[i + 2]);
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+        for (i = 1; i + 1 < n; i++) WF_PUT(x[0], x[i], x[i + 1]);
+        break;
+    default:                            /* quads */
+        for (i = 0; i + 3 < n; i += 4) {
+            WF_PUT(x[i], x[i + 1], x[i + 2]);
+            WF_PUT(x[i], x[i + 2], x[i + 3]);
+        }
+        break;
+    }
+#undef WF_PUT
+    for (i = 0; i < nt * 3; i++) {
+        uint32_t k = tri[i] - lo;
+        if (map[k] == 0xFFFFFFFFu) {
+            float f[4];
+            map[k] = nv++;
+            pb_fetch_attr(&g_pb.attr[0], tri[i], f);
+            pos[map[k]][0] = f[0] * ps;
+            pos[map[k]][1] = f[1] * ps;
+            pos[map[k]][2] = f[2] * ps;
+            pb_fetch_attr(&g_pb.attr[uvin], tri[i], f);
+            uv[map[k]][0] = f[0] * ku[0] + f[1] * ku[1] + f[2] * ku[2];
+            uv[map[k]][1] = f[0] * kv[0] + f[1] * kv[1] + f[2] * kv[2];
+        }
+        tri[i] = map[k];
+    }
+    m.pos = (const float (*)[3])pos;
+    m.uv = (const float (*)[2])uv;
+    m.nv = nv;
+    m.tri = tri;
+    m.ntri = nt;
+    m.swirl[0] = -st->rate[0];          /* the pattern moves against the */
+    m.swirl[1] = -st->rate[1];          /* scroll's growth */
+    if (!wflow_build(&m, &fm))
+        goto out;
+    if (fm.tile > 0.0f) {
+        D3D11_TEXTURE2D_DESC td;
+        D3D11_SUBRESOURCE_DATA sd;
+        memset(&td, 0, sizeof td);
+        td.Width = fm.w;
+        td.Height = fm.h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        sd.pSysMem = fm.v;
+        sd.SysMemPitch = fm.w * 2 * sizeof(float);
+        sd.SysMemSlicePitch = 0;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &st->tex))
+            && FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                   (ID3D11Resource *)st->tex, NULL, &st->srv))) {
+            ID3D11Texture2D_Release(st->tex);
+            st->tex = NULL;
+            st->srv = NULL;
+        }
+        st->uv0[0] = fm.uv0[0];
+        st->uv0[1] = fm.uv0[1];
+        st->uvk[0] = fm.uvk[0];
+        st->uvk[1] = fm.uvk[1];
+        st->tile = fm.tile;
+        st->speed = fm.speed;
+    }
+    fprintf(stderr, "[GPU] d3d11: water flow: mesh %08X (%u triangles, %u"
+            " vertices; position x %g, swirl from input %u): swirl %.4f %.4f"
+            " uv a second = %.1f units a second, one uv = %.0f units; map"
+            " %ux%u%s: %u cells, %u sloping, %u along a bank, %u open water,"
+            " %u turned round by their channel (%u channels)%s%c", st->a0, nt,
+            nv, (double)ps, uvin, (double)m.swirl[0], (double)m.swirl[1],
+            (double)fm.speed, (double)fm.tile, fm.w, fm.h,
+            fm.fallback ? " (the swirl's own: no map)" : "", fm.cells,
+            fm.sloped, fm.banked, fm.open, fm.flipped, fm.channels,
+            st->srv ? "" : "; no texture (water without ripples)", 10);
+    if (dump < 0) {
+        const char *e = getenv("RECOMP_WATER_FLOWDUMP");
+        dump = e && *e ? 1 : 0;
+    }
+    if (dump) {
+        /* RECOMP_WATER_FLOWDUMP=<folder>: the mesh and its map, for a look
+         * from above (u32 nv, ntri, w, h; f32 uv0[2], uvk[2], tile, speed,
+         * swirl[2]; pos[nv][3], uv[nv][2], u32 tri[ntri][3], f32 v[w*h][2]). */
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/flow_%08X.bin",
+                 getenv("RECOMP_WATER_FLOWDUMP"), st->a0);
+        if ((f = fopen(path, "wb")) != NULL) {
+            uint32_t hd[4] = { nv, nt, fm.w, fm.h };
+            float fh[8] = { fm.uv0[0], fm.uv0[1], fm.uvk[0], fm.uvk[1],
+                            fm.tile, fm.speed, m.swirl[0], m.swirl[1] };
+            fwrite(hd, sizeof hd, 1, f);
+            fwrite(fh, sizeof fh, 1, f);
+            fwrite(pos, sizeof *pos, nv, f);
+            fwrite(uv, sizeof *uv, nv, f);
+            fwrite(tri, sizeof *tri * 3, nt, f);
+            fwrite(fm.v, sizeof(float) * 2, (size_t)fm.w * fm.h, f);
+            fclose(f);
+        }
+    }
+    wflow_free(&fm);
+out:
+    free(map);
+    free(tri);
+    free(pos);
+    free(uv);
+}
+
+/* This water batch's flow (n indices): found or made, the rate measured,
+ * the map made once the rate is known. NULL: no ripples (yet). */
+static WFlowState *wflow_for(uint32_t n)
+{
+    uint32_t uvin, cu, cv, i, a0, au, chk;
+    float ps, pz[4], uz[4], clock, sc[2];
+    const float *ku, *kv;
+    WFlowState *st = NULL, *old = &s_wflow[0];
+
+    if (g_pb.merge_nparts || n < 3
+        || !wflow_program(&uvin, &cu, &cv, &ps)
+        || !g_pb.attr[0].size || !g_pb.attr[uvin].size)
+        return NULL;
+    a0 = g_pb.attr[0].offset;
+    au = g_pb.attr[uvin].offset;
+    pb_fetch_attr(&g_pb.attr[0], g_pb.idx[0], pz);
+    pb_fetch_attr(&g_pb.attr[uvin], g_pb.idx[0], uz);
+    chk = f_bits(pz[0]) ^ f_bits(pz[1]) * 3u ^ f_bits(pz[2]) * 5u
+        ^ f_bits(uz[0]) * 7u ^ f_bits(uz[1]) * 11u;
+    for (i = 0; i < WFLOW_MESHES; i++) {
+        WFlowState *s = &s_wflow[i];
+        if (s->used && s->a0 == a0 && s->au == au && s->n == n
+            && s->check == chk) {
+            st = s;
+            break;
+        }
+        if (!s->used || (old->used && s->seen < old->seen))
+            old = s;
+    }
+    ku = nv2a_vsh_constant(cu);
+    kv = nv2a_vsh_constant(cv);
+    sc[0] = ku[3];
+    sc[1] = kv[3];
+    clock = host_float(s_water.p[6]);
+    if (!st) {                          /* a new one, in the least recent's place */
+        st = old;
+        if (st->srv)
+            ID3D11ShaderResourceView_Release(st->srv);
+        if (st->tex)
+            ID3D11Texture2D_Release(st->tex);
+        memset(st, 0, sizeof *st);
+        st->used = 1;
+        st->a0 = a0;
+        st->au = au;
+        st->n = n;
+        st->check = chk;
+    }
+    st->seen = s_water.presents;
+    st->cur[0] = sc[0];
+    st->cur[1] = sc[1];
+    /* The rate: the scroll's change over the clock, added up sight by sight
+     * (each step small, so a jump by a whole number is told from motion)
+     * over WFLOW_RATE_SECS: one step right after a load was up to 67 % off
+     * (Conker's Windmill, 2026-11-28). */
+    if (!st->have || clock < st->clock) {
+        st->moved[0] = st->moved[1] = st->secs = 0.0f;
+        st->have = 1;
+    } else if (!st->rated && clock > st->clock) {
+        float du = sc[0] - st->scroll[0], dv = sc[1] - st->scroll[1];
+        du -= floorf(du + 0.5f);        /* a jump by a whole number: the */
+        dv -= floorf(dv + 0.5f);        /* texture repeats, it shows none */
+        st->moved[0] += du;
+        st->moved[1] += dv;
+        st->secs += clock - st->clock;
+        if (st->secs >= WFLOW_RATE_SECS) {
+            st->rate[0] = st->moved[0] / st->secs;
+            st->rate[1] = st->moved[1] / st->secs;
+            st->rated = 1;
+        }
+    }
+    st->scroll[0] = sc[0];
+    st->scroll[1] = sc[1];
+    st->clock = clock;
+    if (st->rated && !st->built)
+        wflow_make(st, n, uvin, ku, kv, ps);
+    return st->srv ? st : NULL;
+}
+
+/* cbuffer WF for one batch of st (s_hlsl_water, K_FLOW), from the copy
+ * mark's values: p12 / p13 the layers' strength, p14 their wave lengths
+ * (world units: bits 0-11 and 12-23) and the shade (bits 24-31, percent),
+ * p9 bits 8-15 the sparkle (percent), bits 16-27 the speed (percent of the
+ * swirl's). */
+static int wflow_constants(const WFlowState *st)
+{
+    D3D11_MAPPED_SUBRESOURCE map;
+    const uint32_t p9 = s_water.p[9], p14 = s_water.p[14];
+    const double clock = (double)host_float(s_water.p[6]);
+    float sa = (float)(p14 & 0xFFFu), sb = (float)((p14 >> 12) & 0xFFFu);
+    float speed = (float)((p9 >> 16) & 0xFFFu) / 100.0f, na, nb;
+    float c[WFLOW_CB_FLOATS];
+
+    if (!(sa > 0.0f)) sa = 60.0f;
+    if (!(sb > 0.0f)) sb = 160.0f;
+    na = st->tile / (12.0f * sa);       /* the pattern holds ~12 waves */
+    nb = st->tile / (12.0f * sb);
+    c[0] = st->uv0[0];
+    c[1] = st->uv0[1];
+    c[2] = st->uvk[0];
+    c[3] = st->uvk[1];
+    c[4] = st->cur[0];
+    c[5] = st->cur[1];
+    c[6] = na;
+    c[7] = nb;
+    c[8] = (float)(clock / WFLOW_TA - floor(clock / WFLOW_TA));
+    c[9] = (float)(clock / WFLOW_TB + 0.25 - floor(clock / WFLOW_TB + 0.25));
+    c[10] = WFLOW_TA * na * speed;
+    c[11] = WFLOW_TB * nb * speed * 0.6f;
+    c[12] = host_float(s_water.p[12]);
+    c[13] = host_float(s_water.p[13]);
+    c[14] = (float)((p9 >> 8) & 0xFFu) / 100.0f;
+    c[15] = 1.0f / 150.0f;              /* full bend from 1.5 m deep */
+    c[16] = (float)(p14 >> 24) / 100.0f;
+    c[17] = c[18] = c[19] = 0.0f;
+    if (!(c[12] > 0.0f) || FAILED(ID3D11DeviceContext_Map(s_ctx,
+            (ID3D11Resource *)s_wflow_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
+        return 0;
+    memcpy(map.pData, c, sizeof c);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_wflow_cb, 0);
+    return 1;
+}
+
 /* The debug view's shaders (NV_HOST_WATER_MASK): the batch's own colour
  * (the one shader's, so slow; a debug view) with its kind's tint over it,
  * blue clear, orange coloured, magenta left as the title draws it (also
@@ -7655,6 +8103,7 @@ static void d3d_draw(void)
     ID3D11PixelShader *water_ps = NULL; /* better water's (s_hlsl_water) */
     ID3D11PixelShader *mask_ps = NULL;  /* the water debug view's */
     int water_cs = -1;                  /* the stage reading the copy then */
+    WFlowState *wflow = NULL;           /* its ripples' flow (K_FLOW) */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -8277,13 +8726,31 @@ static void d3d_draw(void)
             water_seen();               /* a held copy is taken now */
             s_water.pass_batches++;
             word = lit_ps ? 0 : water_word(wk, cs, k.stage[0]);
+            /* Clear water's ripples (p12 their strength): the mesh's flow
+             * known and the ripples' shader made, else without them. */
+            if (word && !(word & WATER_W_FLUID)
+                && !(s_water.p[1] & NV_HOST_WATER_MASK)
+                && host_float(s_water.p[12]) > 0.0f && wflow_setup()) {
+                wflow = wflow_for(n);
+                if (wflow && wflow_constants(wflow))
+                    word |= WATER_W_FLOW;
+                else
+                    wflow = NULL;
+            }
             if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
                 mask_ps = water_mask_ps(wk);
                 if (mask_ps)
                     s_stat.water_masked++;
             } else if (word) {
                 water_ps = ps_spec_water(&k, word);
+                if (!water_ps && (word & WATER_W_FLOW)) {
+                    word &= ~WATER_W_FLOW;      /* still being made */
+                    wflow = NULL;
+                    water_ps = ps_spec_water(&k, word);
+                }
                 if (water_ps) {
+                    if (wflow)
+                        s_stat.water_flow++;
                     /* The copy's format flags (alpha reads 1, red / blue)
                      * stay the title's copy's: ours holds the same frame.
                      * A DOT_ST read keeps the title's copy at its stage, as
@@ -8316,7 +8783,8 @@ static void d3d_draw(void)
                     cc >= 0 ? g_pb.texs[cc].height : 0u,
                     !water_ps ? (mask_ps ? ", tinted" : "")
                     : (word & WATER_W_FLUID) ? ", drawn as a fluid"
-                    : ", drawn clear", 10);
+                    : wflow ? ", drawn clear with ripples" : ", drawn clear",
+                    10);
     }
     {
         uint64_t ct0 = ct_now();
@@ -8434,6 +8902,15 @@ static void d3d_draw(void)
         }
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 5, 1, &s_water.zsrv);
         ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 4, 1, &s_water.cb);
+        if (wflow) {
+            /* The ripples (K_FLOW): the mesh's flow map at t16 (bilinear
+             * clamp, s4), the ripple pattern at t17 (wrapping, s5), WF. */
+            ID3D11ShaderResourceView *fs[2] = { wflow->srv, s_wrip_srv };
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 16, 2, fs);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 4, 1, &s_bsamp);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 5, 1, &s_wrap_samp);
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 5, 1, &s_wflow_cb);
+        }
     }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, vsrv);
@@ -9884,15 +10361,15 @@ static void d3d_report(void)
                 " buffer); %u windows, %u without a copy; water batches %u"
                 " clear, %u coloured, %u left as drawn, %u other batches in"
                 " the windows; %u drawn tinted (debug view), %u drawn clear"
-                " (%u of them coloured fluids), %u as the title's while their"
-                " shader was made%c",
+                " (%u of them coloured fluids, %u with ripples), %u as the"
+                " title's while their shader was made%c",
                 s_stat.water_copies, s_stat.water_late,
                 s_stat.water_held - s_stat.water_late, s_stat.water_skipped,
                 s_stat.water_passes, s_stat.water_pass_nocopy,
                 s_stat.water_batches[1], s_stat.water_batches[2],
                 s_stat.water_batches[3], s_stat.water_batches[0],
                 s_stat.water_masked, s_stat.water_drawn, s_stat.water_fluids,
-                s_stat.water_waits, 10);
+                s_stat.water_flow, s_stat.water_waits, 10);
     fprintf(stderr, "[GPU] d3d11: %u texture reads (once per texture per"
             " flip) from guest memory inside a GPU surface or zeta buffer"
             " (stale); surface binds:"

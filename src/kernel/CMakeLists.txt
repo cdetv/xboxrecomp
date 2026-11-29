@@ -35,6 +35,7 @@ set(KERNEL_SOURCES
     vsync_d3d11.c
     hdr_d3d11.c
     tex_replace.c
+    water_flow.c
     nv2a_vsh_interp.c
     nv2a_vsh_hlsl.c
     nv2a_vsh_gpu.c
