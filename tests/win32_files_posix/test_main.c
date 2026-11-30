@@ -1,8 +1,10 @@
 /* FindFirstFileA / FindNextFileA / FindClose, CopyFileA, MoveFileExA on POSIX:
- * Windows-style patterns (backslashes, case-insensitive names, "*.*"). */
+ * Windows-style patterns (backslashes, case-insensitive names, "*.*").
+ * GetFileAttributes[Ex]A, a symbolic link's REPARSE_POINT, GetFinalPathNameByHandleA. */
 #define _GNU_SOURCE
 #include "win32_compat.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +77,53 @@ int main(void)
     CHECK(MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING), "move with REPLACE");
     snprintf(pat, sizeof pat, "%s/*", dir);
     CHECK(count(pat, NULL) == 4, "after the move: %d entries (want 4)", count(pat, NULL));
+
+    {   /* attributes with backslashes; a symbolic link has REPARSE_POINT (Windows: links, junctions) */
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        WIN32_FIND_DATAA fd;
+        DWORD at;
+        HANDLE h;
+        char link[600], real[PATH_MAX], fin[PATH_MAX];   /* realpath wants PATH_MAX (gcc fortify) */
+
+        snprintf(a, sizeof a, "%s\\Sub", dir);
+        at = GetFileAttributesA(a);
+        CHECK(at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)
+              && !(at & FILE_ATTRIBUTE_REPARSE_POINT), "Sub: attrs %x", at);
+        snprintf(a, sizeof a, "%s\\copy.txt", dir);
+        CHECK(GetFileAttributesExA(a, GetFileExInfoStandard, &d) && d.nFileSizeLow == 3
+              && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY),
+              "copy.txt: ex size %u attrs %x", d.nFileSizeLow, d.dwFileAttributes);
+        snprintf(a, sizeof a, "%s\\nothing", dir);
+        CHECK(!GetFileAttributesExA(a, GetFileExInfoStandard, &d), "a missing file: ex must fail");
+        CHECK(GetFileAttributesA(a) == INVALID_FILE_ATTRIBUTES, "a missing file: INVALID_FILE_ATTRIBUTES");
+
+        snprintf(a, sizeof a, "%s/Sub", dir);
+        snprintf(link, sizeof link, "%s/Link", dir);
+        CHECK(symlink(a, link) == 0, "symlink");
+        snprintf(b, sizeof b, "%s\\Link", dir);
+        at = GetFileAttributesA(b);
+        CHECK(at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)
+              && (at & FILE_ATTRIBUTE_REPARSE_POINT), "Link: attrs %x", at);
+        snprintf(pat, sizeof pat, "%s\\Lin*", dir);
+        h = FindFirstFileA(pat, &fd);
+        CHECK(h != INVALID_HANDLE_VALUE && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
+              "Link in a listing: attrs %x", fd.dwFileAttributes);
+        if (h != INVALID_HANDLE_VALUE) FindClose(h);
+
+        /* the folder behind a handle opened through the link: the real path */
+        h = CreateFileA(b, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "open a folder through the link");
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD k = GetFinalPathNameByHandleA(h, fin, sizeof fin, FILE_NAME_NORMALIZED);
+            CHECK(realpath(a, real) && k == strlen(real) && !strcmp(fin, real),
+                  "final path %s (want %s)", fin, real);
+            CHECK(GetFinalPathNameByHandleA(h, fin, 4, 0) == strlen(real) + 1,
+                  "too small: the size needed");
+            CloseHandle(h);
+        }
+        unlink(link);
+    }
 
     printf("%s (%d failures)\n", s_fail ? "win32_files_posix FAILED" : "win32_files_posix ok", s_fail);
     return s_fail ? 1 : 0;

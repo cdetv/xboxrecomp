@@ -599,6 +599,12 @@ extern int (*g_xbox_path_redirect)(const char *xbox_path,
 extern int (*g_xbox_dir_entry_redirect)(const WCHAR *host_dir,
                                         const WCHAR *host_name,
                                         char *guest_name, DWORD buf_size);
+#else
+/* The same on POSIX, UTF-8: host_dir is the listed folder's absolute path
+ * without links (realpath, as GetFinalPathNameByHandleA gives it). */
+extern int (*g_xbox_dir_entry_redirect)(const char *host_dir,
+                                        const char *host_name,
+                                        char *guest_name, DWORD buf_size);
 #endif
 
 /* Optional: called just before the title ends the process itself

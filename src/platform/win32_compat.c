@@ -1654,15 +1654,66 @@ DWORD GetFileType(HANDLE h)
     return FILE_TYPE_UNKNOWN;
 }
 
-/* Plain stat() on the path as given; only the directory / readonly bits. */
-DWORD GetFileAttributesA(LPCSTR name)
+/* The directory / readonly bits from stat(), and REPARSE_POINT for a symbolic
+ * link (lstat), as Windows sets it on a link or junction (callers use it to
+ * leave a linked folder alone). Backslashes allowed, as in the calls below. */
+static DWORD attrs_of(const char *path)
 {
-    struct stat st;
+    struct stat st, lst;
     DWORD a = 0;
-    if (!name || stat(name, &st) != 0) { SetLastError(ERROR_FILE_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
+    if (stat(path, &st) != 0) return INVALID_FILE_ATTRIBUTES;
     if (S_ISDIR(st.st_mode)) a |= FILE_ATTRIBUTE_DIRECTORY;
     if (!(st.st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) a |= FILE_ATTRIBUTE_REPARSE_POINT;
     return a ? a : FILE_ATTRIBUTE_NORMAL;
+}
+
+static const char *norm_path(const char *in, char *buf, size_t n);
+static void filetime_from_unix(FILETIME *ft, time_t t);
+
+DWORD GetFileAttributesA(LPCSTR name)
+{
+    char norm[1024];
+    DWORD a;
+    if (!name) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
+    a = attrs_of(norm_path(name, norm, sizeof norm));
+    if (a == INVALID_FILE_ATTRIBUTES) SetLastError(ERROR_FILE_NOT_FOUND);
+    return a;
+}
+
+BOOL GetFileAttributesExA(LPCSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info)
+{
+    WIN32_FILE_ATTRIBUTE_DATA *d = (WIN32_FILE_ATTRIBUTE_DATA *)info;
+    char norm[1024];
+    struct stat st;
+    if (!name || !d || level != GetFileExInfoStandard) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    norm_path(name, norm, sizeof norm);
+    if (stat(norm, &st) != 0) { SetLastError(ERROR_FILE_NOT_FOUND); return FALSE; }
+    memset(d, 0, sizeof *d);
+    d->dwFileAttributes = attrs_of(norm);
+    d->nFileSizeHigh = (DWORD)(((uint64_t)st.st_size) >> 32);
+    d->nFileSizeLow  = (DWORD)(((uint64_t)st.st_size) & 0xFFFFFFFFu);
+    filetime_from_unix(&d->ftLastWriteTime, st.st_mtime);
+    filetime_from_unix(&d->ftLastAccessTime, st.st_atime);
+    filetime_from_unix(&d->ftCreationTime, st.st_ctime);
+    return TRUE;
+}
+
+/* As Win32: the length without the 0 when it fits, else the size needed. */
+DWORD GetFinalPathNameByHandleA(HANDLE h, LPSTR out, DWORD size, DWORD flags)
+{
+    char link[64], path[4096];
+    ssize_t n;
+    int fd = w32_handle_fd(h);
+    (void)flags;
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return 0; }
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    n = readlink(link, path, sizeof path - 1);
+    if (n <= 0) { SetLastError(ERROR_GEN_FAILURE); return 0; }
+    path[n] = 0;
+    if ((DWORD)n >= size) return (DWORD)n + 1;
+    memcpy(out, path, (size_t)n + 1);
+    return (DWORD)n;
 }
 
 /* Directory, delete and temp-path calls, from sp00nznet/xboxrecomp v0.17
@@ -1752,8 +1803,7 @@ static int find_fill(w32_find *f, LPWIN32_FIND_DATAA fd)
         memset(fd, 0, sizeof *fd);
         snprintf(full, sizeof full, "%s/%s", f->dirpath, e->d_name);
         if (stat(full, &st) == 0) {
-            fd->dwFileAttributes = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-            if (!(st.st_mode & S_IWUSR)) fd->dwFileAttributes |= FILE_ATTRIBUTE_READONLY;
+            fd->dwFileAttributes = attrs_of(full);
             fd->nFileSizeHigh = (DWORD)(((uint64_t)st.st_size) >> 32);
             fd->nFileSizeLow  = (DWORD)(((uint64_t)st.st_size) & 0xFFFFFFFFu);
             filetime_from_unix(&fd->ftLastWriteTime, st.st_mtime);

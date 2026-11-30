@@ -833,8 +833,12 @@ translate:
 
         fold_path_case(host_path_buf, strlen(base_dir) + (sub_dir ? strlen(sub_dir) : 0));
 
-        if (g_xbox_path_redirect)
-            g_xbox_path_redirect(xbox_path, host_path_buf, buf_size);
+        /* A redirect may build its path with Windows separators (code shared
+         * with the Windows build): the kernel opens it with plain POSIX calls. */
+        if (g_xbox_path_redirect
+            && g_xbox_path_redirect(xbox_path, host_path_buf, buf_size))
+            for (char* p = host_path_buf; *p; p++)
+                if (*p == '\\') *p = '/';
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         return TRUE;

@@ -23,6 +23,8 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -1363,7 +1365,14 @@ typedef struct {
     HANDLE handle;
     DIR*   dir;
     char   pattern[64];
+    char   real[MAX_PATH];  /* the folder's realpath, for g_xbox_dir_entry_redirect */
 } DIR_CONTEXT;
+
+/* As on Windows (kernel.h): a project shows a host folder's entries to the
+ * title under other names; the title's pattern is then matched against
+ * those names. NULL by default. */
+int (*g_xbox_dir_entry_redirect)(const char *host_dir, const char *host_name,
+                                 char *guest_name, DWORD buf_size) = NULL;
 
 static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
 static CRITICAL_SECTION s_dir_cs;
@@ -1409,6 +1418,10 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             IoStatusBlock->Status = STATUS_NO_MORE_FILES;
             return STATUS_NO_MORE_FILES;
         }
+        {
+            char real[PATH_MAX];
+            snprintf(ctx->real, sizeof ctx->real, "%s", realpath(dpath, real) ? real : dpath);
+        }
         if (FileName && FileName->Buffer && FileName->Length > 0) {
             USHORT n = FileName->Length;
             if (n >= sizeof(ctx->pattern)) n = sizeof(ctx->pattern) - 1;
@@ -1419,10 +1432,12 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
     }
 
-    /* Advance to the next entry matching the search pattern. */
+    /* Advance to the next entry matching the search pattern (against the
+     * name the title sees, when the entry redirect gives one). */
     struct dirent* de;
     const char* dpath = w32_handle_path(FileHandle);
     struct stat st;
+    char shown[MAX_PATH];
     for (;;) {
         de = readdir(ctx->dir);
         if (!de) {
@@ -1435,7 +1450,10 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
-        if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
+        if (!g_xbox_dir_entry_redirect
+            || !g_xbox_dir_entry_redirect(ctx->real, de->d_name, shown, sizeof shown))
+            snprintf(shown, sizeof shown, "%s", de->d_name);
+        if (fnmatch(ctx->pattern, shown, FNM_CASEFOLD) == 0)
             break;
     }
 
@@ -1448,7 +1466,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     PXBOX_FILE_DIRECTORY_INFORMATION entry = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
     memset(entry, 0, Length);
 
-    int name_len = (int)strlen(de->d_name);
+    int name_len = (int)strlen(shown);
     entry->NextEntryOffset = 0;
     entry->FileIndex = 0;
     unix_to_filetime(st.st_ctime, 0, &entry->CreationTime);
@@ -1462,7 +1480,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
 
     ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
     if (name_len > 0 && (header_size + (ULONG)name_len) <= Length)
-        memcpy(entry->FileName, de->d_name, name_len);
+        memcpy(entry->FileName, shown, name_len);
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = header_size + name_len;
     return STATUS_SUCCESS;
