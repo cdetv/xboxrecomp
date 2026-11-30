@@ -963,6 +963,25 @@ BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
     return TRUE;
 }
 
+VOID GetSystemInfo(LPSYSTEM_INFO info)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN), page = sysconf(_SC_PAGESIZE);
+    if (!info)
+        return;
+    memset(info, 0, sizeof *info);
+#if defined(__aarch64__)
+    info->wProcessorArchitecture = 12;          /* PROCESSOR_ARCHITECTURE_ARM64 */
+#else
+    info->wProcessorArchitecture = 9;           /* PROCESSOR_ARCHITECTURE_AMD64 */
+#endif
+    info->dwPageSize = page > 0 ? (DWORD)page : 4096u;
+    info->lpMinimumApplicationAddress = (LPVOID)(uintptr_t)0x10000u;
+    info->lpMaximumApplicationAddress = (LPVOID)(uintptr_t)0x7FFFFFFEFFFFull;
+    info->dwActiveProcessorMask = process_mask_capture();
+    info->dwNumberOfProcessors = n > 0 ? (DWORD)n : 1u;
+    info->dwAllocationGranularity = 0x10000u;
+}
+
 VOID SwitchToThread(void) { sched_yield(); }
 
 DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)

@@ -198,6 +198,26 @@ int    GetThreadPriority(HANDLE h);
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask);
 BOOL   GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
                               DWORD_PTR *system_mask);
+/* Win32's layout. GetSystemInfo fills the fields code here reads: the
+ * logical processors online (sysconf, as Windows counts them, not the
+ * affinity), the page size, Windows' 64 KB allocation granularity, the
+ * architecture (AMD64 9, ARM64 12) and the process's affinity mask. */
+typedef struct _SYSTEM_INFO {
+    union {
+        DWORD dwOemId;
+        struct { WORD wProcessorArchitecture; WORD wReserved; };
+    };
+    DWORD     dwPageSize;
+    LPVOID    lpMinimumApplicationAddress;
+    LPVOID    lpMaximumApplicationAddress;
+    DWORD_PTR dwActiveProcessorMask;
+    DWORD     dwNumberOfProcessors;
+    DWORD     dwProcessorType;
+    DWORD     dwAllocationGranularity;
+    WORD      wProcessorLevel;
+    WORD      wProcessorRevision;
+} SYSTEM_INFO, *LPSYSTEM_INFO;
+VOID   GetSystemInfo(LPSYSTEM_INFO info);
 VOID   SwitchToThread(void);
 DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);
 
