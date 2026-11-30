@@ -1605,6 +1605,50 @@ BOOL GetFileSizeEx(HANDLE h, PLARGE_INTEGER size)
     return TRUE;
 }
 
+BOOL SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER newpos, DWORD method)
+{
+    int fd = w32_handle_fd(h);
+    int whence = method == 1 ? SEEK_CUR : method == 2 ? SEEK_END : SEEK_SET;
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    off_t r = lseek(fd, (off_t)dist.QuadPart, whence);
+    if (r == (off_t)-1) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
+    if (newpos) newpos->QuadPart = (LONGLONG)r;
+    return TRUE;
+}
+
+DWORD SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method)
+{
+    LARGE_INTEGER d, n;
+    d.QuadPart = high ? (((LONGLONG)*high) << 32) | (uint32_t)dist : (LONGLONG)dist;
+    if (!SetFilePointerEx(h, d, &n, method)) return INVALID_SET_FILE_POINTER;
+    if (high) *high = (LONG)(n.QuadPart >> 32);
+    return (DWORD)(n.QuadPart & 0xFFFFFFFFu);
+}
+
+/* The process's stdin / stdout / stderr as file handles (STD_*_HANDLE is
+ * -10 / -11 / -12), made once each. */
+HANDLE GetStdHandle(DWORD which)
+{
+    static HANDLE s_std[3];
+    int i = (int)(0u - which) - 10;         /* -10 -> 0, -11 -> 1, -12 -> 2 */
+    if (i < 0 || i > 2) return INVALID_HANDLE_VALUE;
+    if (!s_std[i]) s_std[i] = w32_open_handle(i, NULL);
+    return s_std[i];
+}
+
+/* FILE_TYPE_DISK for regular files, FILE_TYPE_CHAR for terminals, PIPE for
+ * pipes and sockets. */
+DWORD GetFileType(HANDLE h)
+{
+    int fd = w32_handle_fd(h);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return FILE_TYPE_UNKNOWN;
+    if (S_ISREG(st.st_mode)) return FILE_TYPE_DISK;
+    if (S_ISCHR(st.st_mode)) return FILE_TYPE_CHAR;
+    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return FILE_TYPE_PIPE;
+    return FILE_TYPE_UNKNOWN;
+}
+
 /* Plain stat() on the path as given; only the directory / readonly bits. */
 DWORD GetFileAttributesA(LPCSTR name)
 {
@@ -1700,6 +1744,8 @@ BOOL FlushFileBuffers(HANDLE h)
 /* ===================================================================== */
 
 SHORT GetAsyncKeyState(int vKey)          { (void)vKey; return 0; }
+SHORT GetKeyState(int vKey)               { (void)vKey; return 0; }
+LPARAM GetMessageExtraInfo(void)          { return 0; }
 HWND  FindWindowA(LPCSTR c, LPCSTR w)     { (void)c; (void)w; return NULL; }
 HWND  GetActiveWindow(void)               { return NULL; }
 BOOL  SetWindowTextA(HWND h, LPCSTR t)    { (void)h; (void)t; return TRUE; }

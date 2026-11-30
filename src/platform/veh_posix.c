@@ -43,6 +43,7 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #include <ucontext.h>
+#include <setjmp.h>
 
 #define VEH_MAX_DEPTH 4      /* nested faults inside handlers before giving up */
 #define VEH_ALTSTACK  (64 * 1024)
@@ -59,6 +60,7 @@ static struct sigaction s_old[NSIG];       /* handlers that were there before ou
 static LPTOP_LEVEL_EXCEPTION_FILTER volatile s_unhandled;
 static __thread int t_depth;
 static __thread int t_altstack;
+static __thread sigjmp_buf *t_try;        /* innermost xbox_seh_try on this thread */
 
 static const int s_signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
 
@@ -188,6 +190,12 @@ static void veh_signal(int sig, siginfo_t *si, void *ucv)
         for (int i = 0; i < l->count && r != EXCEPTION_CONTINUE_EXECUTION; i++)
             r = l->h[i](&ep);
     }
+    if (r != EXCEPTION_CONTINUE_EXECUTION && t_try && sig != SIGTRAP) {
+        /* An __try frame (xbox_seh_try) catches it: after the vectored
+         * handlers, before the unhandled filter, as on Windows. */
+        sigjmp_buf *jb = t_try;
+        siglongjmp(*jb, 1);
+    }
     if (r != EXCEPTION_CONTINUE_EXECUTION) {
         LPTOP_LEVEL_EXCEPTION_FILTER f = __atomic_load_n(&s_unhandled, __ATOMIC_ACQUIRE);
         if (f) r = f(&ep);
@@ -255,6 +263,25 @@ ULONG RemoveVectoredExceptionHandler(PVOID h)
     return 1;
 }
 
+int xbox_seh_try(int (*fn)(void *), void *arg, int *result)
+{
+    sigjmp_buf jb, *volatile prev = t_try;
+    volatile int depth = t_depth;
+    pthread_mutex_lock(&s_lock);
+    install_locked();
+    pthread_mutex_unlock(&s_lock);
+    if (sigsetjmp(jb, 1)) {
+        t_try = prev;
+        t_depth = depth;
+        return 1;
+    }
+    t_try = &jb;
+    int r = fn(arg);
+    t_try = prev;
+    if (result) *result = r;
+    return 0;
+}
+
 LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter)
 {
     pthread_mutex_lock(&s_lock);
@@ -274,6 +301,8 @@ PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handl
 ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 1; }
 LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter)
 { (void)filter; return NULL; }
+int xbox_seh_try(int (*fn)(void *), void *arg, int *result)
+{ int r = fn(arg); if (result) *result = r; return 0; }
 
 #endif
 #endif /* !_WIN32 */

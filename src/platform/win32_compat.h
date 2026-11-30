@@ -292,6 +292,19 @@ BOOL   ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD nread, void *overlapped
 BOOL   WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD nwritten, void *overlapped);
 DWORD  GetFileSize(HANDLE h, LPDWORD high);
 BOOL   GetFileSizeEx(HANDLE h, PLARGE_INTEGER size);
+BOOL   SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER newpos, DWORD method);
+DWORD  SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method);
+HANDLE GetStdHandle(DWORD which);
+DWORD  GetFileType(HANDLE h);
+#ifndef INVALID_SET_FILE_POINTER
+#define INVALID_SET_FILE_POINTER ((DWORD)-1)
+#endif
+#ifndef FILE_TYPE_UNKNOWN
+#define FILE_TYPE_UNKNOWN 0x0000
+#define FILE_TYPE_DISK    0x0001
+#define FILE_TYPE_CHAR    0x0002
+#define FILE_TYPE_PIPE    0x0003
+#endif
 #define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
 DWORD  GetFileAttributesA(LPCSTR name);
 BOOL   CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa);
@@ -302,6 +315,8 @@ BOOL   FlushFileBuffers(HANDLE h);
 
 /* ---- Keyboard + window helpers (stubs on POSIX) --------------------- */
 SHORT GetAsyncKeyState(int vKey);
+SHORT GetKeyState(int vKey);              /* 0 until the SDL3 window feeds key state */
+LPARAM GetMessageExtraInfo(void);         /* 0: no pen / touch marker on POSIX */
 HWND  FindWindowA(LPCSTR className, LPCSTR windowName);
 HWND  GetActiveWindow(void);
 BOOL  SetWindowTextA(HWND hwnd, LPCSTR text);
@@ -524,6 +539,12 @@ LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_F
 /* Give the calling thread its own signal stack, so a handler can still run when
  * the thread's stack overflowed. CreateThread's threads get one by themselves. */
 void xbox_veh_thread_init(void);
+/* MSVC's __try { r = fn(arg); } __except (EXCEPTION_EXECUTE_HANDLER) {} on
+ * POSIX: 0 = fn ran (its result in *result), 1 = it faulted (an access
+ * violation, illegal instruction or divide error no vectored handler took).
+ * The fault unwinds with siglongjmp, so fn must not hold locks or own
+ * memory it would free later. */
+int xbox_seh_try(int (*fn)(void *), void *arg, int *result);
 
 /* ---- Memory query ----------------------------------------------------- */
 typedef struct _MEMORY_BASIC_INFORMATION {

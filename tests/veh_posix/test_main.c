@@ -81,6 +81,10 @@ static LONG h_div(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+/* 9: xbox_seh_try */
+static int try_read(void *arg) { return ((volatile uint8_t *)arg)[0] + 1000; }
+static int try_ok(void *arg) { (void)arg; return 42; }
+
 static uint32_t load32(const void *p)
 {
     uint32_t v;
@@ -175,6 +179,21 @@ int main(void)
     r = ((volatile uint8_t *)g_page)[1];
     CHECK(g_av == 1, "unhandled filter: %d calls", g_av);
     SetUnhandledExceptionFilter(NULL);
+
+    /* 9 __try emulation: a fault nobody handles is caught; one a vectored
+     * handler takes never reaches it (Windows order); several in a row work */
+    {
+        int res = 0, i, caught = 0;
+        protect(PROT_NONE);
+        for (i = 0; i < 6; i++)
+            caught += xbox_seh_try(try_read, g_page, &res);
+        CHECK(caught == 6, "seh_try: %d of 6 faults caught", caught);
+        CHECK(xbox_seh_try(try_ok, NULL, &res) == 0 && res == 42, "seh_try: plain call gave %d", res);
+        g_av = 0;
+        h = AddVectoredExceptionHandler(0, h_unprotect);
+        CHECK(xbox_seh_try(try_read, g_page, &res) == 0 && g_av == 1, "seh_try behind a handler: av %d", g_av);
+        RemoveVectoredExceptionHandler(h);
+    }
 
     printf("%s (%d failures)\n", s_fail ? "veh_posix FAILED" : "veh_posix ok", s_fail);
     return s_fail ? 1 : 0;
