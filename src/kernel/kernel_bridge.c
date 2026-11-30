@@ -708,7 +708,7 @@ static void bridge_NtClose(void)
              * a runtime tracking open files kept stale entries). */
             xbox_NtClose(h);
 #else
-            CloseHandle(h);
+            xbox_NtClose(h);    /* the partition-image size goes with it too */
 #endif
         }
     }
@@ -4683,7 +4683,7 @@ static void bridge_NtDeviceIoControlFile(void)
 #ifdef _WIN32
         size.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(h);
 #else
-        size.QuadPart = 0;     /* POSIX: no partition images yet, file size below */
+        size.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(h);
 #endif
         if (!size.QuadPart && h && h != INVALID_HANDLE_VALUE)
             GetFileSizeEx(h, &size);

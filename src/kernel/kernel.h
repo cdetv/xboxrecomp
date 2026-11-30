@@ -567,6 +567,11 @@ ULONGLONG xbox_partition_image_bytes(int n);
 /* The partition size behind a handle NtCreateFile opened on one of those
  * images, 0 for any other handle (kernel_file.c). */
 ULONGLONG xbox_PartitionHandleBytes(HANDLE h);
+#else
+/* The same on POSIX, with UTF-8 host paths (kernel_path.c, kernel_file.c). */
+int       xbox_partition_image_number(const char *host_path);
+ULONGLONG xbox_partition_image_bytes(int n);
+ULONGLONG xbox_PartitionHandleBytes(HANDLE h);
 #endif
 
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size);
