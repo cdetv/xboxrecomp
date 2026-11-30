@@ -68,6 +68,9 @@ extern "C" {
 #define PAGE_EXECUTE_READWRITE 0x40u
 #define PAGE_GUARD             0x100u
 #define PAGE_EXECUTE_WRITECOPY 0x80u
+#ifndef MB_ERR_INVALID_CHARS
+#define MB_ERR_INVALID_CHARS   0x00000008u
+#endif
 #define MEM_MAPPED             0x00040000u
 #define MEM_IMAGE              0x01000000u
 
