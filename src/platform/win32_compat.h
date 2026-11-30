@@ -310,6 +310,32 @@ DWORD  GetFileAttributesA(LPCSTR name);
 BOOL   CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa);
 BOOL   RemoveDirectoryA(LPCSTR path);
 BOOL   DeleteFileA(LPCSTR path);
+typedef struct _WIN32_FIND_DATAA {
+    DWORD    dwFileAttributes;
+    FILETIME ftCreationTime;
+    FILETIME ftLastAccessTime;
+    FILETIME ftLastWriteTime;
+    DWORD    nFileSizeHigh;
+    DWORD    nFileSizeLow;
+    DWORD    dwReserved0;
+    DWORD    dwReserved1;
+    CHAR     cFileName[260];
+    CHAR     cAlternateFileName[14];
+} WIN32_FIND_DATAA, *PWIN32_FIND_DATAA, *LPWIN32_FIND_DATAA;
+HANDLE FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA fd);
+BOOL   FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA fd);
+BOOL   FindClose(HANDLE h);
+BOOL   CopyFileA(LPCSTR from, LPCSTR to, BOOL fail_if_exists);
+BOOL   MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags);
+BOOL   MoveFileA(LPCSTR from, LPCSTR to);
+#ifndef ERROR_WRITE_FAULT
+#define ERROR_WRITE_FAULT 29u
+#endif
+#ifndef MOVEFILE_REPLACE_EXISTING
+#define MOVEFILE_REPLACE_EXISTING 0x00000001
+#define MOVEFILE_COPY_ALLOWED     0x00000002
+#define MOVEFILE_WRITE_THROUGH    0x00000008
+#endif
 DWORD  GetTempPathA(DWORD buflen, LPSTR buf);
 BOOL   FlushFileBuffers(HANDLE h);
 

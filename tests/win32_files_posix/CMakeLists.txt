@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+project(win32_files_posix_test C)
+# FindFirstFileA & co., CopyFileA, MoveFileExA on POSIX (src/platform/win32_compat.c).
+if(WIN32)
+    message(FATAL_ERROR "This test covers the POSIX file layer")
+endif()
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../../src/platform platform)
+add_executable(win32_files_posix_test test_main.c)
+target_link_libraries(win32_files_posix_test PRIVATE platform)
+enable_testing()
+add_test(NAME win32_files_posix_test COMMAND win32_files_posix_test)

@@ -1715,6 +1715,152 @@ BOOL DeleteFileA(LPCSTR path)
     return FALSE;
 }
 
+/* ---- FindFirstFileA / FindNextFileA / FindClose ------------------------
+ * "dir\*.ext"-style patterns, backslashes allowed like everywhere here; the
+ * name part matches without case (as on Windows), "*.*" matches every name.
+ * "." and ".." are listed, as Windows lists them. */
+#include <dirent.h>
+#include <fnmatch.h>
+
+#define W32_FIND_MAGIC 0x46494E44u   /* "FIND" */
+typedef struct {
+    uint32_t magic;
+    DIR *dir;
+    char dirpath[1024];
+    char mask[260];
+} w32_find;
+
+static void filetime_from_unix(FILETIME *ft, time_t t)
+{
+    uint64_t v = ((uint64_t)t + 11644473600ULL) * 10000000ULL;
+    ft->dwLowDateTime = (DWORD)(v & 0xFFFFFFFFu);
+    ft->dwHighDateTime = (DWORD)(v >> 32);
+}
+
+static int find_fill(w32_find *f, LPWIN32_FIND_DATAA fd)
+{
+    struct dirent *e;
+    while ((e = readdir(f->dir)) != NULL) {
+        char full[1400];
+        struct stat st;
+        if (fnmatch(f->mask, e->d_name, FNM_CASEFOLD) != 0) continue;
+        memset(fd, 0, sizeof *fd);
+        snprintf(full, sizeof full, "%s/%s", f->dirpath, e->d_name);
+        if (stat(full, &st) == 0) {
+            fd->dwFileAttributes = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+            if (!(st.st_mode & S_IWUSR)) fd->dwFileAttributes |= FILE_ATTRIBUTE_READONLY;
+            fd->nFileSizeHigh = (DWORD)(((uint64_t)st.st_size) >> 32);
+            fd->nFileSizeLow  = (DWORD)(((uint64_t)st.st_size) & 0xFFFFFFFFu);
+            filetime_from_unix(&fd->ftLastWriteTime, st.st_mtime);
+            filetime_from_unix(&fd->ftLastAccessTime, st.st_atime);
+            filetime_from_unix(&fd->ftCreationTime, st.st_ctime);
+        } else {
+            fd->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        snprintf(fd->cFileName, sizeof fd->cFileName, "%s", e->d_name);
+        return 1;
+    }
+    return 0;
+}
+
+HANDLE FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA fd)
+{
+    char norm[1024], *slash;
+    w32_find *f;
+    if (!pattern || !fd) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    norm_path(pattern, norm, sizeof norm);
+    f = (w32_find *)calloc(1, sizeof *f);
+    if (!f) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    f->magic = W32_FIND_MAGIC;
+    slash = strrchr(norm, '/');
+    if (slash) {
+        *slash = 0;
+        snprintf(f->dirpath, sizeof f->dirpath, "%s", norm[0] ? norm : "/");
+        snprintf(f->mask, sizeof f->mask, "%s", slash + 1);
+    } else {
+        snprintf(f->dirpath, sizeof f->dirpath, ".");
+        snprintf(f->mask, sizeof f->mask, "%s", norm);
+    }
+    if (strcmp(f->mask, "*.*") == 0 || !f->mask[0]) snprintf(f->mask, sizeof f->mask, "*");
+    f->dir = opendir(f->dirpath);
+    if (!f->dir) {
+        SetLastError(errno == ENOENT ? ERROR_PATH_NOT_FOUND : w32_error_from_errno(errno));
+        free(f);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!find_fill(f, fd)) {
+        closedir(f->dir);
+        free(f);
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    return (HANDLE)f;
+}
+
+BOOL FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA fd)
+{
+    w32_find *f = (w32_find *)h;
+    if (!f || h == INVALID_HANDLE_VALUE || f->magic != W32_FIND_MAGIC || !fd) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (find_fill(f, fd)) return TRUE;
+    SetLastError(ERROR_NO_MORE_FILES);
+    return FALSE;
+}
+
+BOOL FindClose(HANDLE h)
+{
+    w32_find *f = (w32_find *)h;
+    if (!f || h == INVALID_HANDLE_VALUE || f->magic != W32_FIND_MAGIC) return FALSE;
+    closedir(f->dir);
+    f->magic = 0;
+    free(f);
+    return TRUE;
+}
+
+BOOL CopyFileA(LPCSTR from, LPCSTR to, BOOL fail_if_exists)
+{
+    char a[1024], b[1024], buf[65536];
+    int in, out;
+    ssize_t n;
+    struct stat st;
+    if (!from || !to) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    in = open(norm_path(from, a, sizeof a), O_RDONLY);
+    if (in < 0) { SetLastError(w32_error_from_errno(errno)); return FALSE; }
+    fstat(in, &st);
+    out = open(norm_path(to, b, sizeof b),
+               O_WRONLY | O_CREAT | (fail_if_exists ? O_EXCL : O_TRUNC), st.st_mode & 0777);
+    if (out < 0) { SetLastError(errno == EEXIST ? ERROR_FILE_EXISTS : w32_error_from_errno(errno)); close(in); return FALSE; }
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t)n) != n) { n = -1; break; }
+    }
+    close(in);
+    if (close(out) != 0 || n < 0) { SetLastError(ERROR_WRITE_FAULT); unlink(b); return FALSE; }
+    return TRUE;
+}
+
+/* rename() replaces like MOVEFILE_REPLACE_EXISTING; without that flag an
+ * existing target fails first. Across file systems (EXDEV) it copies when
+ * MOVEFILE_COPY_ALLOWED (2) is given. */
+BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags)
+{
+    char a[1024], b[1024];
+    if (!from || !to) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    norm_path(from, a, sizeof a);
+    norm_path(to, b, sizeof b);
+    if (!(flags & 0x1) && access(b, F_OK) == 0) { SetLastError(ERROR_ALREADY_EXISTS); return FALSE; }
+    if (rename(a, b) == 0) return TRUE;
+    if (errno == EXDEV && (flags & 0x2)) {
+        if (CopyFileA(a, b, FALSE) && unlink(a) == 0) return TRUE;
+        return FALSE;
+    }
+    SetLastError(w32_error_from_errno(errno));
+    return FALSE;
+}
+
+BOOL MoveFileA(LPCSTR from, LPCSTR to) { return MoveFileExA(from, to, 0); }
+
 /* Win32 returns the length written and guarantees a trailing separator. */
 DWORD GetTempPathA(DWORD buflen, LPSTR buf)
 {
