@@ -417,7 +417,7 @@ typedef struct {
  * state. Not 0x0100: the walk (nv2a_pb_scan.c) takes a NO_OPERATION with
  * a parameter on any subchannel for a software-method trap, and a float
  * parameter there sent the title's interrupt handler garbage (a crash).
- *   NV_HOST_PARAM(i)  0x0800 + 4 i, i < NV_HOST_PARAMS (16): parameter i;
+ *   NV_HOST_PARAM(i)  0x0800 + 4 i, i < NV_HOST_PARAMS (32): parameter i;
  *                     each keeps its value until set again
  *   NV_HOST_EFFECT    0x0880: run effect `param` with the parameters set
  * Effects (back end host_effect):
@@ -492,10 +492,119 @@ typedef struct {
  *                     for again in a frame, the earlier one is forgotten
  *                     (a full-screen wash drawn after it belongs to the
  *                     picture). A frame without one is all 2D. No params.
- * Numbers 5..7 are taken on the frame-interpolation branch, 8 / 9 are kept
- * for water: a new effect takes 14 or more. */
+ *   NV_HOST_FX_WATER_COPY the title copies the frame for its water now (its
+ *                     refraction picture): the back end copies the view (the
+ *                     clip) of the current colour surface and of its depth
+ *                     buffer as they are (the water's bed, before anything
+ *                     the water hides), for the water window that follows. Only on a frame-sized
+ *                     surface with a depth buffer, and only while the title
+ *                     drew water lately: otherwise the copy is taken at the
+ *                     window's first water batch (a title or view without
+ *                     water costs nothing). p0 the guest address of the
+ *                     title's own copy texture (the one its water batches
+ *                     read), p1 flags (NV_HOST_WATER_*: bit 0 clear water,
+ *                     bit 1 ripples, bit 2 not the first view, bit 3 every
+ *                     water batch tinted by its kind, a debug view), p2/p3
+ *                     the camera's near/far planes, p4/p5 its projection's x
+ *                     / y scale (m00, m11), p6 the title's clock in seconds
+ *                     (standing still while the game is paused), p7 clear
+ *                     water's depth scale L (world units: water t thick
+ *                     keeps 1 - exp(-t / L) of the title's look over its
+ *                     bed; 0 = 250), p8 the least of it anywhere (0..1, the
+ *                     shore), p9 bits 0-1 a debug view of clear water (0
+ *                     off, 1 that share in grey, 2 red where the bent spot
+ *                     is above the water, 3 the ripples: red / green their
+ *                     slope, blue the current's speed), bits 8-15 the
+ *                     ripples' sparkle (percent), bits 16-27 their speed
+ *                     (percent of the swirl's), p10 coloured fluids' depth scale (world
+ *                     units, as p7 for clear water: fluid t thick keeps
+ *                     1 - exp(-t / p10) of the title's look over its bed;
+ *                     0 = fluids drawn as the title's), p11 their least
+ *                     share (0..1, as p8), p12 clear water's ripples, layer
+ *                     A's strength (0 = none: the water's own swirl only;
+ *                     added to the swirl's du / dv, 1 = as much again), p13
+ *                     layer B's (0 = one layer), p14 their wave lengths
+ *                     (world units, A in bits 0-11, B in bits 12-23; 0 = 60
+ *                     / 160) and the shade on their slopes (bits 24-31,
+ *                     percent lighter / darker), p15 the
+ *                     kind for every water batch of this frame
+ *                     (NV_HOST_WATER_KIND_*: 0 by the rule below), p16-p18
+ *                     the world's up in the camera space of hostfx_view.h (x
+ *                     right, y up, z the distance in front): the world
+ *                     height of a point v over the camera's is dot(p16-p18,
+ *                     v); all 0 = not known. Where the eye is below the water
+ *                     surface (the pixel's spot above the eye and the eye
+ *                     under the surface's own plane, both by more than a
+ *                     world unit) a water batch keeps the title's look: from
+ *                     below, the copy behind the surface holds what is above
+ *                     the water, not its bed. Floats: p2-p8, p10-p13,
+ *                     p16-p18. The ripples drift along the current
+ *                     the back end works out per water mesh from the
+ *                     title's swirl and the mesh (water_flow.c), on the
+ *                     title's clock (p6). Bit 4 of p1
+ *                     (NV_HOST_WATER_HALF): the copy at half size (a quarter
+ *                     of the pixels; for weak graphics cards). Clear water
+ *                     (bit 0) draws a clear batch with the back end's water
+ *                     shader on the copy (and, while p10 is set, a coloured
+ *                     one with its fluid variant); without bit 0 the copy
+ *                     only tells batches apart (the debug view).
+ *   NV_HOST_FX_WATER_PASS p0 = 1: the water window opens (the title's draws
+ *                     that may hold water follow; ask for it right after
+ *                     the title's copy), p0 = 0: it closes. Between them, a
+ *                     batch that reads the last
+ *                     WATER_COPY's texture (p0 there) through a bump-env or
+ *                     dot-product stage is a water batch; its kind by rule:
+ *                     coloured when it reads the copy through DOT_ST, or
+ *                     when its colour texture (the last bound 2D
+ *                     stage after that one) is at most 64 texels on both
+ *                     sides (a fluid's tile) and it is unblended (a blended
+ *                     one is a small sprite bending the copy: left as
+ *                     drawn), else clear (a light map, or none).
+ *   NV_HOST_FX_WATER_RINGS new rings on the water of view p0 bits 0-1 (the
+ *                     water ripples' wave sheet, NV_HOST_FX_WATER_RIPPLES):
+ *                     p0 bits 2-5 how many (at most 13), bits 8-31 the first
+ *                     one's number (the title numbers every ring once, one
+ *                     after another, wrapping at 2^24: a ring the back end
+ *                     took already is never taken again, so a frame drawn
+ *                     twice adds nothing); p1 / p2 the world x / z they are
+ *                     placed from (floats); p3.. one ring each: bits 0-10 x
+ *                     and 11-21 z from there (signed world units, -1024 ..
+ *                     1023), bits 22-26 the radius ((n + 1) x 2 world
+ *                     units), bits 27-31 the depth of the dip ((n / 31)^2 x
+ *                     8 world units, times WATER_RIPPLES' p15). Ask for it
+ *                     before that view's WATER_RIPPLES; they go into the
+ *                     sheet at its next step.
+ *   NV_HOST_FX_WATER_RIPPLES the water ripples of one view this frame (ask
+ *                     for it ahead of the view's WATER_COPY, every frame
+ *                     they are on): a wave sheet 1024 world units square
+ *                     round p8 / p9 (world x / z, the player), stepped at a
+ *                     fixed 1/60 s of the title's clock p10 (seconds; four
+ *                     steps a frame at most; standing still while the clock
+ *                     does), the rings (WATER_RINGS) dipping it where they
+ *                     fall. The water window's water batches read it at
+ *                     each pixel's spot in the world: p0-p3 world x =
+ *                     p0 x + p1 y + p2 z + p3 and p4-p7 world z the same,
+ *                     for the pixel's camera-space point as hostfx_view.h's
+ *                     (x right, y up, z the distance in front, from the
+ *                     projection's x / y scale without their signs: the
+ *                     rows take those). p11 how much the sheet's slope
+ *                     bends the bed seen through clear water (1 = as
+ *                     much as a real surface of that slope over 150 world
+ *                     units of water), p12 the seconds a ring takes to die
+ *                     away (to 5 %), p13 how fast rings spread (world
+ *                     units a second), p14 bits 0-1 the view (0-3), bit 8
+ *                     NV_HOST_RIPPLES_CHECKER (a debug view: a checker of
+ *                     100 world units on the water, the sheet's centre
+ *                     marked: it must stay put on the world as the camera
+ *                     moves), bits 16-23 the shade on the slopes (percent
+ *                     lighter / darker; coloured fluids get only this and
+ *                     the sparkle), bits 24-31 the sparkle on crests
+ *                     (percent), p15 every ring's dip scaled by it (1 = as
+ *                     WATER_RINGS says). Floats: p0-p13, p15.
+ * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
+ * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
-#define NV_HOST_PARAMS   16u            /* 0x0800..0x083C, below NV_HOST_EFFECT */
+#define NV_HOST_PARAMS   32u            /* 0x0800..0x087C, below NV_HOST_EFFECT */
 #define NV_HOST_PARAM(i) (0x0800u + 4u * (i))
 #define NV_HOST_EFFECT   0x0880u
 #define NV_HOST_FX_DOF   1u
@@ -512,6 +621,17 @@ typedef struct {
  * blend mixed different particles (streaks). */
 #define NV_HOST_FX_INTERP_HOLD_ON  6u
 #define NV_HOST_FX_INTERP_HOLD_OFF 7u
+#define NV_HOST_FX_WATER_COPY 8u
+#define NV_HOST_WATER_CLEAR   1u        /* NV_HOST_FX_WATER_COPY p1 bits */
+#define NV_HOST_WATER_RIPPLES 2u
+#define NV_HOST_WATER_VIEW    4u
+#define NV_HOST_WATER_MASK    8u
+#define NV_HOST_WATER_HALF    16u
+#define NV_HOST_WATER_KIND_RULE     0u  /* NV_HOST_FX_WATER_COPY p15 */
+#define NV_HOST_WATER_KIND_CLEAR    1u
+#define NV_HOST_WATER_KIND_COLOURED 2u
+#define NV_HOST_WATER_KIND_ORIGINAL 3u
+#define NV_HOST_FX_WATER_PASS 9u
 #define NV_HOST_FX_AO    10u
 #define NV_HOST_AO_ALONE   1u           /* NV_HOST_FX_AO p6 bits */
 #define NV_HOST_AO_STENCIL 2u
@@ -522,6 +642,10 @@ typedef struct {
 #define NV_HOST_FX_LAYOUT 13u
 #define NV_HOST_LAYOUT_ABS 1u           /* NV_HOST_FX_LAYOUT p2 bits */
 #define NV_HOST_LAYOUT_BOX 2u
+#define NV_HOST_FX_WATER_RIPPLES 14u
+#define NV_HOST_RIPPLES_CHECKER 0x100u  /* NV_HOST_FX_WATER_RIPPLES p14 bits */
+#define NV_HOST_FX_WATER_RINGS 15u
+#define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;
 

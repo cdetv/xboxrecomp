@@ -33,6 +33,8 @@
 #ifndef NV2A_DRAW_D3D11_HLSL_H
 #define NV2A_DRAW_D3D11_HLSL_H
 
+#include "hostfx_view.h"                /* HOSTFX_VIEW_HLSL: better water's */
+
 /* What both vertex shaders need -- this one (vs) and the one compiled per
  * vertex program (vs_gpu, s_hlsl_vsh_draw) -- and the pixel shader reads:
  * the constant buffer, the vertex the pixel shader takes, the fog unit. */
@@ -879,6 +881,491 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "    lit_colours(n, i.lp.xyz, i.lf, ramp, knee, v.d0, v.d1);\n"
 "  }\n"
 "  return ps(v);\n"
+"}\n";
+
+/* Better water's pixel shader entry (NV_HOST_FX_WATER_COPY / _PASS,
+ * ps_spec_source_water), appended after s_hlsl with a setup's K_ literals
+ * and K_WATER ahead: bits 0-1 the stage that reads the title's copy of the
+ * frame through bump-env, bit 4 on. Only water setups get it, so every
+ * other shader's text, and its cached file, stays as it was.
+ *
+ * The title's own shading runs as it is (ps), with the sharp copy of the
+ * bed (the back end's, made at the title's copy) bound in place of the
+ * title's small blurred one. Then the pixel goes back toward the bed by
+ * how thin the water is there: o = lerp(bed, ps, f), f = 1 - exp(-t / L),
+ * t the water's thickness along the view ray from the distance twin (wz,
+ * made with the copy). Deep water stays the title's; at the bank the bed
+ * shows. The bed is the sample ps itself took (same coordinates, same
+ * bend), so for a title that mixes lerp(copy, colour, a) this is the
+ * colour mix thinned, with the alpha test (inside ps) left as the title's:
+ * a pool that test keeps still has every pixel. Where the bent spot is
+ * nearer than the surface (something above the water, in the copy) the
+ * bed is read unbent. The thickness is measured where the bed is read
+ * (the bent spot, else the pixel's own): measured at the pixel's own spot
+ * while the bed came from the bent one, anything under the surface (a
+ * swimmer's legs, a fish) showed twice, bent in colour and as a clear
+ * hole of its own shape unbent (2026-11-28). Receiver passes (tnear.x)
+ * return ps's depth as is.
+ *
+ * K_FLUID (a coloured fluid: sewage, juice, slime, pools; WATER_W_FLUID):
+ * clear water's rule with the fluid's own values: o = lerp(bed, look, f),
+ * f = max(1 - exp(-t * wf.x), wf.y), the look the title's combiner run
+ * over the sharp bed. Deep, the fluid is the title's look, never murkier:
+ * a first version went over to an opaque deep colour, which hid what the
+ * title shows through the fluid (UBend's pipe a dark blob, the slime seen
+ * at a low angle a flat picture; Conker 2026-11-28). wf.y keeps some of
+ * the fluid's colour where it is thinnest (a shallow trough of juice). The
+ * bed is read unbent where the bent spot is above the fluid; far away
+ * (wk.zw) the title's look over the bent copy. K_WDOT: the copy is read
+ * through DOT_ST at (the previous stage's dot, its own), which in Conker
+ * spans only a corner of it (dots 0..0.03: no picture of the bed). Read
+ * as a bent spot, the bed and its distance came from that corner, so the
+ * look changed with whatever was there as the camera moved (Conker's
+ * prune juice flipped between clear and the title's look, split by hard
+ * lines; 2026-11-28). So the stage keeps the title's own copy (the look
+ * exactly the title's) and the bed is the back end's copy at t6 (wcol)
+ * under the pixel, its distance there. ps itself runs only for what it alone does:
+ * an alpha test (mode.z), the receiver passes (tnear). Debug views as
+ * clear water's. Clear water's text, as the preprocessor leaves it, is
+ * unchanged by this (its shaders keep their cached names).
+ *
+ * K_FLOW (clear water's ripples, WATER_W_FLOW; the flow block of
+ * nv2a_draw_d3d11.c, water_flow.c): two layers of a tiling ripple pattern
+ * (t17) drift with the current the mesh's flow map (t16) holds at the
+ * swirl's coordinates without the scroll (stage 0's, fb.xy the scroll),
+ * two copies each half a cycle apart and faded as they restart. Their
+ * slope adds to the swirl's du / dv (less in thin water), and this entry
+ * runs the stages after the copy's, the combiners, the alpha test and the
+ * receiver passes itself with that bend (ps would take the title's), then
+ * clear water's lerp to the bed, a shade by the slope (fe.x: the surface,
+ * which shows on deep water too) and sparkles (fd.z). Behind its own
+ * #ifdef like the fluids': clear water without ripples keeps its text.
+ *
+ * Every variant first asks w_below: where the eye is below the surface (a
+ * free or photo camera under the water while the title still draws as if
+ * above it) the title's look is kept (ps), as the copy behind the surface
+ * then holds what is above the water, not its bed: thinned by that "depth"
+ * the surface's underside became a clear window onto the world above. */
+static const char s_hlsl_water[] =
+HOSTFX_VIEW_HLSL
+"Texture2D<float> wz : register(t5);\n"
+"#ifdef K_WDOT\n"
+"Texture2D wcol : register(t6); SamplerState wsm : register(s4);\n"
+"#endif\n"
+"#ifdef K_FLOW\n"
+"Texture2D wfm : register(t16); Texture2D wrp : register(t17);\n"
+"SamplerState wfl : register(s4); SamplerState wfs : register(s5);\n"
+"cbuffer WF : register(b5) {\n"
+"  float4 fa;  /* flow map: uv0, uvk (it is read at (uv - uv0) * uvk) */\n"
+"  float4 fb;  /* the swirl's scroll u, v; ripple repeats per uv, A, B */\n"
+"  float4 fc;  /* phases A, B (0..1); ripple texels moved a phase, A, B */\n"
+"  float4 fd;  /* strength A, B; sparkle; 1 / depth for the full bend */\n"
+"  float4 fe;  /* shade (lighter / darker on the slopes), 0, 0, 0 */\n"
+"};\n"
+"#endif\n"
+"#ifdef K_RING\n"
+"Texture2D wsh : register(t18); SamplerState wrs : register(s6);\n"
+"cbuffer WR : register(b6) {\n"
+"  float4 ra;  /* world x = dot(ra.xyz, the camera-space point) + ra.w */\n"
+"  float4 rb;  /* world z the same */\n"
+"  float4 rc;  /* the sheet's corner x, z, 1 / its size (world units), the\n"
+"                 blend between its last two steps */\n"
+"  float4 rd;  /* bend, shade, sparkle, 1: the level-space checker */\n"
+"  float4 re;  /* the sheet's centre x, z; a cell in uv; 1 / two cells */\n"
+"  float4 rf;  /* 0 */\n"
+"};\n"
+"#endif\n"
+"cbuffer W : register(b4) {\n"
+"  float4 wr;  /* the copy's rectangle on the surface: x0, y0, w, h (host px) */\n"
+"  float4 wc;  /* near, far, 1 / m00, 1 / m11 */\n"
+"  float4 wk;  /* 1 / L, least f, far fade start, end (distances) */\n"
+"  float4 wt;  /* the twins' size in texels w, h; texels per host px; view */\n"
+"  float4 wu;  /* the world's up in camera space (0: not known); margin */\n"
+"#ifdef K_FLUID\n"
+"  float4 wf;  /* fluids: 1 / depth, the least share, 0, 0 */\n"
+"#endif\n"
+"};\n"
+"#define W_CS (K_WATER & 3u)\n"
+"float4 w_texel(uint st, float2 c, float4 g) {\n"
+"  if (st == 1) return texel(t1, s1, 1, c, g);\n"
+"  if (st == 2) return texel(t2, s2, 2, c, g);\n"
+"  return texel(t3, s3, 3, c, g);\n"
+"}\n"
+"float w_dist(float2 tc) {\n"
+"  int2 p = clamp(int2(tc), int2(0, 0), int2(wt.xy) - 1);\n"
+"  return wz.Load(int3(p, 0));\n"
+"}\n"
+"/* The eye below the water surface (the view from under water). Seen from\n"
+"   below, the copy behind the surface holds what is above the water\n"
+"   (farther than the surface: the thickness comes out positive), not the\n"
+"   bed, so the title's look is kept there. Below: the pixel's spot more\n"
+"   than wu.w above the eye in the world (wu.xyz the world's up in camera\n"
+"   space) and the eye more than wu.w under the surface's own plane there\n"
+"   (the height alone would take the top of a river rising away from a low\n"
+"   camera for its underside). wu.xyz 0: not known, never below. */\n"
+"bool w_below(float4 pos) {\n"
+"  float zs = hfx_dist(pos.z, wc.x, wc.y);\n"
+"  float2 ndc = (pos.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float3 v = float3(ndc * wc.zw * zs, zs);\n"
+"  float3 n = cross(ddx(v), ddy(v));\n"
+"  if (dot(n, wu.xyz) < 0.0) n = -n;\n"
+"  return dot(wu.xyz, wu.xyz) > 0.0 && dot(v, wu.xyz) > wu.w\n"
+"         && dot(n, v) > wu.w * length(n);\n"
+"}\n"
+"/* The title's look where the eye is below the surface; the debug views\n"
+"   (share, leak, flow) show those pixels blue. */\n"
+"float4 w_under(V i) {\n"
+"  float4 o = ps(i);\n"
+"  if (tnear.x == 0.0 && wt.w != 0.0) o.rgb = float3(0.1, 0.35, 1.0);\n"
+"  return o;\n"
+"}\n"
+"#ifdef K_RING\n"
+"float w_rh(float2 u) {\n"
+"  float2 h = wsh.SampleLevel(wrs, u, 0).rg;\n"
+"  return lerp(h.g, h.r, rc.w);\n"
+"}\n"
+"/* The rings at a pixel (host px, its distance zs): the sheet's slope there\n"
+"   (world units up per unit across, x and z), faded out at the sheet's\n"
+"   edge; wp the pixel's spot in the world. */\n"
+"float2 w_ring(float2 px, float zs, out float2 wp) {\n"
+"  float2 ndc = (px - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float3 v = float3(ndc * wc.zw * zs, zs);\n"
+"  wp = float2(dot(ra.xyz, v) + ra.w, dot(rb.xyz, v) + rb.w);\n"
+"  float2 u = (wp - rc.xy) * rc.z;\n"
+"  float2 g = float2(w_rh(u + float2(re.z, 0)) - w_rh(u - float2(re.z, 0)),\n"
+"                    w_rh(u + float2(0, re.z)) - w_rh(u - float2(0, re.z)))\n"
+"             * re.w;\n"
+"  float2 e = saturate(min(u, 1.0 - u) * 12.0);\n"
+"  return g * (e.x * e.y);\n"
+"}\n"
+"/* The bend of the bed by the rings' slope g at spot wp, t the water's\n"
+"   thickness there: the bed point moves by -g x t (as under a real surface\n"
+"   of that slope; t at most 150), turned into the copy's coordinates (0..1\n"
+"   over the view) through how wp changes from pixel to pixel. */\n"
+"float2 w_ringbend(float2 g, float2 wp, float t) {\n"
+"  float2 a = ddx(wp), b = ddy(wp);\n"
+"  float det = a.x * b.y - a.y * b.x;\n"
+"  float2 o = -g * min(t, 150.0) * rd.x;\n"
+"  if (abs(det) < 1e-6) return float2(0, 0);\n"
+"  return float2(b.y * o.x - b.x * o.y, a.x * o.y - a.y * o.x) / det\n"
+"         / wr.zw;\n"
+"}\n"
+"/* The surface shaded by the rings: lighter on slopes facing a light high\n"
+"   up to one side of the world, darker on the others, sparkles where a\n"
+"   crest faces it; fade: how much of it shows (clear water's far fade;\n"
+"   not the fog factor, which was about 0 near the camera at DogFish). The\n"
+"   debug view: a checker of 100 world units (its yellow squares as bright\n"
+"   as the fog factor fog), a red ring 40 units round the sheet's centre\n"
+"   (the player), its edge in magenta. */\n"
+"float3 w_ringshade(float3 o, float2 g, float2 wp, float fade, float fog) {\n"
+"  o *= 1.0 + rd.y * fade * clamp(dot(g, float2(0.8, 0.53)) * 8.0, -1.0, 1.0);\n"
+"  if (rd.z > 0.0) {\n"
+"    float3 n = normalize(float3(-g * 6.0, 1.0));\n"
+"    o += pow(saturate(dot(n, float3(0.36, 0.24, 0.9))), 24.0) * rd.z * fade;\n"
+"  }\n"
+"  if (rd.w != 0.0) {\n"
+"    float2 q = floor(wp / 100.0);\n"
+"    bool k = frac((q.x + q.y) * 0.5) > 0.25;\n"
+"    float2 u = abs((wp - rc.xy) * rc.z - 0.5);\n"
+"    o = lerp(o, k ? float3(1.0, 0.9, 0.2) * fog : float3(0.1, 0.3, 1.0),\n"
+"             0.45);\n"
+"    o += float3(saturate(g.x * 8.0), saturate(g.y * 8.0), 0.0);\n"
+"    if (abs(length(wp - re.xy) - 40.0) < 3.0) o = float3(1, 0, 0);\n"
+"    if (max(u.x, u.y) > 0.495 && max(u.x, u.y) < 0.5) o = float3(1, 0, 1);\n"
+"  }\n"
+"  return o;\n"
+"}\n"
+"#endif\n"
+"#ifdef K_FLUID\n"
+"float4 ps_water(V i) : SV_Target {\n"
+"  if (w_below(i.p)) return w_under(i);\n"
+"  float4 T[4], o = float4(0, 0, 0, 1);\n"
+"  bool own = mode.z != 0 || tnear.x != 0.0 || tnear.y != 0.0;\n"
+"  if (own) {\n"
+"    o = ps(i);\n"
+"    if (tnear.x != 0.0) return o;\n"
+"  }\n"
+"  PIX = i.p.xy;\n"
+"  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
+"  float4 g0 = grad(0, i.t0), g1 = grad(1, i.t1);\n"
+"  float4 g2 = grad(2, i.t2), g3 = grad(3, i.t3);\n"
+"  float4 gc = grad(W_CS, c);\n"
+"  T[0] = T[1] = T[2] = T[3] = float4(0, 0, 0, 1);\n"
+"  T[0] = stage_fetch(t0, v0, c0, s0, 0, i.t0, g0, T);\n"
+"  T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
+"  T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
+"  T[3] = stage_fetch(t3, v3, c3, s3, 3, i.t3, g3, T);\n"
+"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
+"  float4 lb = combine(i.d0, i.d1, i.fog, T), ld = lb;\n"
+"#ifdef K_WDOT\n"
+"  bool leak = false;\n"
+"  float zb = w_dist((i.p.xy - wr.xy) * wt.z);\n"
+"  float4 bed = wcol.SampleLevel(wsm, (i.p.xy - wr.xy) / wr.zw, 0);\n"
+"  if (tscale[W_CS].w != 0.0) bed = bed.bgra;\n"
+"#else\n"
+"  uint ip = (uint)bsc[W_CS].z, im = (uint)bsc[ip].w;\n"
+"  float4 p = T[ip];\n"
+"  float du = (im & 8) ? SG[ip].b : sign3(p.b);\n"
+"  float dv = (im & 4) ? SG[ip].g : sign3(p.g);\n"
+"  float2 ub = (c.xy + float2(bmat[W_CS].x * du + bmat[W_CS].z * dv,\n"
+"                             bmat[W_CS].y * du + bmat[W_CS].w * dv))\n"
+"              * tscale[W_CS].xy;\n"
+"  float zu = w_dist(ub * wt.xy);\n"
+"  bool leak = zu < zs;\n"
+"  float zb = leak ? w_dist((i.p.xy - wr.xy) * wt.z) : zu;\n"
+"  float4 bent = T[W_CS], bed = bent;\n"
+"  if (leak) {\n"
+"    bed = w_texel(W_CS, c.xy, gc);\n"
+"    if (((K_PROG >> (W_CS * 5)) & 31) == 7)\n"
+"      bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
+"    T[W_CS] = float4(bed.rgb, bent.a);\n"
+"    ld = combine(i.d0, i.d1, i.fog, T);\n"
+"  }\n"
+"#endif\n"
+"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
+"  if (!own) o.a = lb.a;\n"
+"  float fa = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
+"  float f = max(1.0 - exp(-t * wf.x), wf.y);\n"
+"  if (wt.w == 1.0) return float4((float3)lerp(f, 1.0, fa), o.a);\n"
+"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"  float3 r = lerp(lerp(bed.rgb, ld.rgb, f), lb.rgb, fa);\n"
+"#ifdef K_RING\n"
+"  {\n"
+"    float2 wp;\n"
+"    float2 rg = w_ring(i.p.xy, zs, wp);\n"
+"    r = w_ringshade(r, rg, wp, 1.0 - fa, saturate(i.fog));\n"
+"  }\n"
+"#endif\n"
+"  return float4(saturate(r), o.a);\n"
+"}\n"
+"#elif defined(K_FLOW)\n"
+"/* One ripple layer drifting with the current fv (uv a second): two copies\n"
+"   half a cycle apart, each faded out as it starts over (flow mapping),\n"
+"   their sum kept at one copy's height. */\n"
+"float2 w_ripple(float2 u, float2 fv, float n, float ph, float mv,\n"
+"                float2 off) {\n"
+"  float p1 = frac(ph + 0.5), w = abs(1.0 - 2.0 * ph);\n"
+"  float2 a = wrp.Sample(wfs, u * n + off - fv * (ph * mv)).rg;\n"
+"  float2 b = wrp.Sample(wfs, u * n + off + float2(0.37, 0.71)\n"
+"                             - fv * (p1 * mv)).rg;\n"
+"  return (a * (1.0 - w) + b * w) * rsqrt((1.0 - w) * (1.0 - w) + w * w);\n"
+"}\n"
+"float4 ps_water(V i) : SV_Target {\n"
+"  if (w_below(i.p)) return w_under(i);\n"
+"  float4 T[4];\n"
+"  PIX = i.p.xy;\n"
+"  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
+"  float4 g0 = grad(0, i.t0), g1 = grad(1, i.t1);\n"
+"  float4 g2 = grad(2, i.t2), g3 = grad(3, i.t3);\n"
+"  float4 gc = grad(W_CS, c);\n"
+"  T[0] = T[1] = T[2] = T[3] = float4(0, 0, 0, 1);\n"
+"  T[0] = stage_fetch(t0, v0, c0, s0, 0, i.t0, g0, T);\n"
+"  if (W_CS > 1) T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
+"  if (W_CS > 2) T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
+"  uint m = (K_PROG >> (W_CS * 5)) & 31, ip = (uint)bsc[W_CS].z;\n"
+"  uint im = (uint)bsc[ip].w;\n"
+"  float4 p = T[ip];\n"
+"  float du = (im & 8) ? SG[ip].b : sign3(p.b);\n"
+"  float dv = (im & 4) ? SG[ip].g : sign3(p.g);\n"
+"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
+"  float2 tp = (i.p.xy - wr.xy) * wt.z;\n"
+"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float rl = length(float3(ndc * wc.zw, 1.0));\n"
+"  /* The ripples, drifting with the current: the swirl's coordinates\n"
+"     without its scroll, the flow map read there. They add to the swirl's\n"
+"     own bend, less where the water is thin (a thin layer moves the bed\n"
+"     seen through it less). */\n"
+"  float2 su = i.t0.xy / (i.t0.w != 0.0 ? i.t0.w : 1.0) - fb.xy;\n"
+"  float2 fv = wfm.SampleLevel(wfl, (su - fa.xy) * fa.zw, 0).rg;\n"
+"  float2 rip = w_ripple(su, fv, fb.z, fc.x, fc.z, float2(0, 0)) * fd.x;\n"
+"  if (fd.y > 0.0)\n"
+"    rip += w_ripple(su, fv, fb.w, fc.y, fc.w, float2(0.43, 0.17)) * fd.y;\n"
+"  float2 rb = rip * saturate(max(w_dist(tp) - zs, 0.0) * rl * fd.w);\n"
+"  du += rb.x;\n"
+"  dv += rb.y;\n"
+"  float2 bend = float2(bmat[W_CS].x * du + bmat[W_CS].z * dv,\n"
+"                       bmat[W_CS].y * du + bmat[W_CS].w * dv);\n"
+"#ifdef K_RING\n"
+"  float2 wp;\n"
+"  float2 rg = w_ring(i.p.xy, zs, wp);\n"
+"  bend += w_ringbend(rg, wp, max(w_dist(tp) - zs, 0.0) * rl);\n"
+"#endif\n"
+"  float2 ub = (c.xy + bend) * tscale[W_CS].xy;\n"
+"  float zu = w_dist(ub * wt.xy);\n"
+"  bool leak = zu < zs;\n"
+"  float zb = leak ? w_dist(tp) : zu;\n"
+"  float4 bent = w_texel(W_CS, c.xy + bend, gc);\n"
+"  if (m == 7) bent *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
+"  float4 bed = bent;\n"
+"  if (leak) {\n"
+"    bed = w_texel(W_CS, c.xy, gc);\n"
+"    if (m == 7) bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
+"  }\n"
+"  /* The title's look over the bent copy, as ps makes it but with this\n"
+"     bend: the copy's stage, the stages after it, the combiners, then its\n"
+"     alpha test and the receiver passes. */\n"
+"  T[W_CS] = sgn_conv(W_CS, bent);\n"
+"  if (W_CS < 2) T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
+"  if (W_CS < 3) T[3] = stage_fetch(t3, v3, c3, s3, 3, i.t3, g3, T);\n"
+"  float4 o = combine(i.d0, i.d1, i.fog, T);\n"
+"  if (mode.z) {\n"
+"    int va = (int)(o.a * 255.0 + 0.5), ra = (int)mode.w;\n"
+"    bool ok = true;\n"
+"    switch (mode.z) {\n"
+"    case 0x200: ok = false; break;\n"
+"    case 0x201: ok = va <  ra; break;\n"
+"    case 0x202: ok = va == ra; break;\n"
+"    case 0x203: ok = va <= ra; break;\n"
+"    case 0x204: ok = va >  ra; break;\n"
+"    case 0x205: ok = va != ra; break;\n"
+"    case 0x206: ok = va >= ra; break;\n"
+"    }\n"
+"    if (!ok) discard;\n"
+"  }\n"
+"  if (tnear.x != 0.0) return float4(i.p.z, 0, 0, 1);\n"
+"  if (tnear.y != 0.0 && i.p.z > nearz.Load(int3(int2(i.p.xy), 0)))\n"
+"    discard;\n"
+"  float t = max(zb - zs, 0.0) * rl;\n"
+"  float f = max(1.0 - exp(-t * wk.x), wk.y);\n"
+"  float ff = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
+"  f = lerp(f, 1.0, ff);\n"
+"  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
+"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"  if (wt.w == 3.0)\n"
+"    return float4(saturate(0.5 + 0.5 * rip / max(fd.x + fd.y, 0.01)),\n"
+"                  saturate(length(fv) * 20.0), o.a);\n"
+"  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
+"  /* The surface itself: a little lighter on the slopes that face a light\n"
+"     high up to one side, darker on the others (deep water too, where the\n"
+"     title's colour hides the bend), and small sparkles where a crest faces\n"
+"     it. The ripples' own, so they drift with them; faded far off (clear\n"
+"     water's far fade; not by the fog factor, which is about 0 near the\n"
+"     camera at Conker's DogFish: they hardly showed there, 2026-11-28). */\n"
+"  float2 rs = rip / max(fd.x + fd.y, 0.01);\n"
+"  float fade = 1.0 - ff;\n"
+"  if (fe.x > 0.0)\n"
+"    o.rgb *= 1.0 + fe.x * fade * clamp(dot(rs, float2(0.8, 0.53)), -1.0, 1.0);\n"
+"  if (fd.z > 0.0) {\n"
+"    float3 n = normalize(float3(-rip * 1.5, 1.0));\n"
+"    float s = pow(saturate(dot(n, float3(0.36, 0.24, 0.9))), 24.0);\n"
+"    o.rgb += s * fd.z * fade;\n"
+"  }\n"
+"#ifdef K_RING\n"
+"  o.rgb = w_ringshade(o.rgb, rg, wp, fade, saturate(i.fog));\n"
+"#endif\n"
+"  return float4(saturate(o.rgb), o.a);\n"
+"}\n"
+"#else\n"
+"float4 ps_water(V i) : SV_Target {\n"
+"  if (w_below(i.p)) return w_under(i);\n"
+"  float4 T[4];\n"
+"  float4 c = W_CS == 1 ? i.t1 : W_CS == 2 ? i.t2 : i.t3;\n"
+"  float4 g0 = grad(0, i.t0), g1 = grad(1, i.t1), g2 = grad(2, i.t2);\n"
+"  float4 gc = grad(W_CS, c);\n"
+"  T[0] = T[1] = T[2] = T[3] = float4(0, 0, 0, 1);\n"
+"  T[0] = stage_fetch(t0, v0, c0, s0, 0, i.t0, g0, T);\n"
+"  if (W_CS > 1) T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
+"  if (W_CS > 2) T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
+"  uint m = (K_PROG >> (W_CS * 5)) & 31, ip = (uint)bsc[W_CS].z;\n"
+"  uint im = (uint)bsc[ip].w;\n"
+"  float4 p = T[ip];\n"
+"  float du = (im & 8) ? SG[ip].b : sign3(p.b);\n"
+"  float dv = (im & 4) ? SG[ip].g : sign3(p.g);\n"
+"  float2 bend = float2(bmat[W_CS].x * du + bmat[W_CS].z * dv,\n"
+"                       bmat[W_CS].y * du + bmat[W_CS].w * dv);\n"
+"  float zs = hfx_dist(i.p.z, wc.x, wc.y);\n"
+"  float2 tp = (i.p.xy - wr.xy) * wt.z;\n"
+"  float2 ub = (c.xy + bend) * tscale[W_CS].xy;\n"
+"  float zu = w_dist(ub * wt.xy);\n"
+"  bool leak = zu < zs;\n"
+"  float zb = leak ? w_dist(tp) : zu;\n"
+"  float4 bed = w_texel(W_CS, leak ? c.xy : c.xy + bend, gc);\n"
+"  if (m == 7) bed *= p.r * bsc[W_CS].x + bsc[W_CS].y;\n"
+"  float2 ndc = (i.p.xy - wr.xy) / wr.zw * float2(2, -2) + float2(-1, 1);\n"
+"  float t = max(zb - zs, 0.0) * length(float3(ndc * wc.zw, 1.0));\n"
+"  float f = max(1.0 - exp(-t * wk.x), wk.y);\n"
+"  f = lerp(f, 1.0, saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)));\n"
+"#ifdef K_RING\n"
+"  float2 wp;\n"
+"  float2 rg = w_ring(i.p.xy, zs, wp);\n"
+"#endif\n"
+"  float4 o = ps(i);\n"
+"  if (tnear.x != 0.0) return o;\n"
+"  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
+"  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
+"#ifdef K_RING\n"
+"  o.rgb = saturate(w_ringshade(o.rgb, rg, wp,\n"
+"      1.0 - saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)), saturate(i.fog)));\n"
+"#endif\n"
+"  return o;\n"
+"}\n"
+"#endif\n";
+
+/* Better water's rings (rip_step): one step of a view's wave sheet (256 x
+ * 256 cells, each texel the height now and a step before) into its other
+ * texture: the wave equation h' = (2 h - h_before + c2 x (the four
+ * neighbours - 4 h)) x damp, read with the sheet's corner moved by sa.xy
+ * cells (the content shifted the other way, so rings stay put in the
+ * world; outside the old sheet 0), then this step's rings as soft dips,
+ * and the border soaking waves up. */
+static const char s_hlsl_rsheet[] =
+HOSTFX_VIEW_HLSL
+"Texture2D<float2> rsh : register(t0);\n"
+"cbuffer RS : register(b2) {\n"
+"  float4 sa;      /* the corner's move (cells x, z), c2, damp */\n"
+"  float4 sb;      /* how many rings in this step */\n"
+"  float4 sr[32];  /* each: its cell x, z, 1 / radius^2 (cells), dip */\n"
+"};\n"
+"float2 rs_at(int2 c) {\n"
+"  return all(c >= 0) && all(c < 256) ? rsh.Load(int3(c, 0)) : float2(0, 0);\n"
+"}\n"
+"float2 rs_ps(float4 pos : SV_Position) : SV_Target {\n"
+"  int2 c = int2(pos.xy);\n"
+"  int2 s = c + int2(sa.xy);\n"
+"  float2 m = rs_at(s);\n"
+"  float lap = rs_at(s + int2(1, 0)).r + rs_at(s - int2(1, 0)).r\n"
+"            + rs_at(s + int2(0, 1)).r + rs_at(s - int2(0, 1)).r - 4.0 * m.r;\n"
+"  float h = (2.0 * m.r - m.g + sa.z * lap) * sa.w;\n"
+"  uint n = (uint)sb.x;\n"
+"  for (uint j = 0; j < n; j++) {\n"
+"    float2 d = float2(c) + 0.5 - sr[j].xy;\n"
+"    h -= sr[j].w * exp(-dot(d, d) * sr[j].z);\n"
+"  }\n"
+"  int e = min(min(c.x, c.y), min(255 - c.x, 255 - c.y));\n"
+"  if (e < 16) h *= 0.9 + 0.1 * (float)e / 16.0;\n"
+"  return float2(h, m.r);\n"
+"}\n";
+
+/* Better water's copy (water_take): the view's rectangle of the colour
+ * surface and its depth buffer into the two twins the water shader reads,
+ * at full or half size: the colour sampled (at half size the 2 x 2 average,
+ * one bilinear tap at their shared corner), the depth as the distance in
+ * front of the camera (hfx_dist; at half size the farthest of the 2 x 2,
+ * so a bank's edge does not thin the water beside it). One pass in place
+ * of two whole-surface copies. sr: the rectangle's x0, y0 (host px), host
+ * px per twin texel; sk: 1 / the surface texture's size, near, far. */
+static const char s_hlsl_wshrink[] =
+HOSTFX_VIEW_HLSL
+"Texture2D wsc : register(t0); Texture2D<float> wsz : register(t1);\n"
+"SamplerState wss : register(s0);\n"
+"cbuffer WS : register(b2) { float4 sr; float4 sk; };\n"
+"struct WSO { float4 c : SV_Target0; float z : SV_Target1; };\n"
+"WSO ws_ps(float4 pos : SV_Position) {\n"
+"  WSO o;\n"
+"  float2 src = sr.xy + pos.xy * sr.z;\n"
+"  o.c = wsc.SampleLevel(wss, src * sk.xy, 0);\n"
+"  if (sr.z > 1.0) {\n"
+"    int2 b = int2(floor(src - 0.5));\n"
+"    float d = max(max(wsz.Load(int3(b, 0)), wsz.Load(int3(b + int2(1, 0), 0))),\n"
+"                  max(wsz.Load(int3(b + int2(0, 1), 0)),\n"
+"                      wsz.Load(int3(b + int2(1, 1), 0))));\n"
+"    o.z = hfx_dist(d, sk.z, sk.w);\n"
+"  } else {\n"
+"    o.z = hfx_dist(wsz.Load(int3(int2(src), 0)), sk.z, sk.w);\n"
+"  }\n"
+"  return o;\n"
 "}\n";
 
 #endif

@@ -1260,8 +1260,12 @@ static void host_method(uint32_t method, uint32_t param)
     }
     if (g_pb_ftrace == 2) {
         char line[NV_HOST_PARAMS * 9 + 1];
-        unsigned i;
-        for (i = 0; i < NV_HOST_PARAMS; i++)
+        unsigned i, n = 16;             /* the rest only when set */
+        for (i = 16; i < NV_HOST_PARAMS; i++)
+            if (p[i])
+                n = i + 1;
+        line[0] = 0;
+        for (i = 0; i < n; i++)
             snprintf(line + 9 * i, 10, " %08X", p[i]);
         fprintf(stderr, "[FTRACE] host effect %u:%s%c", param, line, 10);
     }

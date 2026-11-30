@@ -55,6 +55,7 @@
 #include "vsync_d3d11.h"
 #include "hdr_d3d11.h"
 #include "tex_replace.h"
+#include "water_flow.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowStart(void);
@@ -523,6 +524,18 @@ static struct {
     uint32_t dof_drawn, dof_skipped;    /* host depth of field (dof_d3d11.c) */
     uint32_t ao_drawn, ao_skipped;      /* host ambient occlusion (ao_d3d11.c) */
     uint32_t mblur_drawn, mblur_skipped; /* host motion blur (mblur_d3d11.c) */
+    uint32_t water_copies, water_skipped;   /* NV_HOST_FX_WATER_COPY */
+    uint32_t water_held, water_late;    /* held marks; copies taken late */
+    uint32_t water_passes, water_pass_nocopy;   /* NV_HOST_FX_WATER_PASS */
+    uint32_t water_batches[4];          /* by kind; [0] other batches in it */
+    uint32_t water_masked;              /* drawn tinted (NV_HOST_WATER_MASK) */
+    uint32_t water_drawn, water_waits;  /* clear by s_hlsl_water; its shader
+                                         * not ready yet (drawn as the title's) */
+    uint32_t water_fluids;              /* of water_drawn: coloured fluids */
+    uint32_t water_flow;                /* of water_drawn: with ripples */
+    uint32_t water_rings;               /* of water_drawn: with the rings */
+    uint32_t rip_steps, rip_rings;      /* ring sheet steps; rings taken */
+    uint32_t rip_resets, rip_idle;      /* sheets cleared; marks, no water */
     uint32_t zeta_reads, zeta_unhandled;
     uint32_t stale_reads, rtt_old, rtt_twin;
     uint32_t evictions, evicted_reads;
@@ -637,11 +650,13 @@ static void ct_report(void)
  * reported with the [GPU] lines as [GPUTIME]. For frames the graphics card
  * makes slow: a big render size, see which draws fill the most. */
 enum { GT_OPAQUE, GT_BLEND, GT_COPY, GT_ZCOPY, GT_CLEAR, GT_DOF, GT_AO,
-       GT_MBLUR, GT_POST, GT_OVERLAY, GT_MOVIE, GT_N };
+       GT_MBLUR, GT_POST, GT_OVERLAY, GT_MOVIE, GT_WATER, GT_WATERDRAW,
+       GT_RINGS, GT_N };
 static const char *const GT_NAME[GT_N] = {
     "opaque draws", "blended draws", "surface copies", "depth reads",
     "clears", "depth of field", "ambient occlusion", "motion blur",
-    "frame to screen (filters)", "menus", "movie upscaling"
+    "frame to screen (filters)", "menus", "movie upscaling",
+    "water copies", "clear water draws", "water ring steps"
 };
 #define GT_FRAMES 4
 #define GT_MARKS  4096
@@ -2146,10 +2161,25 @@ typedef struct {
  * (another name) is not marked and still goes. */
 #define PS_SPEC_MAX 2048                /* setups kept; past it, the one shader */
 #define PS_LIST_MAGIC 0x314B5350u       /* "PSK1" */
+/* Better water's setups (ps_spec_source_water) are listed in a file of their
+ * own, ps_water.bin: a header, then a PsKey and its water word each. Kept
+ * apart so ps_setups.bin keeps its layout (a build before them reads it
+ * as it was, and does not start it again) and is never asked to hold a
+ * record it cannot read. */
+#define PS_WLIST_MAGIC 0x31575350u      /* "PSW1" */
+/* A water word (K_WATER): bits 0-1 the stage that reads the title's copy,
+ * then these. */
+#define WATER_W_ON    0x10u             /* better water's shader */
+#define WATER_W_FLUID 0x20u             /* a coloured fluid (K_FLUID) */
+#define WATER_W_DOT   0x40u             /* its copy read through DOT_ST */
+#define WATER_W_FLOW  0x80u             /* clear water's ripples (K_FLOW) */
+#define WATER_W_RING  0x100u            /* the rings' wave sheet (K_RING) */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
                                          * (nv2a_vsh_lit_word; 0: ps) */
+    uint32_t water;                     /* better water's variant (K_WATER,
+                                         * ps_spec_source_water; 0: none) */
     uint64_t h;
     volatile LONG state;                /* PS_* */
     volatile LONG taken;                /* a worker has it (it can be queued
@@ -2265,14 +2295,62 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
     return src;
 }
 
-/* <cache folder>\ps_setups.bin, or 0 without a cache. */
-static int ps_list_path(char *path, size_t cap)
+/* Better water's variant of one setup: K_WATER ahead of the setup's source,
+ * then the entry ps_water (s_hlsl_water). Only water setups have it, so
+ * the plain source (and every cached shader's name) is untouched. A
+ * coloured fluid's word (WATER_W_FLUID) adds K_FLUID, one that reads the
+ * copy through DOT_ST (WATER_W_DOT) K_WDOT, clear water with ripples
+ * (WATER_W_FLOW) K_FLOW, any of them with the rings' wave sheet
+ * (WATER_W_RING) K_RING: their code sits behind those, so clear water's
+ * text, as the preprocessor leaves it, and its shaders' names stay as they
+ * were. */
+static char *ps_spec_source_water(const PsKey *k, uint32_t water)
+{
+    char *base = ps_spec_source(k), *src;
+    size_t bn, n;
+    int at;
+
+    if (!base)
+        return NULL;
+    bn = strlen(base);
+    n = bn + sizeof s_hlsl_water + 200;
+    if (!(src = (char *)malloc(n))) {
+        free(base);
+        return NULL;
+    }
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s", water,
+                  (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
+                  (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "",
+                  (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "",
+                  (water & WATER_W_RING) ? "#define K_RING 1\n" : "");
+    memcpy(src + at, base, bn);
+    memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
+    free(base);
+    return src;
+}
+
+/* The source and entry of a table entry's shader. */
+static char *ps_entry_source(const PsKey *k, uint32_t lit, uint32_t water,
+                             const char **entry)
+{
+    *entry = water ? "ps_water" : lit ? "ps_lit" : "ps";
+    return water ? ps_spec_source_water(k, water) : ps_spec_source_lit(k, lit);
+}
+
+/* <cache folder>\<name> (ps_setups.bin, ps_water.bin), or 0 without a
+ * cache. */
+static int ps_cache_file(const char *name, char *path, size_t cap)
 {
     const char *dir = getenv("RECOMP_VSH_GPU_CACHE");
     if (!dir || !dir[0] || !strcmp(dir, "0") || strlen(dir) > MAX_PATH)
         return 0;
-    snprintf(path, cap, "%s\\ps_setups.bin", dir);
+    snprintf(path, cap, "%s\\%s", dir, name);
     return 1;
+}
+
+static int ps_list_path(char *path, size_t cap)
+{
+    return ps_cache_file("ps_setups.bin", path, cap);
 }
 
 /* A draw's setup got its shader: listed for the next run. Workers; one
@@ -2292,6 +2370,28 @@ static void ps_list_add(const PsKey *k)
             fwrite(hdr, sizeof hdr, 1, f);
         }
         fwrite(k, sizeof *k, 1, f);
+        fclose(f);
+    }
+    LeaveCriticalSection(&s_pss_fcs);
+}
+
+/* A water setup got its shader: listed in ps_water.bin (PS_WLIST_MAGIC). */
+static void ps_wlist_add(const PsKey *k, uint32_t water)
+{
+    char path[MAX_PATH + 32];
+    FILE *f;
+
+    if (!ps_cache_file("ps_water.bin", path, sizeof path))
+        return;
+    EnterCriticalSection(&s_pss_fcs);
+    if (!fopen_s(&f, path, "ab") && f) {
+        fseek(f, 0, SEEK_END);
+        if (ftell(f) == 0) {
+            uint32_t hdr[2] = { PS_WLIST_MAGIC, (uint32_t)sizeof *k + 4u };
+            fwrite(hdr, sizeof hdr, 1, f);
+        }
+        fwrite(k, sizeof *k, 1, f);
+        fwrite(&water, sizeof water, 1, f);
         fclose(f);
     }
     LeaveCriticalSection(&s_pss_fcs);
@@ -2353,10 +2453,13 @@ static DWORD WINAPI ps_spec_worker(LPVOID arg)
             continue;
         }
         QueryPerformanceCounter(&t0);
-        src = ps_spec_source_lit(&e->key, e->lit);
-        code = src ? compile_src_ex(src, e->lit ? "ps_lit" : "ps", "ps_4_0",
-                                    1, &loaded, pre ? s_pss_pre_flags : 0)
-                   : NULL;
+        {
+            const char *entry;
+            src = ps_entry_source(&e->key, e->lit, e->water, &entry);
+            code = src ? compile_src_ex(src, entry, "ps_4_0", 1, &loaded,
+                                        pre ? s_pss_pre_flags : 0)
+                       : NULL;
+        }
         free(src);
         if (code && FAILED(ID3D11Device_CreatePixelShader(s_dev,
                     ID3D10Blob_GetBufferPointer(code),
@@ -2381,9 +2484,14 @@ static DWORD WINAPI ps_spec_worker(LPVOID arg)
         InterlockedAdd64(&s_pss_us, us);
         InterlockedIncrement(e->ps ? (loaded ? &s_pss_loaded : &s_pss_compiled)
                                    : &s_pss_failed);
-        /* (A lit variant is not listed: the list holds setups only.) */
-        if (e->ps && !e->lit && !InterlockedExchange(&e->listed, 1))
-            ps_list_add(&e->key);
+        /* (A lit variant is not listed: the list holds setups only. A water
+         * variant goes in its own list.) */
+        if (e->ps && !e->lit && !InterlockedExchange(&e->listed, 1)) {
+            if (e->water)
+                ps_wlist_add(&e->key, e->water);
+            else
+                ps_list_add(&e->key);
+        }
         InterlockedExchange(&e->state, e->ps ? PS_READY : PS_FAILED);
         InterlockedDecrement(&s_pss_busy);
     }
@@ -2404,8 +2512,14 @@ static uint64_t ps_hash(const PsKey *key)
  * probe stops at the first PS_EMPTY). NULL: absent and not added (the
  * table stays half empty at most, so a probe always ends). Executor thread
  * only. */
-static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint64_t h, int add,
-                       int *fresh)
+static uint64_t ps_hash_of(const PsKey *key, uint32_t lit, uint32_t water)
+{
+    return ps_hash(key) ^ ((uint64_t)lit << 32)
+           ^ ((uint64_t)water * 0x9E3779B97F4A7C15ull);
+}
+
+static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint32_t water,
+                       uint64_t h, int add, int *fresh)
 {
     uint32_t i, at;
 
@@ -2415,6 +2529,7 @@ static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint64_t h, int add,
         if (s_pss[at].state == PS_EMPTY)
             break;
         if (s_pss[at].h == h && s_pss[at].lit == lit
+            && s_pss[at].water == water
             && !memcmp(&s_pss[at].key, key, sizeof *key))
             return &s_pss[at];
     }
@@ -2422,6 +2537,7 @@ static PsSpec *ps_find(const PsKey *key, uint32_t lit, uint64_t h, int add,
         return NULL;
     s_pss[at].key = *key;
     s_pss[at].lit = lit;
+    s_pss[at].water = water;
     s_pss[at].h = h;
     s_pss_n++;
     *fresh = 1;
@@ -2438,7 +2554,78 @@ static void ps_queue(PsSpec *e)
     WakeConditionVariable(&s_pss_cv);
 }
 
-/* The list into the table, at the first draw (executor thread): queued to
+/* One listed setup (water: its water word, 0 a plain one) into the table:
+ * queued to be made ahead (pre: onto *t), or PS_IDLE; with touch (a
+ * pre-compile pass) its file marked used, counted in *kept. 1 added, 0 a
+ * repeat, -1 the table's half is full. */
+static int ps_list_entry(const PsKey *k, uint32_t water, int pre, int touch,
+                         uint32_t *t, uint32_t *kept)
+{
+    int fresh;
+    PsSpec *e = ps_find(k, 0, water, ps_hash_of(k, 0, water), 1, &fresh);
+
+    if (!e)
+        return -1;
+    if (!fresh)
+        return 0;
+    e->listed = 1;
+    s_pss_listed++;
+    if (touch) {
+        /* A pre-compile pass: its file counts as used (kept). */
+        char cso[MAX_PATH + 32];
+        const char *entry;
+        char *src = ps_entry_source(k, 0, water, &entry);
+        if (src && shader_path(src, entry, "ps_4_0", cso, sizeof cso)
+            && nv2a_vsh_gpu_cache_touch(cso))
+            (*kept)++;
+        free(src);
+    }
+    if (pre) {
+        e->state = PS_QUEUED;
+        s_pss_pq[(*t)++ % PS_SPEC_MAX] = (uint32_t)(e - s_pss);
+    } else {
+        e->state = PS_IDLE;
+    }
+    return 1;
+}
+
+/* ps_water.bin into the table (ps_list_entry); a file of another layout is
+ * started again. How many it added. */
+static uint32_t ps_wlist_load(int pre, int touch, uint32_t *t, uint32_t *kept)
+{
+    char path[MAX_PATH + 32];
+    uint32_t hdr[2], water, n = 0;
+    PsKey k;
+    FILE *f;
+
+    if (!ps_cache_file("ps_water.bin", path, sizeof path)
+        || fopen_s(&f, path, "rb") || !f)
+        return 0;
+    if (fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != PS_WLIST_MAGIC
+        || hdr[1] != sizeof k + 4u) {
+        fclose(f);
+        if (!fopen_s(&f, path, "wb") && f) {
+            hdr[0] = PS_WLIST_MAGIC;
+            hdr[1] = (uint32_t)sizeof k + 4u;
+            fwrite(hdr, sizeof hdr, 1, f);
+            fclose(f);
+        }
+        fprintf(stderr, "[GPU] d3d11: better water's setups list of another"
+                " layout: started again%c", 10);
+        return 0;
+    }
+    while (fread(&k, sizeof k, 1, f) == 1
+           && fread(&water, sizeof water, 1, f) == 1) {
+        int r = water ? ps_list_entry(&k, water, pre, touch, t, kept) : 0;
+        if (r < 0)
+            break;
+        n += r > 0;
+    }
+    fclose(f);
+    return n;
+}
+
+/* The lists into the table, at the first draw (executor thread): queued to
  * be made ahead, or PS_IDLE (made when drawn) without the preload. */
 static void ps_list_load(void)
 {
@@ -2446,8 +2633,8 @@ static void ps_list_load(void)
     const char *tv = getenv("RECOMP_SHADER_CACHE_TOUCH");
     int touch = tv && atoi(tv) != 0;
     int pre = !(pv && pv[0] == '0') && !touch;
-    char path[MAX_PATH + 32], cso[MAX_PATH + 32];
-    uint32_t hdr[2], t = s_pss_pqt, dup = 0, kept = 0;
+    char path[MAX_PATH + 32];
+    uint32_t hdr[2], t = s_pss_pqt, dup = 0, kept = 0, wn;
     PsKey k;
     FILE *f;
 
@@ -2475,34 +2662,16 @@ static void ps_list_load(void)
     }
     QueryPerformanceCounter(&s_pss_pre_t0);
     while (fread(&k, sizeof k, 1, f) == 1) {
-        int fresh;
-        PsSpec *e = ps_find(&k, 0, ps_hash(&k), 1, &fresh);
-        if (!e)
+        int r = ps_list_entry(&k, 0, pre, touch, &t, &kept);
+        if (r < 0)
             break;                      /* the table's half is full */
-        if (!fresh) {
-            dup++;                      /* two games appended it */
-            continue;
-        }
-        e->listed = 1;
-        s_pss_listed++;
-        if (touch) {
-            /* A pre-compile pass: its file counts as used (kept). */
-            char *src = ps_spec_source(&k);
-            if (src && shader_path(src, "ps", "ps_4_0", cso, sizeof cso)
-                && nv2a_vsh_gpu_cache_touch(cso))
-                kept++;
-            free(src);
-        }
-        if (pre) {
-            e->state = PS_QUEUED;
-            s_pss_pq[t++ % PS_SPEC_MAX] = (uint32_t)(e - s_pss);
-        } else {
-            e->state = PS_IDLE;
-        }
+        dup += r == 0;                  /* two games appended it */
     }
     fclose(f);
+    wn = ps_wlist_load(pre, touch, &t, &kept);
     fprintf(stderr, "[GPU] d3d11: combiner setups listed in the shader"
-            " cache: %u%s, %s%c", s_pss_listed, dup ? " (and repeats)" : "",
+            " cache: %u%s (%u of them better water's), %s%c", s_pss_listed,
+            dup ? " (and repeats)" : "", wn,
             pre ? (s_pss_pre_flags & CS_LOAD_ONLY
                    ? "loading them ahead (RECOMP_PS_PRELOAD=2: load only)"
                    : "making them ahead (RECOMP_PS_PRELOAD)")
@@ -2527,22 +2696,29 @@ static void ps_list_load(void)
  * variant (ps_spec_source_lit), 0 the plain one; *last remembers the
  * caller's last entry. Executor thread only. */
 static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
-                                      PsSpec **lastp);
+                                      uint32_t water, PsSpec **lastp);
 
 static ID3D11PixelShader *ps_spec(const GpuConsts *k)
 {
     static PsSpec *last;
-    return ps_spec_for(k, 0, &last);
+    return ps_spec_for(k, 0, 0, &last);
 }
 
 static ID3D11PixelShader *ps_spec_lit(const GpuConsts *k, uint32_t lit)
 {
     static PsSpec *last;
-    return lit ? ps_spec_for(k, lit, &last) : NULL;
+    return lit ? ps_spec_for(k, lit, 0, &last) : NULL;
+}
+
+/* Better water's variant of k's setup (K_WATER word water), when ready. */
+static ID3D11PixelShader *ps_spec_water(const GpuConsts *k, uint32_t water)
+{
+    static PsSpec *last;
+    return water ? ps_spec_for(k, 0, water, &last) : NULL;
 }
 
 static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
-                                      PsSpec **lastp)
+                                      uint32_t water, PsSpec **lastp)
 {
     PsSpec *last = *lastp;
     PsKey key;
@@ -2579,10 +2755,11 @@ static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
         || (s_pss_on == 2 && (g_pb.flips & 1)))
         return NULL;
     ps_key(k, &key);
-    if (last && last->lit == lit && !memcmp(&last->key, &key, sizeof key)) {
+    if (last && last->lit == lit && last->water == water
+        && !memcmp(&last->key, &key, sizeof key)) {
         e = last;
     } else {
-        e = ps_find(&key, lit, ps_hash(&key) ^ ((uint64_t)lit << 32), 1,
+        e = ps_find(&key, lit, water, ps_hash_of(&key, lit, water), 1,
                     &fresh);
         if (!e)
             return NULL;
@@ -5882,6 +6059,1196 @@ static int batch_is_movie(uint32_t bound)
     return 0;
 }
 
+/* NV_HOST_FX_WATER_COPY / _PASS (nv2a_pb_state.h): the title's water bends
+ * a copy of the frame it took before drawing the water. At its copy the
+ * back end makes its own of the view's rectangle -- the part the title's
+ * copy holds: its water maps the view's screen spots 0..1 onto it -- in
+ * one pass (water_take, s_hlsl_wshrink): the colour (the bed, sharp: the
+ * title's is a small blurred one) and, from the depth buffer, the distance
+ * in front of the camera (a water batch draws with that buffer bound for
+ * its depth test, and D3D11 reads a bound depth buffer as nothing). At
+ * full size or half (NV_HOST_WATER_HALF: a quarter of the pixels written
+ * and read again), and only the view, not the whole surface (Conker's
+ * frame is 640 of its 1024-wide surface). Inside the water window that
+ * follows it tells water batches by the copy texture they read; clear
+ * water draws with better water's shader (s_hlsl_water) on the two.
+ * Taken again at every copy mark; forgotten at the present. */
+typedef struct {
+    ID3D11Texture2D *tex, *ztex;        /* colour and distance twins */
+    ID3D11RenderTargetView *rtv, *zrtv;
+    ID3D11ShaderResourceView *srv, *zsrv;
+    DXGI_FORMAT fmt;                    /* the colour twin's */
+    uint32_t tw, th;                    /* the twins' size */
+    ID3D11Buffer *cb;                   /* cbuffer W (s_hlsl_water) */
+    ID3D11Buffer *scb;                  /* cbuffer WS (s_hlsl_wshrink) */
+    ID3D11VertexShader *svs;            /* the copy pass's */
+    ID3D11PixelShader *sps;
+    int setup_tried;
+    uint32_t p[NV_HOST_PARAMS];         /* the last copy mark's */
+    uint32_t copy_addr;                 /* p0: the title's copy texture */
+    uint32_t surf_addr;                 /* the colour surface copied */
+    int valid;                          /* copied this frame */
+    int pending;                        /* a copy mark held (pend_*) */
+    int pend_si, pend_zi;
+    uint32_t pend_addr;                 /* s_surf[pend_si].addr then */
+    uint32_t pend_clip[4];              /* g_pb.clip_* then */
+    int open;                           /* inside the water window */
+    uint32_t pass_batches;              /* water batches in this window */
+    uint32_t presents;                  /* counted at each present */
+    uint32_t seen_at;                   /* presents at the last water batch */
+} WaterState;
+static WaterState s_water;
+static ID3D11PixelShader *s_wmask_ps[4];   /* by kind; [0] unused */
+static int s_wmask_tried;
+/* Presents without a water batch after which a copy mark is held until a
+ * water batch needs it (d3d_host_water_copy). */
+#define WATER_IDLE 120u
+/* cbuffer W's floats (s_hlsl_water): wr wc wk wt wu, then wf (fluids). */
+#define WATER_CB_FLOATS 24u
+/* The view from under water (wu.w): the eye counts as below the surface
+ * only when more than this many world units below it (and the pixel's spot
+ * as many above the eye), so the eye at the surface's height keeps one look. */
+#define WATER_UNDER_MARGIN 1.0f
+
+static float host_float(uint32_t bits);
+
+/* The copy pass's shaders and the two constant buffers, once. */
+static int water_setup(void)
+{
+    D3D11_BUFFER_DESC bd;
+    ID3DBlob *vs, *ps;
+
+    if (s_water.setup_tried)
+        return s_water.sps != NULL;
+    s_water.setup_tried = 1;
+    vs = compile_src(s_hlsl_wshrink, "hfx_vs", "vs_4_0", 1, NULL);
+    ps = compile_src(s_hlsl_wshrink, "ws_ps", "ps_4_0", 1, NULL);
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = 64;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (!vs || !ps
+        || FAILED(ID3D11Device_CreateVertexShader(s_dev,
+                ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs),
+                NULL, &s_water.svs))
+        || FAILED(ID3D11Device_CreatePixelShader(s_dev,
+                ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps),
+                NULL, &s_water.sps))
+        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.scb))
+        || (bd.ByteWidth = WATER_CB_FLOATS * 4u,
+            FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_water.cb)))) {
+        if (s_water.sps)
+            ID3D11PixelShader_Release(s_water.sps);
+        s_water.sps = NULL;
+    }
+    if (vs)
+        ID3D10Blob_Release(vs);
+    if (ps)
+        ID3D10Blob_Release(ps);
+    fprintf(stderr, "[GPU] d3d11: better water's copy pass %s%c",
+            s_water.sps ? "ready" : "failed (water drawn as the title's)", 10);
+    return s_water.sps != NULL;
+}
+
+/* One twin: a w x h texture of format fmt, drawn into and read. */
+static int water_twin(ID3D11Texture2D **tex, ID3D11RenderTargetView **rtv,
+                      ID3D11ShaderResourceView **srv, DXGI_FORMAT fmt,
+                      uint32_t w, uint32_t h)
+{
+    D3D11_TEXTURE2D_DESC td;
+
+    if (*rtv) ID3D11RenderTargetView_Release(*rtv);
+    if (*srv) ID3D11ShaderResourceView_Release(*srv);
+    if (*tex) ID3D11Texture2D_Release(*tex);
+    *rtv = NULL;
+    *srv = NULL;
+    *tex = NULL;
+    memset(&td, 0, sizeof td);
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, tex))) {
+        *tex = NULL;
+        return 0;
+    }
+    if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev,
+            (ID3D11Resource *)*tex, NULL, rtv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+            (ID3D11Resource *)*tex, NULL, srv))) {
+        if (*rtv) ID3D11RenderTargetView_Release(*rtv);
+        ID3D11Texture2D_Release(*tex);
+        *rtv = NULL;
+        *srv = NULL;
+        *tex = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+/* The water copy taken (s_hlsl_wshrink): the rectangle clip (guest pixels:
+ * x, y, w, h) of colour surface si and depth buffer zi into the twins, and
+ * cbuffer W filled for the water batches (late: at the window's first
+ * water batch, the mark held). Leaves no target or view bound; every batch
+ * sets the rest of the state it uses. */
+static void water_take(int si, int zi, const uint32_t clip[4], int late)
+{
+    static uint32_t said_addr, said_n;
+    static ID3D11ShaderResourceView *const none[2] = { NULL, NULL };
+    const float zn = host_float(s_water.p[2]), zf = host_float(s_water.p[3]);
+    const float m00 = host_float(s_water.p[4]), m11 = host_float(s_water.p[5]);
+    float x0, y0, w, h, scale, sk[8], wk[WATER_CB_FLOATS], len, least;
+    float fd, fl;
+    uint32_t tw, th;
+    D3D11_TEXTURE2D_DESC sd;
+    D3D11_MAPPED_SUBRESOURCE map;
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+    ID3D11RenderTargetView *rtv[2];
+    ID3D11ShaderResourceView *srv[2];
+
+    x0 = (float)to_host(clip[0], surf_sx(si));
+    y0 = (float)to_host(clip[1], surf_sy(si));
+    w = (float)to_host(clip[0] + clip[2], surf_sx(si)) - x0;
+    h = (float)to_host(clip[1] + clip[3], surf_sy(si)) - y0;
+    scale = (s_water.p[1] & NV_HOST_WATER_HALF) ? 0.5f : 1.0f;
+    tw = (uint32_t)ceilf(w * scale);
+    th = (uint32_t)ceilf(h * scale);
+    ID3D11Texture2D_GetDesc(s_surf[si].tex, &sd);
+    if (w < 16.0f || h < 16.0f || zn <= 0.0f || zf <= zn || m00 == 0.0f
+        || m11 == 0.0f || !s_bsamp || !water_setup()
+        || (!s_surf[si].srv
+            && FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                    (ID3D11Resource *)s_surf[si].tex, NULL, &s_surf[si].srv)))) {
+        s_stat.water_skipped++;
+        return;
+    }
+    if (tw != s_water.tw || th != s_water.th || sd.Format != s_water.fmt
+        || !s_water.tex || !s_water.ztex) {
+        if (!water_twin(&s_water.tex, &s_water.rtv, &s_water.srv, sd.Format,
+                        tw, th)
+            || !water_twin(&s_water.ztex, &s_water.zrtv, &s_water.zsrv,
+                           DXGI_FORMAT_R32_FLOAT, tw, th)) {
+            s_water.tw = s_water.th = 0;
+            s_stat.water_skipped++;
+            return;
+        }
+        s_water.tw = tw;
+        s_water.th = th;
+        s_water.fmt = sd.Format;
+    }
+
+    sk[0] = x0; sk[1] = y0; sk[2] = 1.0f / scale; sk[3] = 0.0f;
+    sk[4] = 1.0f / (float)sd.Width; sk[5] = 1.0f / (float)sd.Height;
+    sk[6] = zn; sk[7] = zf;
+    if (!buf_fill(s_water.scb, sk, sizeof sk)) {
+        s_stat.water_skipped++;
+        return;
+    }
+    rtv[0] = s_water.rtv;
+    rtv[1] = s_water.zrtv;
+    srv[0] = s_surf[si].srv;
+    srv[1] = s_zeta[zi].srv_z;
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = (float)tw;
+    vp.Height = (float)th;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    sc.left = 0;
+    sc.top = 0;
+    sc.right = (LONG)tw;
+    sc.bottom = (LONG)th;
+    /* The targets first: the surface and its depth buffer leave the output
+     * stage before they are read. */
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 2, rtv, NULL);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_water.svs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_water.sps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 2, 1, &s_water.scb);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 2, srv);
+    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_bsamp);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 2, none);
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+    /* A traced frame with RECOMP_FTRACE_DUMP: the copy and the frame it
+     * came from, side by side with the title's copy's dump. */
+    ftdump_tex("water_copy", s_water.tex, tw, th, 0);
+    ftdump_tex("water_frame", s_surf[si].tex, (uint32_t)(x0 + w),
+               (uint32_t)(y0 + h), 0);
+
+    /* cbuffer W: the rectangle, the camera, the tuning, the twins. */
+    len = host_float(s_water.p[7]);
+    least = host_float(s_water.p[8]);
+    if (!(len > 0.0f))
+        len = 250.0f;
+    least = least > 0.0f ? (least < 1.0f ? least : 1.0f) : 0.0f;
+    wk[0] = x0; wk[1] = y0; wk[2] = w; wk[3] = h;
+    wk[4] = zn; wk[5] = zf;
+    wk[6] = 1.0f / fabsf(m00); wk[7] = 1.0f / fabsf(m11);
+    wk[8] = 1.0f / len; wk[9] = least;
+    wk[10] = 0.8f * zf; wk[11] = 0.95f * zf;
+    wk[12] = (float)tw; wk[13] = (float)th; wk[14] = scale;
+    wk[15] = (float)(s_water.p[9] & 3u);
+    /* The world's up in camera space (p16-p18; all 0: not known, no guard)
+     * and the margin: where the eye is below the surface the title's look is
+     * kept (ps_water's w_below). */
+    wk[16] = host_float(s_water.p[16]);
+    wk[17] = host_float(s_water.p[17]);
+    wk[18] = host_float(s_water.p[18]);
+    if (!(wk[16] == wk[16]) || !(wk[17] == wk[17]) || !(wk[18] == wk[18]))
+        wk[16] = wk[17] = wk[18] = 0.0f;
+    wk[19] = WATER_UNDER_MARGIN;
+    /* Coloured fluids (p10 depth, p11 least; water_word draws none while
+     * p10 is 0). */
+    fd = host_float(s_water.p[10]);
+    fl = host_float(s_water.p[11]);
+    wk[20] = fd > 0.0f ? 1.0f / fd : 0.0f;
+    wk[21] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
+    wk[22] = wk[23] = 0.0f;
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+        s_stat.water_skipped++;
+        return;
+    }
+    memcpy(map.pData, wk, sizeof wk);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_water.cb, 0);
+
+    s_water.surf_addr = s_surf[si].addr;
+    s_water.valid = 1;
+    s_stat.water_copies++;
+    if (late)
+        s_stat.water_late++;
+    gt_mark(GT_WATER, GT_KEYS);
+    if (s_water.copy_addr != said_addr && said_n < 40) {
+        said_addr = s_water.copy_addr;
+        said_n++;
+        fprintf(stderr, "[GPU] d3d11: water: the title's copy texture is %08X;"
+                " surface %08X, the view %.0f,%.0f %.0fx%.0f kept at %ux%u"
+                " (flags %u, kind %u, depth scale %g, least %g; fluids depth"
+                " %g, least %g)%c",
+                s_water.copy_addr, s_surf[si].addr, (double)x0, (double)y0,
+                (double)w, (double)h, tw, th, s_water.p[1], s_water.p[15],
+                (double)len, (double)least, (double)fd, (double)fl, 10);
+    }
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host water copy%s on %08X: the view"
+                " %.0f,%.0f %.0fx%.0f kept at %ux%u, for the title's copy %08X,"
+                " flags %u%c", late ? " (held, taken now)" : "",
+                s_surf[si].addr, (double)x0, (double)y0, (double)w, (double)h,
+                tw, th, s_water.copy_addr, s_water.p[1], 10);
+}
+
+/* A water batch inside the window: water is in view (copies are taken at
+ * the mark again), and a held copy is taken now. */
+static void water_seen(void)
+{
+    s_water.seen_at = s_water.presents ? s_water.presents : 1u;
+    if (s_water.pending) {
+        s_water.pending = 0;
+        if (s_surf[s_water.pend_si].addr == s_water.pend_addr)
+            water_take(s_water.pend_si, s_water.pend_zi, s_water.pend_clip, 1);
+        else
+            s_stat.water_skipped++;
+    }
+}
+
+/* Texture shader modes (NV097_SET_SHADER_STAGE_PROGRAM) that read a
+ * stage's texture at coordinates bent by an earlier stage. */
+#define TSM_2D       1u
+#define TSM_BUMP     6u
+#define TSM_BUMP_LUM 7u
+#define TSM_DOT_ST   9u
+
+/* Clear water or a coloured fluid drawn by better water's shader
+ * (s_hlsl_water) for this batch: its K_WATER word (WATER_W_*), or 0 (drawn
+ * as the title's: no copy this frame, not asked for, a copy stage the
+ * shader does not take). cs: the stage that reads the title's copy.
+ * Clear water reads it through bump-env; a fluid (only while p10 asks for
+ * fluids) through bump-env or DOT_ST (the slime). */
+static uint32_t water_word(uint32_t kind, int cs, uint32_t prog)
+{
+    uint32_t m = cs > 0 && cs < 4 ? (prog >> (cs * 5)) & 31u : 0u;
+
+    if (!s_water.valid || !(s_water.p[1] & NV_HOST_WATER_CLEAR)
+        || (s_water.p[1] & NV_HOST_WATER_MASK) || !s_water.srv
+        || !s_water.zsrv || !s_water.cb)
+        return 0;
+    if (kind == NV_HOST_WATER_KIND_CLEAR)
+        return m == TSM_BUMP || m == TSM_BUMP_LUM
+               ? WATER_W_ON | (uint32_t)cs : 0;
+    if (kind == NV_HOST_WATER_KIND_COLOURED
+        && host_float(s_water.p[10]) > 0.0f) {
+        if (m == TSM_BUMP || m == TSM_BUMP_LUM)
+            return WATER_W_ON | WATER_W_FLUID | (uint32_t)cs;
+        if (m == TSM_DOT_ST && cs >= 2)
+            return WATER_W_ON | WATER_W_FLUID | WATER_W_DOT | (uint32_t)cs;
+    }
+    return 0;
+}
+
+/* Inside the water pass: this batch's water kind (NV_HOST_WATER_KIND_*),
+ * or 0 when it is no water batch. *copy_st: the stage that reads the
+ * title's copy; *col_st: the colour stage (-1: none). */
+static uint32_t batch_water_kind(uint32_t bound, uint32_t prog, int *copy_st,
+                                 int *col_st)
+{
+    const uint32_t want = s_water.copy_addr & 0x0FFFFFFFu;
+    int st, cs = -1, cc = -1;
+
+    for (st = 1; st < 4 && cs < 0; st++) {
+        uint32_t m = (prog >> (st * 5)) & 31u;
+        if ((bound >> st) & 1u
+            && (m == TSM_BUMP || m == TSM_BUMP_LUM || m == TSM_DOT_ST)
+            && (g_pb.texs[st].offset & 0x0FFFFFFFu) == want)
+            cs = st;
+    }
+    if (cs < 0)
+        return 0;
+    for (st = cs + 1; st < 4; st++)
+        if ((bound >> st) & 1u && ((prog >> (st * 5)) & 31u) == TSM_2D)
+            cc = st;
+    *copy_st = cs;
+    *col_st = cc;
+    if (s_water.p[15] >= NV_HOST_WATER_KIND_CLEAR
+        && s_water.p[15] <= NV_HOST_WATER_KIND_ORIGINAL)
+        return s_water.p[15];
+    /* The copy read through DOT_ST is a fluid's whatever its colour tile:
+     * Conker's slime has a 64-texel one, its prune juice trough a larger one
+     * (taken for clear water, which reads through bump-env only, it was
+     * drawn as the title's; 2026-11-28). */
+    if (((prog >> (cs * 5)) & 31u) == TSM_DOT_ST)
+        return NV_HOST_WATER_KIND_COLOURED;
+    /* A blended batch with a small tile is no fluid's surface (those are
+     * unblended): small sprites that bend the copy (a title's 4-corner ones
+     * with a 64x64 mask round a swimmer: ripple rings or splashes). */
+    if (cc >= 0 && g_pb.texs[cc].width <= 64u && g_pb.texs[cc].height <= 64u)
+        return g_pb.blend_enable ? NV_HOST_WATER_KIND_ORIGINAL
+                                 : NV_HOST_WATER_KIND_COLOURED;
+    return NV_HOST_WATER_KIND_CLEAR;
+}
+
+/* Better water's flow (water_flow.c): clear water's ripples drift along the
+ * current. A title's swirl scrolls the coordinates its bump stage reads at
+ * a fixed rate, one way for a whole mesh (on a winding river: along some
+ * stretches, across or up others). Per water mesh, found again by its
+ * arrays and first vertex, the back end measures that rate from the scroll
+ * constants' change over the title's clock (the copy mark's p6; a jump by a
+ * whole number undone: the texture repeats), then once makes the mesh's
+ * flow map from its own vertices and the triangles of this batch: along the
+ * banks, downhill, one way round each channel, the swirl's own way in open
+ * water. The shader (K_FLOW) reads it at the swirl's coordinates without
+ * the scroll. Those coordinates are stage 0's, written by the vertex
+ * program as dp4(an input, a constant) for x and y (the scroll the
+ * constants' w); positions are input 0 times the constant the program
+ * scales it by. A batch made otherwise, or merged with others, has none. */
+#define WFLOW_MESHES 16
+#define WFLOW_TA 1.2f                   /* seconds a ripple cycle, layer A */
+#define WFLOW_TB 1.7f                   /*   layer B */
+#define WFLOW_CB_FLOATS 20u             /* cbuffer WF: fa fb fc fd fe */
+#define WFLOW_RATE_SECS 1.0f            /* the rate measured over this long */
+typedef struct {
+    uint32_t a0, au, n, check;          /* the arrays, indices, 1st vertex */
+    int used;
+    uint32_t seen;                      /* presents at the last sight */
+    float scroll[2], clock;             /* at the last sight the clock ran */
+    float cur[2];                       /* the scroll at the last sight */
+    float moved[2], secs;               /* the scroll's change and the time
+                                         * it took, added up sight by sight */
+    int have, rated, built;
+    float rate[2];                      /* the scroll's rate, uv a second */
+    float uv0[2], uvk[2], tile, speed;
+    ID3D11Texture2D *tex;
+    ID3D11ShaderResourceView *srv;
+} WFlowState;
+static WFlowState s_wflow[WFLOW_MESHES];
+static ID3D11Texture2D *s_wrip_tex;
+static ID3D11ShaderResourceView *s_wrip_srv;
+static ID3D11SamplerState *s_wrap_samp;
+static ID3D11Buffer *s_wflow_cb;
+static int s_wflow_tried;
+
+/* The ripple texture (wflow_ripples, all its mip levels), its wrapping
+ * sampler and cbuffer WF, once. */
+static int wflow_setup(void)
+{
+    const uint32_t n = WFLOW_RIPPLES;
+    D3D11_SUBRESOURCE_DATA sd[12];
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SAMPLER_DESC smp;
+    D3D11_BUFFER_DESC bd;
+    int8_t *lv[12];
+    uint32_t levels = 0, s, x, y;
+
+    if (s_wflow_tried)
+        return s_wrip_srv && s_wrap_samp && s_wflow_cb;
+    s_wflow_tried = 1;
+    memset(lv, 0, sizeof lv);
+    for (s = n; s; s >>= 1) {
+        lv[levels] = (int8_t *)malloc((size_t)s * s * 2);
+        if (!lv[levels])
+            goto out;
+        if (!levels) {
+            wflow_ripples(lv[0], n, 1);
+        } else {                        /* each level the 2 x 2 mean */
+            const int8_t *u = lv[levels - 1];
+            const uint32_t p = s * 2;
+            for (y = 0; y < s; y++)
+                for (x = 0; x < s; x++) {
+                    int c;
+                    for (c = 0; c < 2; c++) {
+                        int t = u[((2 * y) * p + 2 * x) * 2 + c]
+                              + u[((2 * y) * p + 2 * x + 1) * 2 + c]
+                              + u[((2 * y + 1) * p + 2 * x) * 2 + c]
+                              + u[((2 * y + 1) * p + 2 * x + 1) * 2 + c];
+                        lv[levels][(y * s + x) * 2 + c] =
+                            (int8_t)(t >= 0 ? (t + 2) / 4 : -((-t + 2) / 4));
+                    }
+                }
+        }
+        sd[levels].pSysMem = lv[levels];
+        sd[levels].SysMemPitch = s * 2;
+        sd[levels].SysMemSlicePitch = 0;
+        levels++;
+    }
+    memset(&td, 0, sizeof td);
+    td.Width = td.Height = n;
+    td.MipLevels = levels;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8_SNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, sd, &s_wrip_tex))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+               (ID3D11Resource *)s_wrip_tex, NULL, &s_wrip_srv)))
+        goto out;
+    memset(&smp, 0, sizeof smp);
+    smp.Filter = D3D11_FILTER_ANISOTROPIC;
+    smp.MaxAnisotropy = 4;
+    smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    smp.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    smp.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(ID3D11Device_CreateSamplerState(s_dev, &smp, &s_wrap_samp)))
+        goto out;
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = WFLOW_CB_FLOATS * 4u;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_wflow_cb)))
+        s_wflow_cb = NULL;
+out:
+    for (s = 0; s < 12; s++)
+        free(lv[s]);
+    fprintf(stderr, "[GPU] d3d11: better water's ripples %s%c",
+            s_wrip_srv && s_wrap_samp && s_wflow_cb
+            ? "ready" : "failed (clear water without them)", 10);
+    return s_wrip_srv && s_wrap_samp && s_wflow_cb;
+}
+
+/* The current vertex program's swirl: the input and the constants of the
+ * dp4s that write oT0.x and oT0.y, and the constant it scales input 0 (the
+ * position) by (1: none). 0 when its stage-0 coordinates are made
+ * otherwise. */
+static int wflow_program(uint32_t *uvin, uint32_t *cu, uint32_t *cv,
+                         float *pscale)
+{
+    uint32_t cnt, i;
+    uint64_t h;
+    const Nv2aVshIns *p = nv2a_vsh_decoded(&cnt, &h);
+    int fu = -1, fv = -1, inu = -1, inv = -1, scaled = 0;
+
+    *pscale = 1.0f;
+    if (!p)
+        return 0;
+    for (i = 0; i < cnt; i++) {
+        const Nv2aVshIns *I = &p[i];
+        int s, in = 0, cn = 0;
+        for (s = 0; s < 3; s++) {
+            if (!((I->need >> s) & 1))
+                continue;
+            if (I->src[s].mux == 2)
+                in = 1;
+            else if (I->src[s].mux != 1)
+                cn = 1;
+        }
+        if (I->rel || !in || !cn)
+            continue;
+        if (I->mac == 7 && I->out_o && I->oaddr == 9) {     /* dp4 to oT0 */
+            if (I->omask & 8) { fu = I->cidx; inu = I->iidx; }
+            if (I->omask & 4) { fv = I->cidx; inv = I->iidx; }
+        }
+        if (I->mac == 2 && I->iidx == 0 && !scaled) {       /* mul v0, c */
+            *pscale = nv2a_vsh_constant(I->cidx)[0];
+            scaled = 1;
+        }
+    }
+    if (fu < 0 || fv < 0 || inu != inv || inu <= 0 || inu >= NV_VERTEX_ATTRS
+        || !(*pscale > 0.0f))
+        return 0;
+    *uvin = (uint32_t)inu;
+    *cu = (uint32_t)fu;
+    *cv = (uint32_t)fv;
+    return 1;
+}
+
+static uint32_t f_bits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+/* The mesh's flow map from this batch (n indices of g_pb.idx, g_pb.prim):
+ * its triangles, their vertices' positions and swirl coordinates. */
+static void wflow_make(WFlowState *st, uint32_t n, uint32_t uvin,
+                       const float *ku, const float *kv, float ps)
+{
+    static int dump = -1;
+    const uint32_t *x = g_pb.idx;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0, i, nt = 0, nv = 0, cap;
+    uint32_t *map = NULL, *tri = NULL;
+    float (*pos)[3] = NULL, (*uv)[2] = NULL;
+    WFlowMesh m;
+    WFlowMap fm;
+
+    st->built = 1;                      /* once, made or not */
+    for (i = 0; i < n; i++) {
+        if (x[i] < lo) lo = x[i];
+        if (x[i] > hi) hi = x[i];
+    }
+    if (hi < lo || hi - lo > (1u << 20))
+        return;
+    cap = g_pb.prim == NV_PRIM_TRIANGLES ? n / 3
+        : g_pb.prim == NV_PRIM_TRIANGLE_STRIP || g_pb.prim == NV_PRIM_TRIANGLE_FAN
+          ? n - 2 : g_pb.prim == NV_PRIM_QUADS ? n / 2 : 0;
+    if (!cap)
+        return;
+    map = (uint32_t *)malloc((size_t)(hi - lo + 1) * sizeof *map);
+    tri = (uint32_t *)malloc((size_t)cap * 3 * sizeof *tri);
+    pos = malloc((size_t)(hi - lo + 1) * sizeof *pos);
+    uv = malloc((size_t)(hi - lo + 1) * sizeof *uv);
+    if (!map || !tri || !pos || !uv)
+        goto out;
+    memset(map, 0xFF, (size_t)(hi - lo + 1) * sizeof *map);
+#define WF_PUT(a, b, c) do { if ((a) != (b) && (b) != (c) && (a) != (c)) {   \
+        tri[nt * 3] = (a); tri[nt * 3 + 1] = (b); tri[nt * 3 + 2] = (c);      \
+        nt++; } } while (0)
+    switch (g_pb.prim) {
+    case NV_PRIM_TRIANGLES:
+        for (i = 0; i + 2 < n; i += 3) WF_PUT(x[i], x[i + 1], x[i + 2]);
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        for (i = 0; i + 2 < n; i++) WF_PUT(x[i], x[i + 1], x[i + 2]);
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+        for (i = 1; i + 1 < n; i++) WF_PUT(x[0], x[i], x[i + 1]);
+        break;
+    default:                            /* quads */
+        for (i = 0; i + 3 < n; i += 4) {
+            WF_PUT(x[i], x[i + 1], x[i + 2]);
+            WF_PUT(x[i], x[i + 2], x[i + 3]);
+        }
+        break;
+    }
+#undef WF_PUT
+    for (i = 0; i < nt * 3; i++) {
+        uint32_t k = tri[i] - lo;
+        if (map[k] == 0xFFFFFFFFu) {
+            float f[4];
+            map[k] = nv++;
+            pb_fetch_attr(&g_pb.attr[0], tri[i], f);
+            pos[map[k]][0] = f[0] * ps;
+            pos[map[k]][1] = f[1] * ps;
+            pos[map[k]][2] = f[2] * ps;
+            pb_fetch_attr(&g_pb.attr[uvin], tri[i], f);
+            uv[map[k]][0] = f[0] * ku[0] + f[1] * ku[1] + f[2] * ku[2];
+            uv[map[k]][1] = f[0] * kv[0] + f[1] * kv[1] + f[2] * kv[2];
+        }
+        tri[i] = map[k];
+    }
+    m.pos = (const float (*)[3])pos;
+    m.uv = (const float (*)[2])uv;
+    m.nv = nv;
+    m.tri = tri;
+    m.ntri = nt;
+    m.swirl[0] = -st->rate[0];          /* the pattern moves against the */
+    m.swirl[1] = -st->rate[1];          /* scroll's growth */
+    if (!wflow_build(&m, &fm))
+        goto out;
+    if (fm.tile > 0.0f) {
+        D3D11_TEXTURE2D_DESC td;
+        D3D11_SUBRESOURCE_DATA sd;
+        memset(&td, 0, sizeof td);
+        td.Width = fm.w;
+        td.Height = fm.h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        sd.pSysMem = fm.v;
+        sd.SysMemPitch = fm.w * 2 * sizeof(float);
+        sd.SysMemSlicePitch = 0;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &st->tex))
+            && FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                   (ID3D11Resource *)st->tex, NULL, &st->srv))) {
+            ID3D11Texture2D_Release(st->tex);
+            st->tex = NULL;
+            st->srv = NULL;
+        }
+        st->uv0[0] = fm.uv0[0];
+        st->uv0[1] = fm.uv0[1];
+        st->uvk[0] = fm.uvk[0];
+        st->uvk[1] = fm.uvk[1];
+        st->tile = fm.tile;
+        st->speed = fm.speed;
+    }
+    fprintf(stderr, "[GPU] d3d11: water flow: mesh %08X (%u triangles, %u"
+            " vertices; position x %g, swirl from input %u): swirl %.4f %.4f"
+            " uv a second = %.1f units a second, one uv = %.0f units; map"
+            " %ux%u%s: %u cells, %u sloping, %u along a bank, %u open water,"
+            " %u turned round by their channel (%u channels)%s%c", st->a0, nt,
+            nv, (double)ps, uvin, (double)m.swirl[0], (double)m.swirl[1],
+            (double)fm.speed, (double)fm.tile, fm.w, fm.h,
+            fm.fallback ? " (the swirl's own: no map)" : "", fm.cells,
+            fm.sloped, fm.banked, fm.open, fm.flipped, fm.channels,
+            st->srv ? "" : "; no texture (water without ripples)", 10);
+    if (dump < 0) {
+        const char *e = getenv("RECOMP_WATER_FLOWDUMP");
+        dump = e && *e ? 1 : 0;
+    }
+    if (dump) {
+        /* RECOMP_WATER_FLOWDUMP=<folder>: the mesh and its map, for a look
+         * from above (u32 nv, ntri, w, h; f32 uv0[2], uvk[2], tile, speed,
+         * swirl[2]; pos[nv][3], uv[nv][2], u32 tri[ntri][3], f32 v[w*h][2]). */
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/flow_%08X.bin",
+                 getenv("RECOMP_WATER_FLOWDUMP"), st->a0);
+        if ((f = fopen(path, "wb")) != NULL) {
+            uint32_t hd[4] = { nv, nt, fm.w, fm.h };
+            float fh[8] = { fm.uv0[0], fm.uv0[1], fm.uvk[0], fm.uvk[1],
+                            fm.tile, fm.speed, m.swirl[0], m.swirl[1] };
+            fwrite(hd, sizeof hd, 1, f);
+            fwrite(fh, sizeof fh, 1, f);
+            fwrite(pos, sizeof *pos, nv, f);
+            fwrite(uv, sizeof *uv, nv, f);
+            fwrite(tri, sizeof *tri * 3, nt, f);
+            fwrite(fm.v, sizeof(float) * 2, (size_t)fm.w * fm.h, f);
+            fclose(f);
+        }
+    }
+    wflow_free(&fm);
+out:
+    free(map);
+    free(tri);
+    free(pos);
+    free(uv);
+}
+
+/* This water batch's flow (n indices): found or made, the rate measured,
+ * the map made once the rate is known. NULL: no ripples (yet). */
+static WFlowState *wflow_for(uint32_t n)
+{
+    uint32_t uvin, cu, cv, i, a0, au, chk;
+    float ps, pz[4], uz[4], clock, sc[2];
+    const float *ku, *kv;
+    WFlowState *st = NULL, *old = &s_wflow[0];
+
+    if (g_pb.merge_nparts || n < 3
+        || !wflow_program(&uvin, &cu, &cv, &ps)
+        || !g_pb.attr[0].size || !g_pb.attr[uvin].size)
+        return NULL;
+    a0 = g_pb.attr[0].offset;
+    au = g_pb.attr[uvin].offset;
+    pb_fetch_attr(&g_pb.attr[0], g_pb.idx[0], pz);
+    pb_fetch_attr(&g_pb.attr[uvin], g_pb.idx[0], uz);
+    chk = f_bits(pz[0]) ^ f_bits(pz[1]) * 3u ^ f_bits(pz[2]) * 5u
+        ^ f_bits(uz[0]) * 7u ^ f_bits(uz[1]) * 11u;
+    for (i = 0; i < WFLOW_MESHES; i++) {
+        WFlowState *s = &s_wflow[i];
+        if (s->used && s->a0 == a0 && s->au == au && s->n == n
+            && s->check == chk) {
+            st = s;
+            break;
+        }
+        if (!s->used || (old->used && s->seen < old->seen))
+            old = s;
+    }
+    ku = nv2a_vsh_constant(cu);
+    kv = nv2a_vsh_constant(cv);
+    sc[0] = ku[3];
+    sc[1] = kv[3];
+    clock = host_float(s_water.p[6]);
+    if (!st) {                          /* a new one, in the least recent's place */
+        st = old;
+        if (st->srv)
+            ID3D11ShaderResourceView_Release(st->srv);
+        if (st->tex)
+            ID3D11Texture2D_Release(st->tex);
+        memset(st, 0, sizeof *st);
+        st->used = 1;
+        st->a0 = a0;
+        st->au = au;
+        st->n = n;
+        st->check = chk;
+    }
+    st->seen = s_water.presents;
+    st->cur[0] = sc[0];
+    st->cur[1] = sc[1];
+    /* The rate: the scroll's change over the clock, added up sight by sight
+     * (each step small, so a jump by a whole number is told from motion)
+     * over WFLOW_RATE_SECS: one step right after a load was up to 67 % off
+     * (Conker's Windmill, 2026-11-28). */
+    if (!st->have || clock < st->clock) {
+        st->moved[0] = st->moved[1] = st->secs = 0.0f;
+        st->have = 1;
+    } else if (!st->rated && clock > st->clock) {
+        float du = sc[0] - st->scroll[0], dv = sc[1] - st->scroll[1];
+        du -= floorf(du + 0.5f);        /* a jump by a whole number: the */
+        dv -= floorf(dv + 0.5f);        /* texture repeats, it shows none */
+        st->moved[0] += du;
+        st->moved[1] += dv;
+        st->secs += clock - st->clock;
+        if (st->secs >= WFLOW_RATE_SECS) {
+            st->rate[0] = st->moved[0] / st->secs;
+            st->rate[1] = st->moved[1] / st->secs;
+            st->rated = 1;
+        }
+    }
+    st->scroll[0] = sc[0];
+    st->scroll[1] = sc[1];
+    st->clock = clock;
+    if (st->rated && !st->built)
+        wflow_make(st, n, uvin, ku, kv, ps);
+    return st->srv ? st : NULL;
+}
+
+/* cbuffer WF for one batch of st (s_hlsl_water, K_FLOW), from the copy
+ * mark's values: p12 / p13 the layers' strength, p14 their wave lengths
+ * (world units: bits 0-11 and 12-23) and the shade (bits 24-31, percent),
+ * p9 bits 8-15 the sparkle (percent), bits 16-27 the speed (percent of the
+ * swirl's). */
+static int wflow_constants(const WFlowState *st)
+{
+    D3D11_MAPPED_SUBRESOURCE map;
+    const uint32_t p9 = s_water.p[9], p14 = s_water.p[14];
+    const double clock = (double)host_float(s_water.p[6]);
+    float sa = (float)(p14 & 0xFFFu), sb = (float)((p14 >> 12) & 0xFFFu);
+    float speed = (float)((p9 >> 16) & 0xFFFu) / 100.0f, na, nb;
+    float c[WFLOW_CB_FLOATS];
+
+    if (!(sa > 0.0f)) sa = 60.0f;
+    if (!(sb > 0.0f)) sb = 160.0f;
+    na = st->tile / (12.0f * sa);       /* the pattern holds ~12 waves */
+    nb = st->tile / (12.0f * sb);
+    c[0] = st->uv0[0];
+    c[1] = st->uv0[1];
+    c[2] = st->uvk[0];
+    c[3] = st->uvk[1];
+    c[4] = st->cur[0];
+    c[5] = st->cur[1];
+    c[6] = na;
+    c[7] = nb;
+    c[8] = (float)(clock / WFLOW_TA - floor(clock / WFLOW_TA));
+    c[9] = (float)(clock / WFLOW_TB + 0.25 - floor(clock / WFLOW_TB + 0.25));
+    c[10] = WFLOW_TA * na * speed;
+    c[11] = WFLOW_TB * nb * speed * 0.6f;
+    c[12] = host_float(s_water.p[12]);
+    c[13] = host_float(s_water.p[13]);
+    c[14] = (float)((p9 >> 8) & 0xFFu) / 100.0f;
+    c[15] = 1.0f / 150.0f;              /* full bend from 1.5 m deep */
+    c[16] = (float)(p14 >> 24) / 100.0f;
+    c[17] = c[18] = c[19] = 0.0f;
+    if (!(c[12] > 0.0f) || FAILED(ID3D11DeviceContext_Map(s_ctx,
+            (ID3D11Resource *)s_wflow_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
+        return 0;
+    memcpy(map.pData, c, sizeof c);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_wflow_cb, 0);
+    return 1;
+}
+
+/* Better water's rings (NV_HOST_FX_WATER_RIPPLES / _RINGS): rings spreading
+ * where bodies and drops meet the water. Per view a wave sheet of RIP_N x
+ * RIP_N cells of RIP_CELL world units round the player, in two RG32F
+ * textures, each texel the height now (r) and a step before (g). A step
+ * (s_hlsl_rsheet) is the wave equation with a damping, at a fixed RIP_STEP
+ * of the title's clock, at most RIP_MAX_STEPS a frame: 30 and 240 fps give
+ * the same rings, and photo mode (the clock stands still) freezes them. New
+ * rings dip it at the frame's first step. It moves with the player in whole
+ * cells, its content shifted the other way (rings stay where they are in
+ * the world), and its border soaks rings up. The water shader (K_RING)
+ * reads it at each pixel's spot in the world -- the pixel's camera-space
+ * point from its own depth (as for the thickness) through the rows the
+ * title sends -- blended between the last two steps by how far the clock
+ * is past the newest, so it moves smoothly at any frame rate. Rings carry
+ * numbers: one already taken is never taken again (a frame drawn twice
+ * adds nothing). Only while water was drawn lately: a level without water
+ * steps nothing. */
+#define RIP_N 256
+#define RIP_CELL 4.0f
+#define RIP_STEP (1.0 / 60.0)
+#define RIP_MAX_STEPS 4
+#define RIP_PEND 96                     /* rings waiting for a step */
+#define RIP_SPLATS 32                   /* rings into one step (cbuffer RS) */
+#define RIP_CB_FLOATS 24                /* cbuffer WR: ra rb rc rd re rf */
+#define RIP_JUMP 512.0f                 /* the player moved this far in one
+                                         * frame: a warp, a new level */
+typedef struct {
+    float x, z, r, a;                   /* world spot, radius, dip */
+} RipRing;
+typedef struct {
+    ID3D11Texture2D *tex[2];
+    ID3D11RenderTargetView *rtv[2];
+    ID3D11ShaderResourceView *srv[2];
+    int cur;                            /* the texture with the newest step */
+    int have;                           /* stepped since it was cleared */
+    int ox, oz;                         /* its corner, in cells of the world */
+    float cx, cz;                       /* the centre asked for last */
+    double t;                           /* the title's clock at the newest */
+    uint32_t seq;                       /* the last ring number taken */
+    int seq_have;
+    RipRing pend[RIP_PEND];
+    int npend;
+} RipView;
+static RipView s_rip[4];
+static int s_rip_view = -1;             /* this frame's view with rings on */
+static ID3D11VertexShader *s_rip_vs;
+static ID3D11PixelShader *s_rip_ps;
+static ID3D11Buffer *s_rip_scb;         /* cbuffer RS (the step) */
+static ID3D11Buffer *s_rip_cb;          /* cbuffer WR (the water shader) */
+static int s_rip_tried;
+
+/* The step pass's shaders and the two cbuffers, once. */
+static int rip_setup(void)
+{
+    D3D11_BUFFER_DESC bd;
+    ID3DBlob *vs, *ps;
+
+    if (s_rip_tried)
+        return s_rip_ps != NULL;
+    s_rip_tried = 1;
+    vs = compile_src(s_hlsl_rsheet, "hfx_vs", "vs_4_0", 1, NULL);
+    ps = compile_src(s_hlsl_rsheet, "rs_ps", "ps_4_0", 1, NULL);
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = (2u + RIP_SPLATS) * 16u;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (!vs || !ps
+        || FAILED(ID3D11Device_CreateVertexShader(s_dev,
+                ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs),
+                NULL, &s_rip_vs))
+        || FAILED(ID3D11Device_CreatePixelShader(s_dev,
+                ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps),
+                NULL, &s_rip_ps))
+        || FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_rip_scb))
+        || (bd.ByteWidth = RIP_CB_FLOATS * 4u,
+            FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_rip_cb)))) {
+        if (s_rip_ps)
+            ID3D11PixelShader_Release(s_rip_ps);
+        s_rip_ps = NULL;
+    }
+    if (vs)
+        ID3D10Blob_Release(vs);
+    if (ps)
+        ID3D10Blob_Release(ps);
+    fprintf(stderr, "[GPU] d3d11: better water's rings %s%c",
+            s_rip_ps ? "ready" : "failed (water without them)", 10);
+    return s_rip_ps != NULL;
+}
+
+/* rv's two textures, once; cleared. */
+static int rip_textures(RipView *rv)
+{
+    static const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    int i;
+
+    if (rv->srv[1])
+        return 1;
+    for (i = 0; i < 2; i++)
+        if (!water_twin(&rv->tex[i], &rv->rtv[i], &rv->srv[i],
+                        DXGI_FORMAT_R32G32_FLOAT, RIP_N, RIP_N))
+            return 0;
+    for (i = 0; i < 2; i++)
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rv->rtv[i], zero);
+    return 1;
+}
+
+/* One step of rv's sheet into its other texture: its corner moved to
+ * (nx, nz) (the content shifted the other way), with its waiting rings
+ * when rings (into its new cells), c2 the wave's (speed x step / cell)^2,
+ * damp what is left of a wave after the step. Leaves no target or view
+ * bound, as water_take. */
+static void rip_step(RipView *rv, int nx, int nz, int rings, float c2,
+                     float damp, float dip)
+{
+    static ID3D11ShaderResourceView *const none[1] = { NULL };
+    float cb[(2 + RIP_SPLATS) * 4];
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+    int i, n = 0, dst = 1 - rv->cur;
+
+    memset(cb, 0, sizeof cb);
+    cb[0] = (float)(nx - rv->ox);
+    cb[1] = (float)(nz - rv->oz);
+    cb[2] = c2;
+    cb[3] = damp;
+    if (rings) {
+        for (i = 0; i < rv->npend && n < RIP_SPLATS; i++) {
+            const RipRing *g = &rv->pend[i];
+            float r = g->r / RIP_CELL, *o = &cb[(2 + n) * 4];
+            if (r < 0.75f)
+                r = 0.75f;
+            o[0] = g->x / RIP_CELL - (float)nx;
+            o[1] = g->z / RIP_CELL - (float)nz;
+            o[2] = 1.0f / (r * r);
+            o[3] = g->a * dip;
+            if (o[0] > -8.0f && o[1] > -8.0f && o[0] < RIP_N + 8.0f
+                && o[1] < RIP_N + 8.0f && o[3] > 0.0f)
+                n++;
+        }
+        s_stat.rip_rings += (uint32_t)n;
+        rv->npend = 0;
+    }
+    cb[4] = (float)n;
+    rv->ox = nx;
+    rv->oz = nz;
+    if (!buf_fill(s_rip_scb, cb, sizeof cb))
+        return;
+    vp.TopLeftX = vp.TopLeftY = 0.0f;
+    vp.Width = vp.Height = (float)RIP_N;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    sc.left = sc.top = 0;
+    sc.right = sc.bottom = RIP_N;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rv->rtv[dst], NULL);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_rip_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_rip_ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 2, 1, &s_rip_scb);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &rv->srv[rv->cur]);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, none);
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+    rv->cur = dst;
+    s_stat.rip_steps++;
+    gt_mark(GT_RINGS, GT_KEYS);
+}
+
+/* NV_HOST_FX_WATER_RINGS: new rings for a view's sheet, each taken once
+ * (by its number). */
+static void d3d_host_water_rings(const uint32_t *p)
+{
+    RipView *rv = &s_rip[p[0] & 3u];
+    uint32_t n = (p[0] >> 2) & 15u, seq0 = p[0] >> 8, i;
+    const float bx = host_float(p[1]), bz = host_float(p[2]);
+
+    if (n > NV_HOST_RINGS_MAX)
+        n = NV_HOST_RINGS_MAX;
+    for (i = 0; i < n; i++) {
+        const uint32_t s = (seq0 + i) & 0xFFFFFFu, w = p[3 + i];
+        int dx = (int)(w & 0x7FFu), dz = (int)((w >> 11) & 0x7FFu);
+        float a;
+        RipRing *g;
+        if (rv->seq_have && ((s - rv->seq - 1u) & 0xFFFFFFu) >= 0x800000u)
+            continue;                   /* taken already */
+        rv->seq = s;
+        rv->seq_have = 1;
+        if (rv->npend >= RIP_PEND)
+            continue;
+        if (dx >= 1024)
+            dx -= 2048;
+        if (dz >= 1024)
+            dz -= 2048;
+        a = (float)(w >> 27) / 31.0f;
+        g = &rv->pend[rv->npend++];
+        g->x = bx + (float)dx;
+        g->z = bz + (float)dz;
+        g->r = (float)(((w >> 22) & 31u) + 1u) * 2.0f;
+        g->a = a * a * 8.0f;
+    }
+}
+
+/* NV_HOST_FX_WATER_RIPPLES: a view's sheet stepped to the title's clock,
+ * and cbuffer WR filled for the water window that follows. */
+static void d3d_host_water_ripples(const uint32_t *p)
+{
+    const uint32_t v = p[14] & 3u;
+    RipView *rv = &s_rip[v];
+    const double clock = (double)host_float(p[10]);
+    const float cx = host_float(p[8]), cz = host_float(p[9]);
+    const float speed = host_float(p[13]), fade = host_float(p[12]);
+    int nx, nz, steps, k;
+    float c2, damp, cb[RIP_CB_FLOATS], frac;
+
+    s_rip_view = -1;
+    if (!s_water.seen_at || s_water.presents - s_water.seen_at > WATER_IDLE) {
+        rv->npend = 0;                  /* no water lately: nothing to do */
+        rv->have = 0;
+        s_stat.rip_idle++;
+        return;
+    }
+    if (!rip_setup() || !rip_textures(rv))
+        return;
+    nx = (int)floorf(cx / RIP_CELL) - RIP_N / 2;
+    nz = (int)floorf(cz / RIP_CELL) - RIP_N / 2;
+    if (!rv->have || clock < rv->t - 0.001 || clock - rv->t > 1.0
+        || fabsf(cx - rv->cx) > RIP_JUMP || fabsf(cz - rv->cz) > RIP_JUMP) {
+        static const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rv->rtv[0], zero);
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rv->rtv[1], zero);
+        if (rv->have)
+            s_stat.rip_resets++;
+        rv->have = 1;
+        rv->t = clock;
+        rv->ox = nx;
+        rv->oz = nz;
+        rv->npend = 0;
+    }
+    rv->cx = cx;
+    rv->cz = cz;
+    steps = (int)floor((clock - rv->t) / RIP_STEP);
+    if (steps > RIP_MAX_STEPS) {        /* a slow frame: catch up, no more */
+        rv->t = clock - RIP_MAX_STEPS * RIP_STEP;
+        steps = RIP_MAX_STEPS;
+    }
+    c2 = speed > 0.0f ? speed * (float)RIP_STEP / RIP_CELL : 0.5f;
+    c2 = c2 * c2 < 0.45f ? c2 * c2 : 0.45f;
+    damp = fade > 0.05f ? expf(-3.0f * (float)RIP_STEP / fade) : 0.9f;
+    for (k = 0; k < steps; k++) {
+        rip_step(rv, k ? rv->ox : nx, k ? rv->oz : nz, k == 0, c2, damp,
+                 host_float(p[15]) > 0.0f ? host_float(p[15]) : 1.0f);
+        rv->t += RIP_STEP;
+    }
+    frac = (float)((clock - rv->t) / RIP_STEP);
+    frac = frac < 0.0f ? 0.0f : frac > 1.0f ? 1.0f : frac;
+    /* cbuffer WR (s_hlsl_water, K_RING): the rows, the sheet, the values. */
+    for (k = 0; k < 8; k++)
+        cb[k] = host_float(p[k]);
+    cb[8] = (float)rv->ox * RIP_CELL;
+    cb[9] = (float)rv->oz * RIP_CELL;
+    cb[10] = 1.0f / ((float)RIP_N * RIP_CELL);
+    cb[11] = frac;
+    cb[12] = host_float(p[11]);                         /* bend */
+    cb[13] = (float)((p[14] >> 16) & 0xFFu) / 100.0f;   /* shade */
+    cb[14] = (float)(p[14] >> 24) / 100.0f;             /* sparkle */
+    cb[15] = (p[14] & NV_HOST_RIPPLES_CHECKER) ? 1.0f : 0.0f;
+    cb[16] = cx;
+    cb[17] = cz;
+    cb[18] = 1.0f / (float)RIP_N;                       /* one cell, in uv */
+    cb[19] = 0.5f / RIP_CELL;                           /* slope per height */
+    cb[20] = cb[21] = cb[22] = cb[23] = 0.0f;
+    if (!buf_fill(s_rip_cb, cb, sizeof cb))
+        return;
+    s_rip_view = (int)v;
+    {
+        /* RECOMP_WATER_LOG=1: every 10 s, the steps against the title's
+         * clock (60 a second of it at any frame rate) and the frames. */
+        static int log = -1;
+        static ULONGLONG t0;
+        static uint32_t st0, pr0;
+        static double c0;
+        ULONGLONG now = GetTickCount64();
+        if (log < 0) {
+            const char *e = getenv("RECOMP_WATER_LOG");
+            log = e && *e == '1';
+        }
+        if (log && v == 0 && !t0) {
+            t0 = now;
+            st0 = s_stat.rip_steps;
+            pr0 = s_water.presents;
+            c0 = clock;
+        } else if (log && v == 0 && now - t0 >= 10000) {
+            fprintf(stderr, "[GPU] d3d11: water rings: %u steps over %.2f s of"
+                    " the title's clock in %u frames (%u rings taken so far,"
+                    " %u sheets cleared)%c", s_stat.rip_steps - st0,
+                    clock - c0, s_water.presents - pr0, s_stat.rip_rings,
+                    s_stat.rip_resets, 10);
+            t0 = now;
+            st0 = s_stat.rip_steps;
+            pr0 = s_water.presents;
+            c0 = clock;
+        }
+    }
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host water ripples, view %u: %d steps"
+                " (clock %.3f), sheet corner %d,%d cells, centre %.0f,%.0f%c",
+                v, steps, clock, rv->ox, rv->oz, (double)cx, (double)cz, 10);
+}
+
+/* The debug view's shaders (NV_HOST_WATER_MASK): the batch's own colour
+ * (the one shader's, so slow; a debug view) with its kind's tint over it,
+ * blue clear, orange coloured, magenta left as the title draws it (also
+ * where the vertex alpha says opaque: the shading rule keeps those).
+ * Compiled at the first water batch that needs one. */
+static const char s_hlsl_wmask[] =
+    "float4 ps_wmask(V i) : SV_Target {\n"
+    "  float4 o = ps(i);\n"
+    "  float3 t = i.d0.a >= 0.95 ? float3(1.0, 0.1, 0.9) : WM_TINT;\n"
+    "  return float4(lerp(o.rgb, t, 0.6), o.a);\n"
+    "}\n";
+
+static ID3D11PixelShader *water_mask_ps(uint32_t kind)
+{
+    static const char *const tint[4] = {
+        "", "float3(0.1, 0.45, 1.0)", "float3(1.0, 0.55, 0.05)",
+        "float3(1.0, 0.1, 0.9)",
+    };
+    uint32_t k;
+
+    if (!s_wmask_tried) {
+        s_wmask_tried = 1;
+        for (k = 1; k < 4; k++) {
+            size_t n = sizeof s_hlsl + sizeof s_hlsl_wmask + 64;
+            char *src = (char *)malloc(n);
+            ID3DBlob *code;
+            int at;
+            if (!src)
+                break;
+            at = snprintf(src, n, "#define WM_TINT %s\n", tint[k]);
+            memcpy(src + at, s_hlsl, sizeof s_hlsl - 1);
+            memcpy(src + at + sizeof s_hlsl - 1, s_hlsl_wmask,
+                   sizeof s_hlsl_wmask);
+            code = compile_src(src, "ps_wmask", "ps_4_0", 0, NULL);
+            free(src);
+            if (code && FAILED(ID3D11Device_CreatePixelShader(s_dev,
+                        ID3D10Blob_GetBufferPointer(code),
+                        ID3D10Blob_GetBufferSize(code), NULL,
+                        &s_wmask_ps[k])))
+                s_wmask_ps[k] = NULL;
+            if (code)
+                ID3D10Blob_Release(code);
+        }
+        fprintf(stderr, "[GPU] d3d11: water debug view (NV_HOST_WATER_MASK):"
+                " shaders %s%c", s_wmask_ps[1] && s_wmask_ps[2]
+                && s_wmask_ps[3] ? "ready" : "failed (water drawn as is)", 10);
+    }
+    return kind < 4 ? s_wmask_ps[kind] : NULL;
+}
+
 static int texture_smooth(int st)
 {
     const Texture *t = &g_pb.texs[st];
@@ -7296,6 +8663,11 @@ static void d3d_draw(void)
     ID3D11VertexShader *gvs = NULL;     /* the program on the GPU */
     ID3D11VertexShader *lit_vs;         /* per-pixel lighting's pair, */
     ID3D11PixelShader *lit_ps;          /*   when this batch uses it */
+    ID3D11PixelShader *water_ps = NULL; /* better water's (s_hlsl_water) */
+    ID3D11PixelShader *mask_ps = NULL;  /* the water debug view's */
+    int water_cs = -1;                  /* the stage reading the copy then */
+    WFlowState *wflow = NULL;           /* its ripples' flow (K_FLOW) */
+    RipView *wrip = NULL;               /* its view's ring sheet (K_RING) */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -7911,6 +9283,101 @@ static void d3d_draw(void)
             }
         }
     }
+    if (s_water.open) {
+        /* NV_HOST_FX_WATER_PASS: which water this batch is (WaterState),
+         * decided before the constants go up: clear water drawn by better
+         * water's shader reads the back end's copy of the view in place of
+         * the title's small one, 0..1 over it as the title's (the copy
+         * stage's scale 1, no clamp or fill of a surface read as it is).
+         * A coloured fluid the same way, with its own shader. */
+        int cs = -1, cc = -1;
+        uint32_t wk = bound ? batch_water_kind(bound, k.stage[0], &cs, &cc)
+                            : 0;
+        uint32_t word = 0;
+        s_stat.water_batches[wk]++;
+        if (wk) {
+            water_seen();               /* a held copy is taken now */
+            s_water.pass_batches++;
+            word = lit_ps ? 0 : water_word(wk, cs, k.stage[0]);
+            /* Clear water's ripples (p12 their strength): the mesh's flow
+             * known and the ripples' shader made, else without them. */
+            if (word && !(word & WATER_W_FLUID)
+                && !(s_water.p[1] & NV_HOST_WATER_MASK)
+                && host_float(s_water.p[12]) > 0.0f && wflow_setup()) {
+                wflow = wflow_for(n);
+                if (wflow && wflow_constants(wflow))
+                    word |= WATER_W_FLOW;
+                else
+                    wflow = NULL;
+            }
+            /* The rings (K_RING): this view's sheet stepped this frame. */
+            if (word && s_rip_view >= 0
+                && !(s_water.p[1] & NV_HOST_WATER_MASK)
+                && s_rip[s_rip_view].have && s_rip_cb)
+                word |= WATER_W_RING;
+            if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
+                mask_ps = water_mask_ps(wk);
+                if (mask_ps)
+                    s_stat.water_masked++;
+            } else if (word) {
+                water_ps = ps_spec_water(&k, word);
+                if (!water_ps && (word & WATER_W_RING)) {
+                    word &= ~WATER_W_RING;      /* still being made */
+                    water_ps = ps_spec_water(&k, word);
+                }
+                if (word & WATER_W_RING)
+                    wrip = &s_rip[s_rip_view];
+                if (!water_ps && (word & WATER_W_FLOW)) {
+                    word &= ~WATER_W_FLOW;      /* still being made */
+                    wflow = NULL;
+                    water_ps = ps_spec_water(&k, word);
+                }
+                if (!water_ps)
+                    wrip = NULL;
+                if (water_ps) {
+                    if (wflow)
+                        s_stat.water_flow++;
+                    if (wrip)
+                        s_stat.water_rings++;
+                    /* The copy's format flags (alpha reads 1, red / blue)
+                     * stay the title's copy's: ours holds the same frame.
+                     * A DOT_ST read keeps the title's copy at its stage, as
+                     * the title reads it (Conker's dots span a corner of
+                     * it, no picture of the bed): ours goes to t6 for the
+                     * bed under each pixel (water_cs stays -1). */
+                    if (!(word & WATER_W_DOT)) {
+                        water_cs = cs;
+                        k.tscale[cs][0] = k.tscale[cs][1] = 1.0f;
+                        memset(s_cbd.tclamp[cs], 0, sizeof s_cbd.tclamp[cs]);
+                        memset(s_cbd.tfill[cs], 0, sizeof s_cbd.tfill[cs]);
+                        memset(s_cbd.tsmooth[cs], 0,
+                               sizeof s_cbd.tsmooth[cs]);
+                    }
+                    s_stat.water_drawn++;
+                    if (word & WATER_W_FLUID)
+                        s_stat.water_fluids++;
+                } else {
+                    s_stat.water_waits++;
+                }
+            }
+        }
+        if (g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     water pass batch: %s (program"
+                    " %05X, copy read in stage %d, colour stage %d %ux%u)%s%c",
+                    wk == 1 ? "clear water" : wk == 2 ? "coloured fluid"
+                    : wk == 3 ? "water left as drawn" : "not water",
+                    k.stage[0] & 0xFFFFFu, cs, cc,
+                    cc >= 0 ? g_pb.texs[cc].width : 0u,
+                    cc >= 0 ? g_pb.texs[cc].height : 0u,
+                    !water_ps ? (mask_ps ? ", tinted" : "")
+                    : (word & WATER_W_FLUID)
+                      ? (wrip ? ", drawn as a fluid with rings"
+                              : ", drawn as a fluid")
+                    : wflow ? (wrip ? ", drawn clear with ripples and rings"
+                                    : ", drawn clear with ripples")
+                    : wrip ? ", drawn clear with rings" : ", drawn clear",
+                    10);
+    }
     {
         uint64_t ct0 = ct_now();
         int ok = consts_put(&k);
@@ -7987,8 +9454,10 @@ static void d3d_draw(void)
     ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib_ring.b,
                                          DXGI_FORMAT_R32_UINT, ib_offset);
     {
-        /* A lit batch (decided above, before the constants went up). */
-        ID3D11PixelShader *sp = lit_ps ? lit_ps : ps_spec(&k);
+        /* A lit batch or water (decided above, before the constants went
+         * up). */
+        ID3D11PixelShader *sp = water_ps ? water_ps : mask_ps ? mask_ps
+                              : lit_ps ? lit_ps : ps_spec(&k);
         ID3D11DeviceContext_VSSetShader(s_ctx, lit_vs ? lit_vs
                                                : gvs ? gvs : s_vs, NULL, 0);
         consts_bind_vs();
@@ -8012,6 +9481,37 @@ static void d3d_draw(void)
      * target, so the batch read black (rain ripples as black discs). */
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_surf[si].rtv,
             zi >= 0 ? s_zeta[zi].dsv : NULL);
+    if (water_ps) {
+        /* Better water: the view's sharp copy where the title's copy was
+         * (a DOT_ST fluid: at t6 with the bilinear clamp sampler at s4),
+         * the distance twin at t5, cbuffer W at b4 (s_hlsl_water). */
+        if (water_cs >= 0) {
+            srv[water_cs] = s_water.srv;
+        } else {
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 6, 1,
+                                                     &s_water.srv);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 4, 1, &s_bsamp);
+        }
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 5, 1, &s_water.zsrv);
+        ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 4, 1, &s_water.cb);
+        if (wflow) {
+            /* The ripples (K_FLOW): the mesh's flow map at t16 (bilinear
+             * clamp, s4), the ripple pattern at t17 (wrapping, s5), WF. */
+            ID3D11ShaderResourceView *fs[2] = { wflow->srv, s_wrip_srv };
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 16, 2, fs);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 4, 1, &s_bsamp);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 5, 1, &s_wrap_samp);
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 5, 1, &s_wflow_cb);
+        }
+        if (wrip) {
+            /* The rings (K_RING): the view's sheet at t18 (bilinear clamp,
+             * s6), cbuffer WR at b6. */
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 18, 1,
+                                                     &wrip->srv[wrip->cur]);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 6, 1, &s_bsamp);
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 6, 1, &s_rip_cb);
+        }
+    }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, vsrv);
     if (bound & 0xF00u)
@@ -8062,7 +9562,8 @@ static void d3d_draw(void)
         cutout_depth(&k, cut, nidx);
     if (gt_on()) {
         gt_frame_begin();
-        gt_mark(g_pb.blend_enable ? GT_BLEND : GT_OPAQUE, gt_draw_key());
+        gt_mark(water_ps ? GT_WATERDRAW : g_pb.blend_enable ? GT_BLEND
+                                         : GT_OPAQUE, gt_draw_key());
     }
     if (zi >= 0)
         s_stat.zeta_draws++;
@@ -8070,6 +9571,8 @@ static void d3d_draw(void)
      * sampled without D3D refusing the overlap. */
     memset(srv, 0, sizeof srv);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
+    if (water_ps)
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 5, 1, srv);
     if (bound & 0xF0u)
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, srv);
     if (bound & 0xF00u)
@@ -9791,6 +11294,11 @@ static void d3d_present(void)
     }
     s_shown_stale = 1;
     s_scene_valid = 0;                  /* the next frame marks its own */
+    s_water.valid = 0;                  /* and copies its own water */
+    s_water.pending = 0;
+    s_water.open = 0;
+    s_water.presents++;
+    s_rip_view = -1;                    /* and marks its own rings */
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
@@ -9939,6 +11447,30 @@ static void d3d_report(void)
         fprintf(stderr, "[GPU] d3d11: host motion blur: %u drawn, %u not"
                 " (not the frame, no depth buffer, or no shaders)%c",
                 s_stat.mblur_drawn, s_stat.mblur_skipped, 10);
+    if (s_stat.water_copies || s_stat.water_skipped || s_stat.water_passes
+        || s_stat.water_pass_nocopy || s_stat.water_held)
+        fprintf(stderr, "[GPU] d3d11: water: %u copies kept (%u of them taken"
+                " late, at the first water batch), %u marks held and not"
+                " needed (no water drawn), %u not (not the frame or no depth"
+                " buffer); %u windows, %u without a copy; water batches %u"
+                " clear, %u coloured, %u left as drawn, %u other batches in"
+                " the windows; %u drawn tinted (debug view), %u drawn clear"
+                " (%u of them coloured fluids, %u with ripples), %u as the"
+                " title's while their shader was made%c",
+                s_stat.water_copies, s_stat.water_late,
+                s_stat.water_held - s_stat.water_late, s_stat.water_skipped,
+                s_stat.water_passes, s_stat.water_pass_nocopy,
+                s_stat.water_batches[1], s_stat.water_batches[2],
+                s_stat.water_batches[3], s_stat.water_batches[0],
+                s_stat.water_masked, s_stat.water_drawn, s_stat.water_fluids,
+                s_stat.water_flow, s_stat.water_waits, 10);
+    if (s_stat.rip_steps || s_stat.rip_rings || s_stat.rip_idle
+        || s_stat.water_rings)
+        fprintf(stderr, "[GPU] d3d11: water rings: %u sheet steps, %u rings"
+                " taken, %u sheets cleared, %u marks without water lately;"
+                " %u water batches drawn with them%c", s_stat.rip_steps,
+                s_stat.rip_rings, s_stat.rip_resets, s_stat.rip_idle,
+                s_stat.water_rings, 10);
     fprintf(stderr, "[GPU] d3d11: %u texture reads (once per texture per"
             " flip) from guest memory inside a GPU surface or zeta buffer"
             " (stale); surface binds:"
@@ -10224,10 +11756,97 @@ static void d3d_host_mblur(const uint32_t *p)
                 (double)mp.max_blur, (double)mp.centre, mp.flags, 10);
 }
 
+/* NV_HOST_FX_WATER_COPY: the colour surface and its depth buffer to be kept
+ * as they are now (WaterState). Like the ambient occlusion, only on a
+ * frame-sized surface with a depth buffer. Taken now while water was drawn
+ * in the last WATER_IDLE presents; otherwise held, and taken at the
+ * window's first water batch (water_take_pending), so a level or a view
+ * without water costs nothing. */
+static void d3d_host_water_copy(const uint32_t *p)
+{
+    int si, zi;
+
+    s_water.valid = 0;
+    s_water.pending = 0;
+    s_water.open = 0;
+    si = surface_current();
+    zi = si >= 0 && s_surf[si].w >= 320 && g_pb.clip_w >= 64
+             && g_pb.clip_h >= 48
+         ? zeta_current(0, s_surf[si].scaled, s_surf[si].boost,
+                        s_surf[si].tw, s_surf[si].th) : -1;
+    if (zi < 0) {
+        s_stat.water_skipped++;
+        return;
+    }
+    memcpy(s_water.p, p, sizeof s_water.p);
+    s_water.copy_addr = p[0];
+    /* The view: the clip now, as the title's copy takes it (0x00064B60 of
+     * Conker blits the view's rectangle). */
+    s_water.pend_clip[0] = g_pb.clip_x;
+    s_water.pend_clip[1] = g_pb.clip_y;
+    s_water.pend_clip[2] = g_pb.clip_w;
+    s_water.pend_clip[3] = g_pb.clip_h;
+    if (s_water.seen_at && s_water.presents - s_water.seen_at <= WATER_IDLE) {
+        water_take(si, zi, s_water.pend_clip, 0);
+        return;
+    }
+    s_water.pending = 1;
+    s_water.pend_si = si;
+    s_water.pend_zi = zi;
+    s_water.pend_addr = s_surf[si].addr;
+    s_stat.water_held++;
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host water copy held (no water drawn"
+                " lately): taken at the first water batch%c", 10);
+}
+
+/* NV_HOST_FX_WATER_PASS: p0 1 the window opens, 0 it closes. A window
+ * without a copy (kept or held) this frame tells no water batches (they
+ * draw as the title's). */
+static void d3d_host_water_pass(const uint32_t *p)
+{
+    if (p[0]) {
+        s_water.open = s_water.valid || s_water.pending;
+        s_water.pass_batches = 0;
+        if (s_water.open)
+            s_stat.water_passes++;
+        else
+            s_stat.water_pass_nocopy++;
+        if (g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     host water window opens%s%c",
+                    s_water.open ? "" : " (no copy this frame: as drawn)", 10);
+        return;
+    }
+    if (g_pb_ftrace == 2 && s_water.open)
+        fprintf(stderr, "[FTRACE]     host water window closes: %u water"
+                " batches%s%c", s_water.pass_batches,
+                s_water.pending ? " (the held copy was not needed)" : "", 10);
+    s_water.open = 0;
+    s_water.pending = 0;
+    s_rip_view = -1;                    /* the next view marks its own */
+}
+
 static void d3d_host_effect(uint32_t id, const uint32_t *p)
 {
     DofParams dp;
     int si, zi;
+
+    if (id == NV_HOST_FX_WATER_COPY) {
+        d3d_host_water_copy(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WATER_PASS) {
+        d3d_host_water_pass(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WATER_RINGS) {
+        d3d_host_water_rings(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WATER_RIPPLES) {
+        d3d_host_water_ripples(p);
+        return;
+    }
 
     if (id == NV_HOST_FX_WIRE) {
         s_wire = p[0] != 0;
