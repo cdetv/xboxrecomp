@@ -449,6 +449,25 @@ int   MessageBoxA(HWND hwnd, LPCSTR text, LPCSTR caption, UINT type);
 #define VK_OEM_COMMA 0xBC
 #define VK_OEM_MINUS 0xBD
 #define VK_OEM_PERIOD 0xBE
+/* The extra mouse buttons and the number pad (the keyboard stand-in in
+ * src/input/xinput_device.c); guarded, as a game's own Win32 shim may have
+ * them too. */
+#ifndef VK_XBUTTON1
+#define VK_XBUTTON1  0x05
+#define VK_XBUTTON2  0x06
+#endif
+#ifndef VK_NUMPAD0
+#define VK_NUMPAD0   0x60
+#define VK_NUMPAD1   0x61
+#define VK_NUMPAD2   0x62
+#define VK_NUMPAD3   0x63
+#define VK_NUMPAD4   0x64
+#define VK_NUMPAD5   0x65
+#define VK_NUMPAD6   0x66
+#define VK_NUMPAD7   0x67
+#define VK_NUMPAD8   0x68
+#define VK_NUMPAD9   0x69
+#endif
 
 /* ---- Message-loop shims (PeekMessage etc. -- always "no messages") ---- */
 typedef struct tagMSG {
@@ -469,7 +488,8 @@ BOOL    PeekMessageA(LPMSG msg, HWND wnd, UINT min, UINT max, UINT flags);
 BOOL    TranslateMessage(const MSG *msg);
 LRESULT DispatchMessageA(const MSG *msg);
 
-/* ---- XInput (stub on POSIX -- real gamepad goes through input_compat) -- */
+/* ---- XInput's types (POSIX: the pads are SDL3's, src/input/sdl_pads.c, in
+ * this shape; XInputGetState itself is a stub reporting none) ---------- */
 typedef struct _XINPUT_GAMEPAD {
     WORD  wButtons;
     BYTE  bLeftTrigger;
@@ -496,6 +516,8 @@ DWORD XInputGetState(DWORD idx, XINPUT_STATE *state);
 #define XINPUT_GAMEPAD_B              0x2000
 #define XINPUT_GAMEPAD_X              0x4000
 #define XINPUT_GAMEPAD_Y              0x8000
+#define XINPUT_DEVTYPE_GAMEPAD        0x01
+#define XINPUT_DEVSUBTYPE_GAMEPAD     0x01
 int   MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR mb, int mbCount,
                           LPWSTR wide, int wideCount);
 int   WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR wide, int wideCount,

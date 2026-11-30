@@ -18,8 +18,12 @@
  * stubs at the end report no pads.
  */
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <xinput.h>
+#else
+#include "platform/xbox_winnt.h"    /* the toolkit's Win32 types, XINPUT_STATE */
+#endif
 #include <stdio.h>
 #include <string.h>
 #include "sdl_pads.h"

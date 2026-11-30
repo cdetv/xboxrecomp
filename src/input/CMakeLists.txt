@@ -29,8 +29,11 @@ if(WIN32)
         target_compile_definitions(xbox_input PRIVATE XBOX_INPUT_SDL3=1)
     endif()
 else()
+    # Every pad through SDL3 (sdl_pads.c, host pads 0-7). Its SDL half comes
+    # with native Linux piece N3.7 step 3; until then its stubs: no pads,
+    # the keyboard and mouse and scripted presses only.
     target_link_libraries(xbox_input PUBLIC platform ${XBOXRECOMP_SDL3_TARGET})
-    target_compile_definitions(xbox_input PRIVATE XBOX_INPUT_SDL3=1)
+    target_sources(xbox_input PRIVATE sdl_pads.c)
 endif()
 
 if(MSVC)

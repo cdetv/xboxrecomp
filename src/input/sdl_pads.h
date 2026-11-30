@@ -2,7 +2,8 @@
  * PlayStation pads through SDL3 (Windows; sdl_pads.c). Internal to
  * xbox_input: xinput_device.c makes them host pads 4-7.
  *
- * Needs <windows.h> and <xinput.h> first.
+ * Needs <windows.h> and <xinput.h> first (outside Windows the toolkit's
+ * platform/xbox_winnt.h, which has XINPUT_STATE).
  */
 #ifndef XBOX_SDL_PADS_H
 #define XBOX_SDL_PADS_H

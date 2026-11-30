@@ -6,9 +6,18 @@
  * (analog buttons as bytes, separate trigger channels) and the host
  * (digital face buttons, trigger axes).
  *
- *   _WIN32 -> Windows XInput, plus PlayStation pads through SDL3
- *             (sdl_pads.c) as host pads 4-7
- *   POSIX  -> SDL2 GameController
+ * Host pads 0-7, in XInput's shape, behind one layer (ports, assignment,
+ * hooks, dead zone, rumble, keyboard) that is the same code on every host:
+ *
+ *   _WIN32 -> 0-3 Windows XInput, 4-7 PlayStation / Switch pads through
+ *             SDL3 (sdl_pads.c, its pads 0-3)
+ *   POSIX  -> all through SDL3 (sdl_pads.c, its pads 0-7 = host pads 0-7):
+ *             0-3 Xbox-style pads (Steam's virtual pad, the Steam Deck),
+ *             4-7 PlayStation / Switch pads, so a saved assignment means
+ *             the same on both
+ *
+ * Only the calls into XInput itself (and DirectInput's pad names) are
+ * Windows-only, each with its POSIX version beside it.
  */
 
 #include "xinput_xbox.h"
@@ -17,14 +26,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ======================================================================== */
 #if defined(_WIN32)
-/* ====================  XInput backend  ================================== */
-/* ======================================================================== */
-
 #include <xinput.h>
 #pragma comment(lib, "xinput.lib")
+#endif
 #include "sdl_pads.h"
+
+/* Host pads 0-3 in log lines. */
+#if defined(_WIN32)
+#define FIRST_PADS "XInput"
+#else
+#define FIRST_PADS "Xbox-style"
+#endif
 
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
 static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
@@ -79,12 +92,17 @@ static BOOL pads_heard(void)
 }
 
 /* A host pad: XInput user index 0-3, or 4-7 for PlayStation pad 0-3
- * (sdl_pads.c), read in XInput's shape. */
+ * (sdl_pads.c), read in XInput's shape. Outside Windows SDL's pad n is
+ * host pad n. */
 static DWORD host_get_state(DWORD slot, XINPUT_STATE *st)
 {
+#if defined(_WIN32)
     DWORD rc = slot < XBOX_MAX_CONTROLLERS
         ? XInputGetState(slot, st)
         : xbox_SdlPadGetState((int)(slot - XBOX_MAX_CONTROLLERS), st);
+#else
+    DWORD rc = xbox_SdlPadGetState((int)slot, st);
+#endif
     if (rc == ERROR_SUCCESS && !pads_heard())
         memset(&st->Gamepad, 0, sizeof(st->Gamepad));
     return rc;
@@ -299,7 +317,7 @@ void xbox_InputAssign(DWORD port, int source)
     else
         fprintf(stderr, "[INPUT] port %lu: %s controller %d\n",
                 (unsigned long)port + 1,
-                source < XBOX_MAX_CONTROLLERS ? "XInput" : "PlayStation",
+                source < XBOX_MAX_CONTROLLERS ? FIRST_PADS : "PlayStation",
                 source % XBOX_MAX_CONTROLLERS + 1);
 }
 
@@ -355,11 +373,16 @@ int xbox_InputHostPadOfPort(DWORD port)
 
 /* ---- gyro: the motion sensors of the pad driving a port -------------------
  *
- * Only SDL's pads have one (host pads 4-7; XInput has no sensors). */
+ * Only SDL's pads have one (host pads 4-7; XInput has no sensors). Outside
+ * Windows every host pad is SDL's (the Steam Deck's own has one). */
 static int gyro_pad(DWORD port)
 {
     int s = xbox_InputHostPadOfPort(port);
+#if defined(_WIN32)
     return s >= XBOX_MAX_CONTROLLERS ? s - XBOX_MAX_CONTROLLERS : -1;
+#else
+    return s;
+#endif
 }
 
 static int input_blocked(void);
@@ -410,7 +433,8 @@ void xbox_InputGyroSetAuto(int on)
  * XInputGetCapabilitiesEx (xinput1_4.dll ordinal 108, undocumented, as SDL
  * uses it) gives a pad's IDs, which picks its name from that list. Two pads
  * of one model get the same name; virtual pads (Parsec, ViGEm, DS4Windows)
- * mostly say Xbox 360. */
+ * mostly say Xbox 360. Outside Windows SDL names every pad. */
+#if defined(_WIN32)
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 #pragma comment(lib, "dinput8.lib")
@@ -442,10 +466,12 @@ static BOOL CALLBACK di_pad(LPCDIDEVICEINSTANCEW d, LPVOID ctx)
     p->n++;
     return DIENUM_CONTINUE;
 }
+#endif
 
 static char g_pad_name[HOST_SLOTS][96];
 static LONG g_names_for = -1;       /* the connected set they were found for */
 
+#if defined(_WIN32)
 static void find_pad_names(void)
 {
     static XInputCapsExFn caps_ex;
@@ -500,6 +526,16 @@ static void find_pad_names(void)
                 (unsigned long)i, c.vendor, c.product, g_pad_name[i]);
     }
 }
+#else
+static void find_pad_names(void)
+{
+    DWORD i;
+    memset(g_pad_name, 0, sizeof(g_pad_name));
+    for (i = 0; i < HOST_SLOTS; i++)
+        if ((g_slots_connected >> i) & 1)
+            xbox_SdlPadName((int)i, g_pad_name[i], sizeof(g_pad_name[i]));
+}
+#endif
 
 int xbox_InputHostPadName(DWORD slot, char *out, int size)
 {
@@ -964,6 +1000,7 @@ static volatile LONG g_rumbled_slots;  /* bit n: host pad n was given speeds */
 
 static DWORD host_set_rumble(DWORD slot, WORD left, WORD right)
 {
+#if defined(_WIN32)
     if (slot < XBOX_MAX_CONTROLLERS) {
         XINPUT_VIBRATION v;
         v.wLeftMotorSpeed = left;
@@ -974,6 +1011,12 @@ static DWORD host_set_rumble(DWORD slot, WORD left, WORD right)
         xbox_SdlPadRumble((int)(slot - XBOX_MAX_CONTROLLERS), left, right);
         return ERROR_SUCCESS;
     }
+#else
+    if (slot < HOST_SLOTS) {
+        xbox_SdlPadRumble((int)slot, left, right);
+        return ERROR_SUCCESS;
+    }
+#endif
     return ERROR_DEVICE_NOT_CONNECTED;
 }
 
@@ -1039,7 +1082,7 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
                 (unsigned long)dwPort, pVibration->wLeftMotorSpeed,
                 pVibration->wRightMotorSpeed,
                 slot == NO_SLOT ? "no pad"
-                : slot < XBOX_MAX_CONTROLLERS ? "XInput pad" : "PlayStation pad");
+                : slot < XBOX_MAX_CONTROLLERS ? FIRST_PADS " pad" : "PlayStation pad");
         fflush(stderr);
     }
     g_rumble_slot[dwPort] = slot;
@@ -1071,6 +1114,7 @@ BOOL xbox_InputIsConnected(DWORD dwPort)
     return g_controller_connected[dwPort];
 }
 
+#if defined(_WIN32)
 DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
 {
     XINPUT_CAPABILITIES xi_caps;
@@ -1097,206 +1141,18 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     pCaps->Flags = xi_caps.Flags;
     return ERROR_SUCCESS;
 }
-
-/* ======================================================================== */
-#else /* !_WIN32 */
-/* ====================  SDL3 Gamepad backend  =========================== */
-/* ======================================================================== */
-
-#include <SDL3/SDL.h>
-
-static SDL_Gamepad *g_pads[XBOX_MAX_CONTROLLERS];
-static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
-static DWORD g_packet[XBOX_MAX_CONTROLLERS];
-
-/* Open up to XBOX_MAX_CONTROLLERS attached game controllers. */
-static void open_controllers(void)
-{
-    int slot = 0, n = 0;
-    SDL_JoystickID *ids = SDL_GetGamepads(&n);
-    for (int i = 0; ids && i < n && slot < XBOX_MAX_CONTROLLERS; i++) {
-        if (!g_pads[slot]) {
-            g_pads[slot] = SDL_OpenGamepad(ids[i]);
-            g_controller_connected[slot] = (g_pads[slot] != NULL);
-        }
-        slot++;
-    }
-    SDL_free(ids);
-}
-
-void xbox_InputInit(void)
-{
-    if (!(SDL_WasInit(SDL_INIT_GAMEPAD) & SDL_INIT_GAMEPAD))
-        SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-    open_controllers();
-}
-
-/* Host overlays are Windows-only so far, and so is fixed assignment:
- * ports here are SDL's controllers in order. */
-void xbox_InputSetBlocked(int on) { (void)on; }
-void xbox_InputAssign(DWORD dwPort, int source) { (void)dwPort; (void)source; }
-int  xbox_InputAssigned(DWORD dwPort) { return dwPort == 0 ? XBOX_INPUT_ANY : XBOX_INPUT_NONE; }
-void xbox_InputSetKeyboardPort(int port) { (void)port; }
-int  xbox_InputKeyboardPort(void) { return 0; }
-int  xbox_InputAssignActive(void) { return 0; }
-unsigned xbox_InputPortsInUse(void) { return 1u; }
-void xbox_InputSetPadOverlay(xbox_InputPadHook fn) { (void)fn; }
-void xbox_InputSetPadFilter(xbox_InputPadHook fn) { (void)fn; }
-void xbox_InputSetPadFinal(xbox_InputPadHook fn) { (void)fn; }
-void xbox_InputSetBackgroundPads(int on) { (void)on; }
-BOOL xbox_InputHostPadConnected(DWORD slot)
-{
-    return slot < XBOX_MAX_CONTROLLERS && g_pads[slot] ? TRUE : FALSE;
-}
-int  xbox_InputHostPadOfPort(DWORD dwPort)
-{
-    return dwPort < XBOX_MAX_CONTROLLERS && g_pads[dwPort] ? (int)dwPort : -1;
-}
-/* No gyro outside Windows yet. */
-int  xbox_InputGyroTake(DWORD dwPort, float *yaw, float *pitch)
-{
-    (void)dwPort;
-    *yaw = *pitch = 0.0f;
-    return 0;
-}
-int  xbox_InputGyroRate(DWORD dwPort, float *yaw, float *pitch)
-{
-    (void)dwPort;
-    *yaw = *pitch = 0.0f;
-    return 0;
-}
-void xbox_InputGyroCalibrate(DWORD dwPort) { (void)dwPort; }
-void xbox_InputGyroSetAuto(int on) { (void)on; }
-int  xbox_InputHostPadName(DWORD slot, char *out, int size)
-{
-    const char *n = slot < XBOX_MAX_CONTROLLERS && g_pads[slot]
-                  ? SDL_GetGamepadName(g_pads[slot]) : NULL;
-    if (size <= 0)
-        return 0;
-    snprintf(out, (size_t)size, "%s", n ? n : "");
-    return out[0] != '\0';
-}
-
-DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
-{
-    if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
-        return ERROR_DEVICE_NOT_CONNECTED;
-
-    SDL_Gamepad *c = g_pads[dwPort];
-    if (!c || !SDL_GamepadConnected(c)) {
-        g_controller_connected[dwPort] = FALSE;
-        return ERROR_DEVICE_NOT_CONNECTED;
-    }
-
-    SDL_UpdateGamepads();
-    g_controller_connected[dwPort] = TRUE;
-
-    memset(pState, 0, sizeof(XBOX_INPUT_STATE));
-    pState->dwPacketNumber = ++g_packet[dwPort];
-
-    WORD btn = 0;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_DPAD_UP))    btn |= XBOX_GAMEPAD_DPAD_UP;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_DPAD_DOWN))  btn |= XBOX_GAMEPAD_DPAD_DOWN;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_DPAD_LEFT))  btn |= XBOX_GAMEPAD_DPAD_LEFT;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) btn |= XBOX_GAMEPAD_DPAD_RIGHT;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_START))      btn |= XBOX_GAMEPAD_START;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_BACK))       btn |= XBOX_GAMEPAD_BACK;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_LEFT_STICK))  btn |= XBOX_GAMEPAD_LEFT_THUMB;
-    if (SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) btn |= XBOX_GAMEPAD_RIGHT_THUMB;
-    pState->Gamepad.wButtons = btn;
-
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] =
-        SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_SOUTH) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] =
-        SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_EAST) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] =
-        SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_WEST) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
-        SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_NORTH) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
-        SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
-        SDL_GetGamepadButton(c, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ? 255 : 0;
-
-    /* SDL trigger axes are 0..32767 -> Xbox analog button 0..255 */
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] =
-        (BYTE)(SDL_GetGamepadAxis(c, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >> 7);
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] =
-        (BYTE)(SDL_GetGamepadAxis(c, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >> 7);
-
-    /* SDL Y axis points down; the Xbox Y axis points up -- invert.
-     * Use (-1 - v) so v = -32768 does not overflow SHORT. */
-    pState->Gamepad.sThumbLX = SDL_GetGamepadAxis(c, SDL_GAMEPAD_AXIS_LEFTX);
-    pState->Gamepad.sThumbLY =
-        (SHORT)(-1 - SDL_GetGamepadAxis(c, SDL_GAMEPAD_AXIS_LEFTY));
-    pState->Gamepad.sThumbRX = SDL_GetGamepadAxis(c, SDL_GAMEPAD_AXIS_RIGHTX);
-    pState->Gamepad.sThumbRY =
-        (SHORT)(-1 - SDL_GetGamepadAxis(c, SDL_GAMEPAD_AXIS_RIGHTY));
-
-    return ERROR_SUCCESS;
-}
-
-DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
-{
-    if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
-        return ERROR_DEVICE_NOT_CONNECTED;
-
-    SDL_Gamepad *c = g_pads[dwPort];
-    if (!c) return ERROR_DEVICE_NOT_CONNECTED;
-
-    /* SDL rumble needs a duration; refresh for ~1s on each call (the game
-     * polls vibration continuously). */
-    SDL_RumbleGamepad(c, pVibration->wLeftMotorSpeed,
-                             pVibration->wRightMotorSpeed, 1000);
-    return ERROR_SUCCESS;
-}
-
-void xbox_InputStopRumble(void)
-{
-    for (int i = 0; i < XBOX_MAX_CONTROLLERS; i++)
-        if (g_pads[i])
-            SDL_RumbleGamepad(g_pads[i], 0, 0, 0);
-}
-
-/* Not built on this path yet (the Windows path above has them). */
-void xbox_SetRumbleStrength(int port, int percent)
-{
-    (void)port; (void)percent;
-}
-void xbox_SetStickDeadZone(int port, float title_left, float title_right,
-                           float wanted)
-{
-    (void)port; (void)title_left; (void)title_right; (void)wanted;
-}
-
-BOOL xbox_InputIsConnected(DWORD dwPort)
-{
-    if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
-    return g_controller_connected[dwPort];
-}
-
+#else
+/* Every host pad is SDL's: a plain gamepad, as Windows says of SDL's. */
 DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
 {
     (void)dwFlags;
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (!g_pads[dwPort])
+    if (slot_of_port(dwPort) == NO_SLOT)
         return ERROR_DEVICE_NOT_CONNECTED;
-
     memset(pCaps, 0, sizeof(XBOX_INPUT_CAPABILITIES));
-    pCaps->Type    = 1;   /* XINPUT_DEVTYPE_GAMEPAD */
-    pCaps->SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
-    pCaps->Flags   = 0;
+    pCaps->Type = XINPUT_DEVTYPE_GAMEPAD;
+    pCaps->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
     return ERROR_SUCCESS;
 }
-
-/* The host-pad layer (slots, the F3 Slots tab, pad feed) is Windows-only so
- * far; the shared SDL3 version is piece N3.7. */
-DWORD xbox_InputHostPadRead(DWORD slot, XINPUT_STATE *st)
-{
-    (void)slot;
-    if (st) memset(st, 0, sizeof *st);
-    return ERROR_DEVICE_NOT_CONNECTED;
-}
-
-#endif /* _WIN32 */
+#endif

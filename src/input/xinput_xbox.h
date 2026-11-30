@@ -226,13 +226,11 @@ void xbox_InputSetPadFinal(xbox_InputPadHook fn);
 
 /** The lowest-numbered connected host pad, or -1. */
 int  xbox_InputFirstHostPad(void);
-#if defined(_WIN32)
 /** A connected host pad's state in XInput's shape (a PlayStation pad laid
  *  out as an Xbox pad), for a host's own menus; never slow on an empty
  *  slot. */
 struct _XINPUT_STATE;
 DWORD xbox_InputHostPadRead(DWORD slot, struct _XINPUT_STATE *st);
-#endif
 
 #ifdef __cplusplus
 }
