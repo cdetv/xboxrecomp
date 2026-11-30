@@ -15,11 +15,16 @@
  * platform's MMIO hook is active, so define it before the #if guard. */
 MCPXAPUState *g_apu_state = NULL;
 
-/* The MMIO hook is a Win32-VEH x86-64 instruction decoder. On Linux the
- * equivalent goes through sigaction + ucontext_t (Stage 2 / main.c). For
- * now the whole body is Windows-only so apu_emu links on Debian. */
+/* The MMIO hook is a Win32-VEH x86-64 instruction decoder. On Linux
+ * platform/veh_posix.c runs the same vectored handlers from SIGSEGV with a
+ * CONTEXT of the same field names (xbox_winnt.h), so it runs there too;
+ * elsewhere the body stays out so apu_emu links. */
+#if defined(_WIN32) || defined(__linux__)
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include "win32_compat.h"
+#endif
 
 /* APU MMIO base in Xbox VA space */
 #define APU_MMIO_BASE  0xFE800000u
@@ -284,4 +289,4 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
     return ok;
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 || __linux__ */
