@@ -2503,6 +2503,46 @@ BOOL FileTimeToSystemTime(const FILETIME *ft, LPSYSTEMTIME st)
     return TRUE;
 }
 
+/* UTC -> local time, with the zone's offset at that moment (localtime_r). */
+BOOL FileTimeToLocalFileTime(const FILETIME *ft, LPFILETIME lt)
+{
+    ULONGLONG ticks = ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    long long off;
+    time_t t;
+    struct tm tm;
+    if (ticks < FILETIME_EPOCH_DIFF) { *lt = *ft; return TRUE; }
+    t = (time_t)((ticks - FILETIME_EPOCH_DIFF) / 10000000ULL);
+    off = localtime_r(&t, &tm) ? (long long)tm.tm_gmtoff : 0;
+    ticks = (ULONGLONG)((long long)ticks + off * 10000000LL);
+    lt->dwLowDateTime  = (DWORD)(ticks & 0xFFFFFFFFULL);
+    lt->dwHighDateTime = (DWORD)(ticks >> 32);
+    return TRUE;
+}
+
+/* A relative path against the current folder; '\' -> '/'; no links resolved
+ * and no file needed, as on Windows. Returns the length, or the size needed
+ * (with the 0) when it doesn't fit, 0 on failure. */
+DWORD GetFullPathNameA(LPCSTR name, DWORD size, LPSTR buf, LPSTR *file_part)
+{
+    char full[4096], cwd[4096];
+    size_t n;
+    if (!name || !name[0]) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+    if (name[0] == '/' || name[0] == '\\')
+        snprintf(full, sizeof full, "%s", name);
+    else if (getcwd(cwd, sizeof cwd))
+        snprintf(full, sizeof full, "%s/%s", cwd, name);
+    else { SetLastError(ERROR_GEN_FAILURE); return 0; }
+    xbox_path_normalize(full);
+    n = strlen(full);
+    if (n + 1 > size) return (DWORD)(n + 1);
+    memcpy(buf, full, n + 1);
+    if (file_part) {
+        char *slash = strrchr(buf, '/');
+        *file_part = slash && slash[1] ? slash + 1 : NULL;
+    }
+    return (DWORD)n;
+}
+
 /* ===================================================================== */
 /* Exception handling (compile-shim -- SEH not yet emulated on Linux)     */
 /* ===================================================================== */
