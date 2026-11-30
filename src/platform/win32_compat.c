@@ -1001,6 +1001,47 @@ DWORD SleepEx(DWORD ms, BOOL alertable)
     return 0;
 }
 
+#if defined(__linux__)
+/* WaitOnAddress / WakeByAddress* on a futex: the executor's hand-offs
+ * (xbox_memory_layout.c) wait on 32-bit generation counters. Like Windows:
+ * returns at once when the value already differs, may wake spuriously, FALSE
+ * on timeout. Other sizes fall back to one short sleep. */
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
+
+BOOL WaitOnAddress(volatile VOID *addr, PVOID cmp, SIZE_T size, DWORD ms)
+{
+    struct timespec ts, *tp = NULL;
+    uint32_t expect;
+    if (size != 4) {
+        if (memcmp((const void *)addr, cmp, size) == 0)
+            Sleep(ms ? 1 : 0);
+        return TRUE;
+    }
+    memcpy(&expect, cmp, 4);
+    if (ms != INFINITE) {
+        ts.tv_sec  = ms / 1000;
+        ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+        tp = &ts;
+    }
+    if (syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expect, tp, NULL, 0) == -1
+            && errno == ETIMEDOUT)
+        return FALSE;
+    return TRUE;
+}
+
+VOID WakeByAddressSingle(PVOID addr)
+{
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+VOID WakeByAddressAll(PVOID addr)
+{
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+#endif
+
 /* ===================================================================== */
 /* Timer queues (one helper thread per timer)                            */
 /* ===================================================================== */

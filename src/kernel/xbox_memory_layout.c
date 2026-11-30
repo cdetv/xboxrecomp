@@ -795,6 +795,11 @@ static volatile LONG s_fence_gen;
 #ifdef _WIN32
 #pragma comment(lib, "synchronization.lib")   /* WaitOnAddress */
 #endif
+/* WaitOnAddress / WakeByAddress*: Windows' own, on Linux a futex
+ * (platform/win32_compat.c). Elsewhere the waits below fall back to sleeps. */
+#if defined(_WIN32) || defined(__linux__)
+#define XBOX_HAVE_WAIT_ON_ADDRESS 1
+#endif
 
 uint32_t xbox_Nv2aFenceGeneration(void)
 {
@@ -803,7 +808,7 @@ uint32_t xbox_Nv2aFenceGeneration(void)
 
 void xbox_Nv2aWaitFence(uint32_t seen, DWORD ms)
 {
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
     WaitOnAddress((volatile VOID *)&s_fence_gen, &seen, sizeof seen, ms);
 #else
     if ((uint32_t)s_fence_gen == seen)
@@ -854,7 +859,7 @@ static void fence_mirrors_tick(void)
     }
     if (moved) {
         InterlockedIncrement(&s_fence_gen);
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
         WakeByAddressAll((PVOID)&s_fence_gen);
 #endif
     }
@@ -1008,7 +1013,7 @@ static int nv2a_handshake_pass(volatile uint32_t *regs, int intr_regs)
     }
     if (cleared) {
         InterlockedIncrement(&s_ack_gen);
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
         WakeByAddressAll((PVOID)&s_ack_gen);
 #endif
     }
@@ -1260,7 +1265,7 @@ static int exec_sleep_on(void)
 void xbox_Nv2aRing(void)
 {
     InterlockedIncrement(&s_exec_bell);
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
     WakeByAddressSingle((PVOID)&s_exec_bell);
 #endif
 }
@@ -1300,7 +1305,7 @@ void xbox_Nv2aWaitHandshake(volatile uint32_t *reg, uint32_t mask,
         if (!(*reg & mask))
             return;
         xbox_Nv2aRing();
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
         WaitOnAddress((volatile VOID *)&s_ack_gen, &gen, sizeof gen, 2);
 #else
         Sleep(0);
@@ -1337,7 +1342,7 @@ static void exec_pause(volatile uint32_t *regs, LONG bell)
         SwitchToThread();
         return;
     }
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
     WaitOnAddress((volatile VOID *)&s_exec_bell, &bell, sizeof bell, 1);
 #else
     Sleep(1);
@@ -1407,7 +1412,7 @@ static void exec_pass_end(volatile uint32_t *regs, LONG bell, int worked)
     }
     kick_since = 0;
     s_exec_stat.sleeps++;
-#ifdef _WIN32
+#ifdef XBOX_HAVE_WAIT_ON_ADDRESS
     WaitOnAddress((volatile VOID *)&s_exec_bell, &bell, sizeof bell, 1);
 #else
     Sleep(1);

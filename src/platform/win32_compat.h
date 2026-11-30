@@ -193,6 +193,12 @@ DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);
 /* ---- Sleep ------------------------------------------------------------ */
 VOID  Sleep(DWORD ms);
 DWORD SleepEx(DWORD ms, BOOL alertable);
+#if defined(__linux__)
+/* futex-backed (win32_compat.c); 4-byte values wait properly, others sleep once */
+BOOL  WaitOnAddress(volatile VOID *addr, PVOID cmp, SIZE_T size, DWORD ms);
+VOID  WakeByAddressSingle(PVOID addr);
+VOID  WakeByAddressAll(PVOID addr);
+#endif
 
 /* ---- Timer queues ----------------------------------------------------- */
 HANDLE CreateTimerQueue(void);
