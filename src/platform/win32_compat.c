@@ -777,6 +777,7 @@ static void *thread_trampoline(void *arg)
     w32_object *o = (w32_object *)arg;
     t_self_obj = o;
     t_tid      = o->tid;
+    xbox_veh_thread_init();
 
 #if defined(__linux__)
     /* A new thread gets the process's mask, as on Win32, not its creator's
@@ -2167,8 +2168,7 @@ VOID RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args)
     /* TODO: on Windows this does not return; SEH dispatch unimplemented. */
 }
 
-PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler)
-{ (void)First; (void)Handler; return NULL; }   /* TODO: wire to sigaction */
-ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 1; }
+/* AddVectoredExceptionHandler / RemoveVectoredExceptionHandler /
+ * SetUnhandledExceptionFilter: platform/veh_posix.c. */
 
 #endif /* !_WIN32 */

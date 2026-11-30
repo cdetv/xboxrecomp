@@ -153,32 +153,24 @@ typedef void             **PHANDLE, **LPHANDLE;
 typedef void              *HMODULE, *HINSTANCE, *HKEY, *HLOCAL, *HGLOBAL;
 typedef void              *HWND, *HDC, *HBITMAP, *HICON, *HMENU, *HCURSOR;
 
-/* PCONTEXT: Windows VEH register state. On Linux the equivalent is
- * ucontext_t*; we leave it opaque here since Linux callers don't use it. */
- 
+/* PCONTEXT: the host's x86-64 register state as a vectored exception handler
+ * sees it. On Linux, platform/veh_posix.c fills it from the signal's
+ * ucontext_t and writes it back on EXCEPTION_CONTINUE_EXECUTION, so handlers
+ * written for Windows (the register-trap hooks, mmio_decode.h) read and change
+ * Rip / EFlags / Rax..R15 unchanged. Same field names as Windows' CONTEXT, not
+ * its layout: nothing here depends on the layout. Dr* are carried for source
+ * compatibility only (no hardware breakpoints on POSIX). */
 #ifdef __linux__
-/* On gcc these data structures are necessary  even if anyone is going to be used*/
-typedef union Register{
-	uint32_t X; // all register
-	uint8_t SR[4]; // Subregister
-} REG; 
-
-typedef uint32_t  IREG;
-
-typedef struct ProcessorCONTEXT{
-	// General
-	REG EAX;
-	REG EBX;
-	REG ECX;
-	REG EDX;
-	IREG ESI;
-	IREG EDI;
-	IREG ESP;
-	IREG EBP;
-	//  Instruction Pointer Flags
-	IREG EIP;
-	IREG EFlags;
-} *PCONTEXT;
+typedef uint64_t DWORD64, *PDWORD64;
+typedef struct _CONTEXT {
+    uint32_t ContextFlags;
+    uint32_t MxCsr;
+    uint32_t EFlags;
+    uint64_t Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    uint64_t Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi;
+    uint64_t R8, R9, R10, R11, R12, R13, R14, R15;
+    uint64_t Rip;
+} CONTEXT, *PCONTEXT;
 #else
 typedef void              *PCONTEXT;
 #endif

@@ -464,12 +464,11 @@ VOID RtlUnwind(PVOID TargetFrame, PVOID TargetIp,
                PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue);
 VOID RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args);
 
-/* Win32 VEH: opaque PEXCEPTION_POINTERS + AddVectoredExceptionHandler stub.
- * On Linux the equivalent goes through sigaction(SIGSEGV/SIGFPE) +
- * ucontext_t; for now we accept the registration and never fire. 
- * 
- * Note: GCC needs correct struct. This is from nxdk
- * */
+/* Win32 VEH on POSIX (platform/veh_posix.c): on Linux x86-64 the handlers run
+ * from sigaction(SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP) with a real CONTEXT
+ * (xbox_winnt.h) that is written back on EXCEPTION_CONTINUE_EXECUTION; the
+ * trap flag in EFlags single-steps (EXCEPTION_SINGLE_STEP). Elsewhere the
+ * registration is accepted and never fires. */
 #ifdef __linux__
 typedef struct _EXCEPTION_POINTERS
 {
@@ -502,6 +501,23 @@ ULONG RemoveVectoredExceptionHandler(PVOID Handle);
 #ifndef EXCEPTION_SINGLE_STEP
   #define EXCEPTION_SINGLE_STEP 0x80000004u
 #endif
+#ifndef EXCEPTION_BREAKPOINT
+  #define EXCEPTION_BREAKPOINT 0x80000003u
+#endif
+#ifndef EXCEPTION_INT_OVERFLOW
+  #define EXCEPTION_INT_OVERFLOW 0xC0000095u
+#endif
+#ifndef EXCEPTION_IN_PAGE_ERROR
+  #define EXCEPTION_IN_PAGE_ERROR 0xC0000006u
+#endif
+
+/* The last handler before the default crash: EXCEPTION_CONTINUE_EXECUTION
+ * resumes, anything else ends the process with the signal's own default action. */
+typedef LONG (*LPTOP_LEVEL_EXCEPTION_FILTER)(PEXCEPTION_POINTERS info);
+LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter);
+/* Give the calling thread its own signal stack, so a handler can still run when
+ * the thread's stack overflowed. CreateThread's threads get one by themselves. */
+void xbox_veh_thread_init(void);
 
 /* ---- Memory query ----------------------------------------------------- */
 typedef struct _MEMORY_BASIC_INFORMATION {

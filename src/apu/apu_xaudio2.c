@@ -596,6 +596,7 @@ int  xa2_get_buffer_size(void)                        { return 0; }
 void xa2_set_max_buffers(int n)                       { (void)n; }
 int  xa2_max_buffers(void)                            { return 0; }
 int  xa2_queued_buffers(void)                         { return -1; }
+int  xa2_queue_probe(unsigned long long *p)           { if (p) *p = 0; return -1; }
 void xa2_set_paused(int on)                           { (void)on; }
 
 #endif /* _WIN32 */

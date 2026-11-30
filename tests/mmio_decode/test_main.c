@@ -15,7 +15,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include "win32_compat.h"   /* CONTEXT from xbox_winnt.h (platform/veh_posix.c fills it) */
+#endif
 
 #include "mmio_decode.h"
 
@@ -181,9 +185,120 @@ int main(void)
     { const uint8_t c3[] = { 0x89, 0x0C, 0x18 };
       CHECK("SIB handled", run(c3, sizeof c3, &ctx)); }
 
+    /* ---- forms clang / gcc emit (native Linux build), and fixes ---- */
+    /* cmp dword [rax], 5 -- 83 38 05: equal */
+    { const uint8_t c[] = { 0x83, 0x38, 0x05 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 5;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.EFlags = 0;
+      CHECK("cmp m,imm8 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("cmp m,imm8 length", ctx.Rip - (DWORD64)(uintptr_t)c, 3);
+      CHECK("cmp m,imm8 equal -> ZF", (ctx.EFlags & 0x40) != 0);
+      CHECK("cmp does not write", dev.writes == 0); }
+    /* signed compare: cmp dword [rax], 1 with 0x80000000 -> OF set, SF clear (jl taken) */
+    { const uint8_t c[] = { 0x83, 0x38, 0x01 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x80000000u;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.EFlags = 0;
+      mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
+      CHECK("cmp overflow -> OF", (ctx.EFlags & 0x800) != 0);
+      CHECK("cmp overflow -> SF clear", (ctx.EFlags & 0x80) == 0); }
+    /* and dword [rax], 0xFF -- 81 20 FF 00 00 00 */
+    { const uint8_t c[] = { 0x81, 0x20, 0xFF, 0x00, 0x00, 0x00 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x1234;
+      ctx.Rip = (DWORD64)(uintptr_t)c;
+      CHECK("and m,imm32 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("and m,imm32 length", ctx.Rip - (DWORD64)(uintptr_t)c, 6);
+      CHECK_U64("and m,imm32 value", dev.val, 0x34); }
+    /* or byte [rax], 4 -- 80 08 04 */
+    { const uint8_t c[] = { 0x80, 0x08, 0x04 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x01;
+      ctx.Rip = (DWORD64)(uintptr_t)c;
+      CHECK("or m8,imm8 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("or m8,imm8 value", dev.val, 0x05);
+      CHECK_U64("or m8,imm8 size", dev.size, 1); }
+    /* add dword [rax], -1 -- 83 00 FF */
+    { const uint8_t c[] = { 0x83, 0x00, 0xFF };
+      memset(&dev, 0, sizeof dev); dev.next_read = 10;
+      ctx.Rip = (DWORD64)(uintptr_t)c;
+      mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
+      CHECK_U64("add m,imm8 sign-extends", dev.val, 9); }
+    /* test byte [rax], 1 -- F6 00 01 (bit clear -> ZF) */
+    { const uint8_t c[] = { 0xF6, 0x00, 0x01 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x02;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.EFlags = 0;
+      CHECK("test m8,imm8 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("test m8,imm8 length", ctx.Rip - (DWORD64)(uintptr_t)c, 3);
+      CHECK("test m8,imm8 -> ZF", (ctx.EFlags & 0x40) != 0); }
+    /* test dword [rax], 0x100 -- F7 00 imm32; 66 F7 00 imm16 */
+    { const uint8_t c[] = { 0xF7, 0x00, 0x00, 0x01, 0x00, 0x00 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x100;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.EFlags = 0;
+      CHECK("test m,imm32 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("test m,imm32 length", ctx.Rip - (DWORD64)(uintptr_t)c, 6);
+      CHECK("test m,imm32 -> ZF clear", (ctx.EFlags & 0x40) == 0); }
+    { const uint8_t c[] = { 0x66, 0xF7, 0x00, 0x01, 0x00 };
+      memset(&dev, 0, sizeof dev);
+      ctx.Rip = (DWORD64)(uintptr_t)c;
+      CHECK("test m16,imm16 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("test m16,imm16 length", ctx.Rip - (DWORD64)(uintptr_t)c, 5); }
+    /* cmp ecx, [rax] -- 3B 08: ecx - m */
+    { const uint8_t c[] = { 0x3B, 0x08 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 7;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rcx = 3; ctx.EFlags = 0;
+      CHECK("cmp r,m handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK("cmp r,m 3-7 -> CF", (ctx.EFlags & 0x01) != 0);
+      CHECK_U64("cmp r,m leaves ecx", ctx.Rcx, 3); }
+    /* add ecx, [rax] -- 03 08: 32-bit result clears the high half */
+    { const uint8_t c[] = { 0x03, 0x08 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 2;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rcx = 0xFFFFFFFF00000005ULL;
+      CHECK("add r,m handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("add r,m value", ctx.Rcx, 7); }
+    /* movsx eax, byte [rax] -- 0F BE 00; movsx rax, word [rax] -- 48 0F BF 00 */
+    { const uint8_t c[] = { 0x0F, 0xBE, 0x00 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x80;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rax = ~0ULL;
+      CHECK("movsx r32,m8 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("movsx r32,m8 value", ctx.Rax, 0xFFFFFF80ULL); }
+    { const uint8_t c[] = { 0x48, 0x0F, 0xBF, 0x00 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0x8000;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rax = 0;
+      CHECK("movsx r64,m16 handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("movsx r64,m16 value", ctx.Rax, 0xFFFFFFFFFFFF8000ULL); }
+    /* mov ah, [rax] -- 8A 20 (no REX: AH); 40 8A 20 (REX: SPL) */
+    { const uint8_t c[] = { 0x8A, 0x20 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0xAB;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rax = 0x1111; ctx.Rsp = 0x2222;
+      CHECK("mov ah,m handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("mov ah,m -> AH", ctx.Rax, 0xAB11);
+      CHECK_U64("mov ah,m leaves rsp", ctx.Rsp, 0x2222); }
+    { const uint8_t c[] = { 0x40, 0x8A, 0x20 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0xAB;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rax = 0x1111; ctx.Rsp = 0x2222;
+      mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
+      CHECK_U64("REX mov spl,m -> SPL", ctx.Rsp, 0x22AB); }
+    /* mov eax, [moffs64] -- A1 + 8-byte address */
+    { const uint8_t c[] = { 0xA1, 0, 0, 0x80, 0xFE, 0, 0, 0, 0 };
+      memset(&dev, 0, sizeof dev); dev.next_read = 0xCAFEF00D;
+      ctx.Rip = (DWORD64)(uintptr_t)c; ctx.Rax = ~0ULL;
+      CHECK("mov eax,moffs handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
+      CHECK_U64("mov eax,moffs length", ctx.Rip - (DWORD64)(uintptr_t)c, 9);
+      CHECK_U64("mov eax,moffs value", ctx.Rax, 0xCAFEF00DULL); }
+    /* mov word [rax], 0x1234 -- 66 C7 00 34 12 (imm16, not imm32) */
+    { const uint8_t c[] = { 0x66, 0xC7, 0x00, 0x34, 0x12 };
+      CHECK("mov m16,imm16 handled", run(c, sizeof c, &ctx));
+      CHECK_U64("mov m16,imm16 value", dev.val, 0x1234);
+      CHECK_U64("mov m16,imm16 size", dev.size, 2); }
+    /* mov qword [rax], -1 -- 48 C7 00 FF FF FF FF (sign-extended) */
+    { const uint8_t c[] = { 0x48, 0xC7, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+      CHECK("mov m64,imm32 handled", run(c, sizeof c, &ctx));
+      CHECK_U64("mov m64,imm32 sign-extends", dev.val, ~0ULL); }
+    /* mov eax, [rcx*4 + disp32] -- 8B 04 8D disp32 (SIB without base) */
+    { const uint8_t c[] = { 0x8B, 0x04, 0x8D, 0x00, 0x00, 0x80, 0xFE };
+      CHECK("SIB no-base disp32 handled", run(c, sizeof c, &ctx)); }
+
     /* And the one that must fail. An unknown opcode reported as handled steps
      * over an instruction nobody decoded. */
-    { const uint8_t c[] = { 0xF7, 0x00, 0x01, 0x00, 0x00, 0x00 };  /* test imm32 */
+    { const uint8_t c[] = { 0xF7, 0x18 };  /* neg dword [rax] */
       memset(&dev, 0, sizeof dev);
       ctx.Rip = (DWORD64)(uintptr_t)c;
       CHECK("unknown opcode refused",
