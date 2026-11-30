@@ -1217,35 +1217,4 @@ void xbox_FramebufferWindowStart(void)
         InterlockedExchange(&s_fb_running, 0);
 }
 
-#else
-#include <stddef.h>
-void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowStart(void) {}
-int xbox_FramebufferKeyDown(int vk) { (void)vk; return 0; }
-int xbox_FramebufferInFront(void) { return 1; }
-void xbox_FramebufferWindowSetTitle(const uint16_t *n, int m) { (void)n; (void)m; }
-void xbox_FramebufferWindowSetAppTitle(const wchar_t *t, int s) { (void)t; (void)s; }
-void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
-void *xbox_FramebufferWindowHandle(void) { return NULL; }
-void *xbox_FramebufferWindowGpuView(unsigned w, unsigned h) { (void)w; (void)h; return NULL; }
-void xbox_FramebufferWindowGpuOwned(int on) { (void)on; }
-int xbox_RenderRes(unsigned *w, unsigned *h) { (void)w; (void)h; return 0; }
-int xbox_SetRenderRes(unsigned w, unsigned h) { (void)w; (void)h; return 0; }
-void xbox_FramebufferWindowShapeChanged(unsigned w, unsigned h) { (void)w; (void)h; }
-int xbox_DisplayShape(unsigned *w, unsigned *h) { *w = 4; *h = 3; return 0; }
-void xbox_FramebufferWindowSetFullscreen(int on) { (void)on; }
-int xbox_FramebufferWindowIsFullscreen(void) { return 0; }
-int xbox_FramebufferWindowPlacement(int *x, int *y, int *w, int *h, int *m)
-{
-    (void)x; (void)y; (void)w; (void)h; (void)m;
-    return 0;
-}
-void xbox_FramebufferWindowSetDisplayMode(int mode) { (void)mode; }
-int xbox_FramebufferWindowExclusive(void) { return 0; }
-void xbox_FramebufferWindowOnFrame(int on) { (void)on; }
-void xbox_FramebufferWindowReplace(void) { }
-int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h)
-{ (void)x; (void)y; (void)w; (void)h; return 0; }
-void xbox_SetWindowMessageHook(void *hook) { (void)hook; }
-#endif
+#endif /* _WIN32; elsewhere the window is SDL3's: fb_present_sdl3.c */

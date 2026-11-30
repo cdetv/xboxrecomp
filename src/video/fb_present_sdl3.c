@@ -1,0 +1,1409 @@
+/**
+ * Show the guest framebuffer in a window: the SDL3 half of fb_present.c, for
+ * native Linux (r5-linux-n3-plan.md 2.4, piece N3.6).
+ *
+ * The same functions as fb_present.c's Win32 window, with the same rules: a
+ * window thread of its own (xbox_FramebufferWindowStart; off unless
+ * RECOMP_FB_WINDOW is set), the finished frame copied at each flip and shown
+ * until the next, the keys that are held remembered for
+ * xbox_FramebufferKeyDown and passed to the keyboard-and-mouse pad, F11 or
+ * Alt+Enter for full screen, F9 to trace a frame, and closing the window
+ * quits.
+ *
+ * Threads. SDL wants every video call and the event pump on one thread, and
+ * the thread that starts SDL's video becomes that thread (SDL_IsMainThread in
+ * SDL 3.4: the video thread, once there is one). That is the window thread
+ * here, as on Windows; nothing else calls SDL's video. Another thread leaves
+ * a request in an atomic and wakes the window with an SDL user event
+ * (SDL_PushEvent may be called from any thread), the way the Win32 window
+ * posts itself WM_APP messages.
+ *
+ * Messages. A host overlay (src/overlay.cpp) reads Win32 window messages
+ * through xbox_SetWindowMessageHook. SDL's events are turned into the same
+ * messages -- WM_KEYDOWN with Windows virtual-key codes, WM_CHAR, the mouse
+ * messages, WM_SIZE, WM_SETFOCUS / WM_KILLFOCUS, WM_CLOSE -- so that code can
+ * stay as it is when it comes to Linux. As on Windows, a message the hook
+ * handles goes no further.
+ *
+ * The picture: an SDL renderer and a streaming texture, drawn at the
+ * picture's shape on black (xbox_FitAspect). A GPU back end presenting into
+ * the window itself (DXVK-native, N3.9) comes later.
+ *
+ * What differs from Windows, on purpose:
+ *  - "fullscreen" (exclusive) is borderless: Wayland has no exclusive mode,
+ *    and an X11 mode change is not worth its trouble (r-linux-proton.md R3);
+ *  - RECOMP_WINDOW_RECT places the window on X11; Wayland lets a program
+ *    choose only its size. Its numbers are the client area in screen
+ *    coordinates (Windows: the frame, in workspace coordinates);
+ *  - mouse look is SDL's relative mouse mode (hidden, held in the window,
+ *    unaccelerated) instead of raw input and ClipCursor;
+ *  - the click that brings the window back is told by time (a button within
+ *    50 ms of the focus, by the events' own timestamps): X11 and Wayland
+ *    have no WM_MOUSEACTIVATE. SDL would drop that click itself (10 ms);
+ *    SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH lets it through, so the hook sees it
+ *    and a window takes the mouse with it, as on Windows;
+ *  - wheel messages carry client coordinates (Wayland has no screen ones);
+ *  - letters take the keyboard layout's key code, as Windows' VK_A..VK_Z do;
+ *    every other key its position on a US keyboard;
+ *  - RECOMP_KEY_TRACE also lists the messages made for the hook ([WINMSG]).
+ */
+#if !defined(_WIN32)
+
+#include <SDL3/SDL.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <wchar.h>
+
+extern ptrdiff_t xbox_GetMemoryOffset(void);
+extern void xbox_FitAspect(int cw, int ch, int w, int h, int *x, int *y,
+                           int *fw, int *fh);
+
+extern int  xbox_KbmConfigured(void);
+extern int  xbox_KbmWantsMouse(void);
+extern void xbox_KbmSetWake(void (*wake)(void));
+extern void xbox_KbmKey(unsigned input, int down);
+extern void xbox_KbmWheel(int notches);
+extern void xbox_KbmMouseMove(long dx, long dy);
+extern void xbox_KbmReleaseAll(void);
+extern void xbox_InputStopRumble(void);
+extern volatile long g_pb_ftrace_key;      /* F9: nv2a_pb_exec.c */
+
+/* The Win32 messages and key codes the hook and the pad expect. */
+enum {
+    FB_WM_SIZE        = 0x0005,
+    FB_WM_SETFOCUS    = 0x0007,
+    FB_WM_KILLFOCUS   = 0x0008,
+    FB_WM_CLOSE       = 0x0010,
+    FB_WM_KEYDOWN     = 0x0100,
+    FB_WM_KEYUP       = 0x0101,
+    FB_WM_CHAR        = 0x0102,
+    FB_WM_SYSKEYDOWN  = 0x0104,
+    FB_WM_SYSKEYUP    = 0x0105,
+    FB_WM_MOUSEMOVE   = 0x0200,
+    FB_WM_LBUTTONDOWN = 0x0201,
+    FB_WM_LBUTTONUP   = 0x0202,
+    FB_WM_RBUTTONDOWN = 0x0204,
+    FB_WM_RBUTTONUP   = 0x0205,
+    FB_WM_MBUTTONDOWN = 0x0207,
+    FB_WM_MBUTTONUP   = 0x0208,
+    FB_WM_MOUSEWHEEL  = 0x020A,
+    FB_WM_XBUTTONDOWN = 0x020B,
+    FB_WM_XBUTTONUP   = 0x020C
+};
+enum {
+    FB_VK_LBUTTON = 0x01, FB_VK_RBUTTON = 0x02, FB_VK_MBUTTON = 0x04,
+    FB_VK_XBUTTON1 = 0x05, FB_VK_XBUTTON2 = 0x06,
+    FB_VK_RETURN = 0x0D, FB_VK_MENU = 0x12,
+    FB_VK_F9 = 0x78, FB_VK_F10 = 0x79, FB_VK_F11 = 0x7A
+};
+enum {                                      /* mouse messages' wParam */
+    FB_MK_LBUTTON = 0x01, FB_MK_RBUTTON = 0x02, FB_MK_SHIFT = 0x04,
+    FB_MK_CONTROL = 0x08, FB_MK_MBUTTON = 0x10, FB_MK_XBUTTON1 = 0x20,
+    FB_MK_XBUTTON2 = 0x40
+};
+#define FB_WHEEL_DELTA 120
+
+#define FB_W 640u
+#define FB_H 480u
+
+static atomic_int        s_running;         /* thread started, window up or coming */
+static atomic_int        s_failed;          /* SDL's video could not start: no retries */
+static SDL_Window *_Atomic s_win;           /* published once it is ready */
+static SDL_Renderer     *s_ren;
+static SDL_Texture      *s_tex;
+static Uint32            s_wake_type;       /* the SDL user event that wakes the window */
+static atomic_int        s_wake_pending;
+static int               s_headless;        /* dummy / offscreen video: nothing to focus */
+
+static atomic_uint       s_fb_va, s_fb_pitch;
+static const uint32_t    s_fb_width = FB_W, s_fb_height = FB_H;
+static uint32_t         *s_rgb;             /* what the window shows (and dumps) */
+
+/* A finished frame, taken at the flip and shown until the next one; two
+ * buffers and an index, swapped once the copy is whole (fb_present.c says
+ * why: the window never reads memory the rasteriser is writing). The count
+ * tells the window a new one came. */
+static uint32_t         *s_present[2];
+static atomic_int        s_present_idx = -1;   /* -1 until the first flip */
+static atomic_uint       s_present_seq;
+
+static atomic_int        s_gpu_owned;
+static atomic_int        s_on_frame;
+static int               s_aspect_w = 4, s_aspect_h = 3;
+
+/* Requests from other threads, taken by the window thread. */
+static atomic_int        s_req_fullscreen = -1;
+static atomic_int        s_req_mode = -1;
+static atomic_llong      s_req_shape = -1;     /* w << 32 | h */
+static atomic_int        s_req_kbm;
+
+static void fb_wake(void)
+{
+    SDL_Event e;
+    if (!s_wake_type || atomic_exchange(&s_wake_pending, 1))
+        return;
+    memset(&e, 0, sizeof e);
+    e.type = s_wake_type;
+    if (!SDL_PushEvent(&e))
+        atomic_store(&s_wake_pending, 0);
+}
+
+void *xbox_FramebufferWindowHandle(void)
+{
+    return atomic_load(&s_running) ? (void *)atomic_load(&s_win) : NULL;
+}
+
+/* No child view on Linux: a GPU back end will present into the window
+ * itself (N3.9). */
+void *xbox_FramebufferWindowGpuView(unsigned w, unsigned h)
+{
+    (void)w; (void)h;
+    return NULL;
+}
+
+int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h)
+{
+    (void)x; (void)y; (void)w; (void)h;
+    return 0;
+}
+
+void xbox_FramebufferWindowGpuOwned(int on)
+{
+    atomic_store(&s_gpu_owned, on ? 1 : 0);
+}
+
+void xbox_FramebufferWindowOnFrame(int on)
+{
+    atomic_store(&s_on_frame, on ? 1 : 0);
+}
+
+/* ── Render resolution and display shape (fb_present.c's rules) ────────── */
+
+static atomic_llong s_render_res = -1;    /* -1: environment not read yet */
+static atomic_llong s_native_wh;          /* the primary display in pixels; 0 = not known yet */
+
+static int render_res_ok(unsigned a, unsigned b)
+{
+    return a >= 320 && b >= 240 && a <= 10240 && b <= 7680;
+}
+
+/* RECOMP_RENDER_RES=<W>x<H>, or "native" for the primary display's size.
+ * "native" needs SDL's display list, which the window thread reads when it
+ * starts: asked earlier, the answer is "none" and the environment is read
+ * again at the next call. */
+int xbox_RenderRes(unsigned *w, unsigned *h)
+{
+    long long v = atomic_load(&s_render_res);
+
+    if (v < 0) {
+        const char *e = getenv("RECOMP_RENDER_RES");
+        unsigned a = 0, b = 0;
+        if (e && *e) {
+            if (strcasecmp(e, "native") == 0) {
+                long long n = atomic_load(&s_native_wh);
+                if (!n)
+                    return 0;               /* not known yet: ask again later */
+                a = (unsigned)(n >> 32);
+                b = (unsigned)(n & 0xFFFFFFFF);
+            } else if (sscanf(e, "%ux%u", &a, &b) != 2) {
+                a = b = 0;
+            }
+            if (!render_res_ok(a, b)) {
+                fprintf(stderr, "  [FBWIN] RECOMP_RENDER_RES=%s ignored: want"
+                        " WxH from 320x240 to 10240x7680, or native\n", e);
+                a = b = 0;
+            }
+        }
+        v = (long long)a << 32 | b;
+        {
+            /* A change made before the first read wins over the environment. */
+            long long expect = -1;
+            atomic_compare_exchange_strong(&s_render_res, &expect, v);
+        }
+        v = atomic_load(&s_render_res);
+    }
+    if (v) {
+        *w = (unsigned)(v >> 32);
+        *h = (unsigned)(v & 0xFFFFFFFF);
+    }
+    return v != 0;
+}
+
+int xbox_SetRenderRes(unsigned w, unsigned h)
+{
+    if ((w || h) && !render_res_ok(w, h))
+        return 0;
+    atomic_store(&s_render_res, (long long)w << 32 | h);
+    return 1;
+}
+
+int xbox_DisplayShape(unsigned *w, unsigned *h)
+{
+    const char *e;
+    if (xbox_RenderRes(w, h))
+        return 1;
+    e = getenv("RECOMP_WIDESCREEN");
+    if (e && atoi(e)) {
+        *w = 16;
+        *h = 9;
+        return 1;
+    }
+    *w = 4;
+    *h = 3;
+    return 0;
+}
+
+void xbox_FramebufferWindowShapeChanged(unsigned w, unsigned h)
+{
+    if (atomic_load(&s_running) && atomic_load(&s_win)) {
+        atomic_store(&s_req_shape, (long long)w << 32 | h);
+        fb_wake();
+    }
+}
+
+/* ── Frames ─────────────────────────────────────────────────────────────── */
+
+void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
+{
+    /* RECOMP_FB_VA pins the window to one guest address (fb_present.c). */
+    const char *pin = getenv("RECOMP_FB_VA");
+
+    atomic_store(&s_fb_va, pin ? (uint32_t)strtoul(pin, NULL, 0) : fb_va);
+    if (pitch)
+        atomic_store(&s_fb_pitch, pitch);
+}
+
+/* One row of an Xbox front buffer as 32-bit X8R8G8B8: the pitch says how
+ * wide a row is in bytes, so pitch / width is the pixel size; 16-bit is
+ * R5G6B5. */
+static void fb_row(uint32_t *dst, const uint8_t *row, uint32_t bpp)
+{
+    uint32_t x;
+    if (bpp == 4) {
+        memcpy(dst, row, (size_t)s_fb_width * 4);
+    } else if (bpp == 2) {
+        const uint16_t *p = (const uint16_t *)row;
+        for (x = 0; x < s_fb_width; x++) {
+            uint16_t v = p[x];
+            uint32_t r = (uint32_t)((v >> 11) & 0x1F) * 255u / 31u;
+            uint32_t g = (uint32_t)((v >>  5) & 0x3F) * 255u / 63u;
+            uint32_t b = (uint32_t)( v        & 0x1F) * 255u / 31u;
+            dst[x] = (r << 16) | (g << 8) | b;
+        }
+    } else {
+        memset(dst, 0, (size_t)s_fb_width * 4);
+    }
+}
+
+/* Called by the pushbuffer executor when the title flips. */
+void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+{
+    const uint8_t *src;
+    int next;
+    uint32_t bpp, y;
+
+    if (!atomic_load(&s_running) || !fb_va || !pitch)
+        return;
+    if (getenv("RECOMP_FB_VA"))
+        return;                       /* pinned: leave the old path alone */
+    next = (atomic_load(&s_present_idx) == 0) ? 1 : 0;
+    if (!s_present[next]) {
+        s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+        if (!s_present[next])
+            return;
+    }
+    bpp = pitch / s_fb_width;
+    src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
+    for (y = 0; y < s_fb_height; y++)
+        fb_row(s_present[next] + (size_t)y * s_fb_width,
+               src + (size_t)y * pitch, bpp);
+    /* Published only once it is whole. */
+    atomic_store(&s_present_idx, next);
+    atomic_fetch_add(&s_present_seq, 1);
+    fb_wake();
+}
+
+/* Before the first flip, or pinned: guest memory as it is. */
+static void fb_convert(const uint8_t *src, uint32_t pitch)
+{
+    uint32_t y, bpp = pitch / s_fb_width;
+    for (y = 0; y < s_fb_height; y++)
+        fb_row(s_rgb + (size_t)y * s_fb_width, src + (size_t)y * pitch, bpp);
+}
+
+/* What the window is showing, as a 24-bit BMP (fb_present.c says why). */
+int xbox_FramebufferDumpBmp(const char *path)
+{
+    FILE *f;
+    uint32_t row = ((s_fb_width * 3u) + 3u) & ~3u;
+    uint32_t img = row * s_fb_height, total = 54u + img, y, x;
+    uint32_t width = s_fb_width, height = s_fb_height;
+    uint8_t hdr[54], *line;
+
+    if (!s_rgb || !atomic_load(&s_fb_va))
+        return -1;
+    f = fopen(path, "wb");
+    if (!f)
+        return -1;
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &total, 4);
+    hdr[10] = 54; hdr[14] = 40;
+    memcpy(hdr + 18, &width, 4);
+    memcpy(hdr + 22, &height, 4);
+    hdr[26] = 1; hdr[28] = 24;
+    memcpy(hdr + 34, &img, 4);
+    fwrite(hdr, 1, sizeof(hdr), f);
+
+    line = (uint8_t *)calloc(1, row);
+    for (y = 0; line && y < s_fb_height; y++) {
+        const uint32_t *src = s_rgb + (size_t)(s_fb_height - 1 - y) * s_fb_width;
+        for (x = 0; x < s_fb_width; x++) {
+            line[x * 3 + 0] = (uint8_t)(src[x] & 0xFF);
+            line[x * 3 + 1] = (uint8_t)((src[x] >> 8) & 0xFF);
+            line[x * 3 + 2] = (uint8_t)((src[x] >> 16) & 0xFF);
+        }
+        fwrite(line, 1, row, f);
+    }
+    free(line);
+    fclose(f);
+    fprintf(stderr, "  [FBWIN] wrote %s (%ux%u from 0x%08X)\n",
+            path, s_fb_width, s_fb_height, atomic_load(&s_fb_va));
+    return 0;
+}
+
+/* ── Keys held, title bar ───────────────────────────────────────────────── */
+
+/* Written by the window thread only, read by the input threads a byte at a
+ * time (fb_present.c). */
+static volatile unsigned char s_key_down[256];
+
+int xbox_FramebufferKeyDown(int vk)
+{
+    if ((unsigned)vk > 255)
+        return 0;
+    return s_key_down[vk] != 0;
+}
+
+static pthread_mutex_t s_title_lock = PTHREAD_MUTEX_INITIALIZER;
+static char            s_title[200] = "Xbox Recomp";  /* UTF-8, at most 47 characters */
+static atomic_int      s_title_dirty = 1;
+static atomic_long     s_flips;
+static atomic_long     s_frame_draws;
+static int             s_app_title;          /* the game set its own title */
+static atomic_int      s_title_stats = 1;
+
+/* One code point as UTF-8; the bytes written, 0 when it does not fit. */
+static size_t utf8_put(char *d, size_t room, uint32_t c)
+{
+    if (c >= 0xD800 && c <= 0xDFFF)
+        c = 0xFFFD;
+    if (c < 0x80 && room >= 1) {
+        d[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800 && room >= 2) {
+        d[0] = (char)(0xC0 | (c >> 6));
+        d[1] = (char)(0x80 | (c & 0x3F));
+        return 2;
+    }
+    if (c < 0x10000 && room >= 3) {
+        d[0] = (char)(0xE0 | (c >> 12));
+        d[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        d[2] = (char)(0x80 | (c & 0x3F));
+        return 3;
+    }
+    if (c < 0x110000 && room >= 4) {
+        d[0] = (char)(0xF0 | (c >> 18));
+        d[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        d[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        d[3] = (char)(0x80 | (c & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
+/* The XBE certificate's UTF-16 title (40 characters at most). */
+void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
+{
+    char t[sizeof s_title];
+    size_t n = 0;
+    int i, chars = 0;
+
+    if (s_app_title)
+        return;
+    for (i = 0; i < max_chars && chars < 47 && name[i]; i++, chars++) {
+        uint32_t c = name[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < max_chars
+                && name[i + 1] >= 0xDC00 && name[i + 1] <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (name[i + 1] - 0xDC00u);
+            i++;
+        }
+        n += utf8_put(t + n, sizeof t - 1 - n, c);
+    }
+    if (!chars)
+        return;
+    t[n] = 0;
+    pthread_mutex_lock(&s_title_lock);
+    memcpy(s_title, t, n + 1);
+    pthread_mutex_unlock(&s_title_lock);
+    atomic_store(&s_title_dirty, 1);
+    fb_wake();
+}
+
+/* The game's own title (wchar_t is UTF-32 here). */
+void xbox_FramebufferWindowSetAppTitle(const wchar_t *title, int stats)
+{
+    char t[sizeof s_title];
+    size_t n = 0;
+    int i;
+
+    for (i = 0; i < 47 && title[i]; i++)
+        n += utf8_put(t + n, sizeof t - 1 - n, (uint32_t)title[i]);
+    t[n] = 0;
+    pthread_mutex_lock(&s_title_lock);
+    memcpy(s_title, t, n + 1);
+    pthread_mutex_unlock(&s_title_lock);
+    atomic_store(&s_title_stats, stats);
+    s_app_title = 1;
+    atomic_store(&s_title_dirty, 1);
+    fb_wake();
+}
+
+void xbox_FramebufferWindowFrameStats(uint32_t draws)
+{
+    atomic_fetch_add(&s_flips, 1);
+    atomic_store(&s_frame_draws, (long)draws);
+}
+
+/* ── Focus, full screen, placement ──────────────────────────────────────── */
+
+static atomic_int s_focused;
+
+/* The game window is the one in front (pads are heard only then). No
+ * window yet, or one nobody can see (SDL's dummy driver): yes. */
+int xbox_FramebufferInFront(void)
+{
+    return !atomic_load(&s_win) || s_headless || atomic_load(&s_focused);
+}
+
+enum { DM_WINDOWED, DM_BORDERLESS, DM_EXCLUSIVE };
+static const char *const s_dm_names[] = { "windowed", "borderless",
+                                          "fullscreen" };
+static atomic_int s_fullscreen;
+static int        s_full_kind = DM_BORDERLESS;   /* what the keys enter */
+static int        s_mouse_held;                  /* relative mouse mode on */
+
+void xbox_FramebufferWindowSetFullscreen(int on)
+{
+    if (atomic_load(&s_running) && atomic_load(&s_win)) {
+        atomic_store(&s_req_fullscreen, on ? 1 : 0);
+        fb_wake();
+    }
+}
+
+void xbox_FramebufferWindowSetDisplayMode(int mode)
+{
+    if (mode >= DM_WINDOWED && mode <= DM_EXCLUSIVE && atomic_load(&s_running)
+            && atomic_load(&s_win)) {
+        atomic_store(&s_req_mode, mode);
+        fb_wake();
+    }
+}
+
+/* Never: exclusive full screen is borderless on Linux. */
+int xbox_FramebufferWindowExclusive(void)
+{
+    return 0;
+}
+
+void xbox_FramebufferWindowReplace(void)
+{
+}
+
+int xbox_FramebufferWindowIsFullscreen(void)
+{
+    return atomic_load(&s_fullscreen);
+}
+
+/* The window's place while it is a window, kept by the window thread (a
+ * maximized or full-screen window keeps the one it had before). */
+static pthread_mutex_t s_place_lock = PTHREAD_MUTEX_INITIALIZER;
+static int s_place_ok, s_place_x, s_place_y, s_place_w, s_place_h, s_place_max;
+
+static void fb_note_place(SDL_Window *w)
+{
+    SDL_WindowFlags f = SDL_GetWindowFlags(w);
+    int x = 0, y = 0, cw = 0, ch = 0;
+
+    if (atomic_load(&s_fullscreen) || (f & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)))
+        return;
+    pthread_mutex_lock(&s_place_lock);
+    s_place_max = (f & SDL_WINDOW_MAXIMIZED) != 0;
+    if (!s_place_max && SDL_GetWindowPosition(w, &x, &y)
+            && SDL_GetWindowSize(w, &cw, &ch) && cw > 0 && ch > 0) {
+        s_place_x = x;
+        s_place_y = y;
+        s_place_w = cw;
+        s_place_h = ch;
+        s_place_ok = 1;
+    }
+    pthread_mutex_unlock(&s_place_lock);
+}
+
+int xbox_FramebufferWindowPlacement(int *x, int *y, int *w, int *h,
+                                    int *maximized)
+{
+    int ok;
+    if (!atomic_load(&s_win) || !atomic_load(&s_running))
+        return 0;
+    pthread_mutex_lock(&s_place_lock);
+    ok = s_place_ok;
+    *x = s_place_x;
+    *y = s_place_y;
+    *w = s_place_w;
+    *h = s_place_h;
+    *maximized = s_place_max;
+    pthread_mutex_unlock(&s_place_lock);
+    return ok && *w > 0 && *h > 0;
+}
+
+/* RECOMP_WINDOW_RECT="x,y,w,h[,max]" (the last run's placement): taken only
+ * when at least 200 x 100 of it are on a display's usable area. */
+static void fb_remembered_place(SDL_Window *win)
+{
+    const char *e = getenv("RECOMP_WINDOW_RECT");
+    int x, y, w, h, n, i, count = 0, on = 0;
+    char mx[8] = "";
+    SDL_DisplayID *ids;
+    SDL_Rect r, b, in;
+
+    if (!e || !*e)
+        return;
+    n = sscanf(e, "%d , %d , %d , %d , %7s", &x, &y, &w, &h, mx);
+    if (n < 4 || w < 100 || h < 100)
+        return;
+    r.x = x; r.y = y; r.w = w; r.h = h;
+    ids = SDL_GetDisplays(&count);
+    for (i = 0; ids && i < count && !on; i++)
+        on = SDL_GetDisplayUsableBounds(ids[i], &b)
+             && SDL_GetRectIntersection(&r, &b, &in) && in.w >= 200 && in.h >= 100;
+    SDL_free(ids);
+    if (!on) {
+        fprintf(stderr, "  [FBWIN] RECOMP_WINDOW_RECT=%s: not on a display"
+                " now, the default place instead\n", e);
+        return;
+    }
+    SDL_SetWindowSize(win, w, h);
+    SDL_SetWindowPosition(win, x, y);      /* Wayland: ignored */
+    if (n == 5 && !strcasecmp(mx, "max"))
+        SDL_MaximizeWindow(win);
+}
+
+/* ── Keyboard and mouse as player 1's pad (src/input/kbm_pad.c) ─────────── */
+
+static int    s_mouse_clicked;      /* windowed: a click asked for it */
+static int    s_click_activates;    /* this button-down brought the window back */
+static Uint64 s_focus_ns;           /* when the focus came (event timestamp) */
+static int    s_focus_click_open;   /* no button since */
+static int    s_wheel_rest;         /* part of a notch (high-resolution wheels) */
+static float  s_rel_x, s_rel_y;     /* parts of a pixel of mouse movement */
+
+static void kbm_wake(void)
+{
+    atomic_store(&s_req_kbm, 1);
+    fb_wake();
+}
+
+static void fb_cursor(void)
+{
+    if (atomic_load(&s_fullscreen))
+        SDL_HideCursor();
+    else
+        SDL_ShowCursor();
+}
+
+/* The mouse is held (hidden, kept in the window, its movement to the pad)
+ * while the pad wants it, the window has the focus, and either full screen
+ * or a click in the picture asked for it (fb_present.c's rules). */
+static void kbm_follow(SDL_Window *w)
+{
+    int want = xbox_KbmWantsMouse() && atomic_load(&s_focused)
+               && (atomic_load(&s_fullscreen) || s_mouse_clicked);
+    if (want == s_mouse_held)
+        return;
+    s_mouse_held = want;
+    s_rel_x = s_rel_y = 0;
+    SDL_SetWindowRelativeMouseMode(w, want ? true : false);
+    if (!want) {
+        /* Keys stay as they are; only the mouse is let go. */
+        xbox_KbmKey(FB_VK_LBUTTON, 0);
+        xbox_KbmKey(FB_VK_RBUTTON, 0);
+        xbox_KbmKey(FB_VK_MBUTTON, 0);
+        xbox_KbmKey(FB_VK_XBUTTON1, 0);
+        xbox_KbmKey(FB_VK_XBUTTON2, 0);
+        fb_cursor();
+    }
+    fprintf(stderr, "  [FBWIN] mouse %s\n", want ? "held in the window"
+                                                 : "let go");
+    fflush(stderr);
+}
+
+/* A mouse button: to the pad while the mouse is held; a click that asks to
+ * hold it is used up, and so is the one that brought the window back. */
+static void kbm_button(SDL_Window *w, unsigned m, unsigned vk, int down)
+{
+    if (!xbox_KbmConfigured())
+        return;
+    if (down && s_click_activates) {
+        s_click_activates = 0;
+        if (!s_mouse_held && m == FB_WM_LBUTTONDOWN && xbox_KbmWantsMouse()) {
+            s_mouse_clicked = 1;
+            kbm_follow(w);
+        }
+        return;
+    }
+    if (down && !s_mouse_held) {
+        if (m == FB_WM_LBUTTONDOWN && xbox_KbmWantsMouse()) {
+            s_mouse_clicked = 1;
+            kbm_follow(w);
+        }
+        return;
+    }
+    xbox_KbmKey(vk, down);
+}
+
+static void fb_set_fullscreen(SDL_Window *w, int on)
+{
+    if (on != atomic_load(&s_fullscreen)) {
+        if (on)
+            fb_note_place(w);
+        atomic_store(&s_fullscreen, on);
+        SDL_SetWindowFullscreenMode(w, NULL);  /* the desktop's mode: borderless */
+        SDL_SetWindowFullscreen(w, on ? true : false);
+        fb_cursor();
+    }
+    fprintf(stderr, "  [FBWIN] %s\n", !on ? "windowed"
+            : s_full_kind == DM_EXCLUSIVE
+              ? "full screen (borderless: exclusive is borderless on Linux)"
+              : "full screen (borderless)");
+    fflush(stderr);
+    kbm_follow(w);
+}
+
+/* RECOMP_DISPLAY_MODE=windowed|borderless|fullscreen at start; without it
+ * RECOMP_FULLSCREEN=1 is borderless. */
+static void fb_start_mode(SDL_Window *w)
+{
+    const char *e = getenv("RECOMP_DISPLAY_MODE");
+    int mode = -1, i;
+
+    if (e && *e) {
+        for (i = 0; i <= DM_EXCLUSIVE; i++)
+            if (!strcasecmp(e, s_dm_names[i]))
+                mode = i;
+        if (mode < 0)
+            fprintf(stderr, "  [FBWIN] RECOMP_DISPLAY_MODE=%s ignored: want"
+                    " windowed, borderless or fullscreen\n", e);
+    }
+    if (mode < 0)
+        mode = getenv("RECOMP_FULLSCREEN") && atoi(getenv("RECOMP_FULLSCREEN"))
+             ? DM_BORDERLESS : DM_WINDOWED;
+    if (mode != DM_WINDOWED) {
+        s_full_kind = mode;
+        fb_set_fullscreen(w, 1);
+    }
+}
+
+/* ── Win32 messages for the hook ────────────────────────────────────────── */
+
+typedef int (*xbox_WindowMessageHook)(void *hwnd, unsigned msg, uintptr_t w,
+                                      intptr_t l, intptr_t *result);
+static _Atomic(xbox_WindowMessageHook) s_msg_hook;
+
+void xbox_SetWindowMessageHook(xbox_WindowMessageHook hook)
+{
+    atomic_store(&s_msg_hook, hook);
+    fb_wake();                       /* text input follows the hook */
+}
+
+static int fb_trace(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("RECOMP_KEY_TRACE") != NULL;
+    return on;
+}
+
+/* To the hook; nonzero when it handled the message. */
+static int fb_hook(SDL_Window *w, unsigned m, uintptr_t wp, intptr_t lp)
+{
+    xbox_WindowMessageHook hook = atomic_load(&s_msg_hook);
+    intptr_t result = 0;
+    int done = hook && hook((void *)w, m, wp, lp, &result);
+
+    if (m != FB_WM_MOUSEMOVE && fb_trace()) {
+        static unsigned n;
+        if (n++ < 80) {
+            fprintf(stderr, "  [WINMSG] 0x%04X w=0x%llX l=0x%llX%s\n", m,
+                    (unsigned long long)wp, (unsigned long long)(uintptr_t)lp,
+                    done ? " (hook took it)" : "");
+            fflush(stderr);
+        }
+    }
+    return done;
+}
+
+static intptr_t fb_lparam_xy(int x, int y)
+{
+    return (intptr_t)(((uint32_t)(uint16_t)(int16_t)y << 16)
+                      | (uint16_t)(int16_t)x);
+}
+
+/* A point in the window (SDL's coordinates) as client pixels. */
+static intptr_t fb_client_xy(SDL_Window *w, float x, float y)
+{
+    float d = SDL_GetWindowPixelDensity(w);
+    if (d <= 0)
+        d = 1;
+    return fb_lparam_xy((int)(x * d), (int)(y * d));
+}
+
+/* The mouse buttons held, as the events so far say (FB_MK_*): SDL's own
+ * state is already past a click whose events are still being handled. */
+static unsigned s_mk_buttons;
+
+static uintptr_t fb_mk_state(void)
+{
+    SDL_Keymod k = SDL_GetModState();
+    uintptr_t s = s_mk_buttons;
+    if (k & SDL_KMOD_SHIFT)    s |= FB_MK_SHIFT;
+    if (k & SDL_KMOD_CTRL)     s |= FB_MK_CONTROL;
+    return s;
+}
+
+/* A key as Windows names it: its virtual-key code, and whether Windows
+ * calls it extended (lParam bit 24). Letters follow the keyboard layout
+ * (SDL's key code, as Windows' VK_A..VK_Z do); everything else is the key's
+ * place on a US keyboard. 0 = a key Windows has no code for. */
+static unsigned fb_vk(const SDL_KeyboardEvent *k, int *ext)
+{
+    SDL_Scancode sc = k->scancode;
+    int num = (k->mod & SDL_KMOD_NUM) != 0;
+
+    *ext = 0;
+    if (k->key >= 'a' && k->key <= 'z')
+        return 'A' + (unsigned)(k->key - 'a');
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z)
+        return 'A' + (unsigned)(sc - SDL_SCANCODE_A);
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9)
+        return '1' + (unsigned)(sc - SDL_SCANCODE_1);
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12)
+        return 0x70 + (unsigned)(sc - SDL_SCANCODE_F1);
+    if (sc >= SDL_SCANCODE_F13 && sc <= SDL_SCANCODE_F24)
+        return 0x7C + (unsigned)(sc - SDL_SCANCODE_F13);
+    if (num) {
+        if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_9)
+            return 0x61 + (unsigned)(sc - SDL_SCANCODE_KP_1);
+        if (sc == SDL_SCANCODE_KP_0)      return 0x60;
+        if (sc == SDL_SCANCODE_KP_PERIOD) return 0x6E;
+    }
+    switch (sc) {
+    case SDL_SCANCODE_0:              return '0';
+    /* Num Lock off: the keypad's other labels, as Windows gives them. */
+    case SDL_SCANCODE_KP_7:           return 0x24;   /* VK_HOME */
+    case SDL_SCANCODE_KP_8:           return 0x26;   /* VK_UP */
+    case SDL_SCANCODE_KP_9:           return 0x21;   /* VK_PRIOR */
+    case SDL_SCANCODE_KP_4:           return 0x25;   /* VK_LEFT */
+    case SDL_SCANCODE_KP_5:           return 0x0C;   /* VK_CLEAR */
+    case SDL_SCANCODE_KP_6:           return 0x27;   /* VK_RIGHT */
+    case SDL_SCANCODE_KP_1:           return 0x23;   /* VK_END */
+    case SDL_SCANCODE_KP_2:           return 0x28;   /* VK_DOWN */
+    case SDL_SCANCODE_KP_3:           return 0x22;   /* VK_NEXT */
+    case SDL_SCANCODE_KP_0:           return 0x2D;   /* VK_INSERT */
+    case SDL_SCANCODE_KP_PERIOD:      return 0x2E;   /* VK_DELETE */
+
+    case SDL_SCANCODE_RETURN:         return 0x0D;
+    case SDL_SCANCODE_KP_ENTER:       *ext = 1; return 0x0D;
+    case SDL_SCANCODE_ESCAPE:         return 0x1B;
+    case SDL_SCANCODE_BACKSPACE:      return 0x08;
+    case SDL_SCANCODE_TAB:            return 0x09;
+    case SDL_SCANCODE_SPACE:          return 0x20;
+    case SDL_SCANCODE_MINUS:          return 0xBD;   /* VK_OEM_MINUS */
+    case SDL_SCANCODE_EQUALS:         return 0xBB;   /* VK_OEM_PLUS */
+    case SDL_SCANCODE_LEFTBRACKET:    return 0xDB;   /* VK_OEM_4 */
+    case SDL_SCANCODE_RIGHTBRACKET:   return 0xDD;   /* VK_OEM_6 */
+    case SDL_SCANCODE_BACKSLASH:      return 0xDC;   /* VK_OEM_5 */
+    case SDL_SCANCODE_NONUSHASH:      return 0xDC;   /* same key position */
+    case SDL_SCANCODE_SEMICOLON:      return 0xBA;   /* VK_OEM_1 */
+    case SDL_SCANCODE_APOSTROPHE:     return 0xDE;   /* VK_OEM_7 */
+    case SDL_SCANCODE_GRAVE:          return 0xC0;   /* VK_OEM_3 */
+    case SDL_SCANCODE_COMMA:          return 0xBC;   /* VK_OEM_COMMA */
+    case SDL_SCANCODE_PERIOD:         return 0xBE;   /* VK_OEM_PERIOD */
+    case SDL_SCANCODE_SLASH:          return 0xBF;   /* VK_OEM_2 */
+    case SDL_SCANCODE_NONUSBACKSLASH: return 0xE2;   /* VK_OEM_102 */
+    case SDL_SCANCODE_CAPSLOCK:       return 0x14;
+    case SDL_SCANCODE_PRINTSCREEN:    *ext = 1; return 0x2C;
+    case SDL_SCANCODE_SCROLLLOCK:     return 0x91;
+    case SDL_SCANCODE_PAUSE:          return 0x13;
+    case SDL_SCANCODE_INSERT:         *ext = 1; return 0x2D;
+    case SDL_SCANCODE_HOME:           *ext = 1; return 0x24;
+    case SDL_SCANCODE_PAGEUP:         *ext = 1; return 0x21;
+    case SDL_SCANCODE_DELETE:         *ext = 1; return 0x2E;
+    case SDL_SCANCODE_END:            *ext = 1; return 0x23;
+    case SDL_SCANCODE_PAGEDOWN:       *ext = 1; return 0x22;
+    case SDL_SCANCODE_RIGHT:          *ext = 1; return 0x27;
+    case SDL_SCANCODE_LEFT:           *ext = 1; return 0x25;
+    case SDL_SCANCODE_DOWN:           *ext = 1; return 0x28;
+    case SDL_SCANCODE_UP:             *ext = 1; return 0x26;
+    case SDL_SCANCODE_NUMLOCKCLEAR:   *ext = 1; return 0x90;
+    case SDL_SCANCODE_KP_DIVIDE:      *ext = 1; return 0x6F;
+    case SDL_SCANCODE_KP_MULTIPLY:    return 0x6A;
+    case SDL_SCANCODE_KP_MINUS:       return 0x6D;
+    case SDL_SCANCODE_KP_PLUS:        return 0x6B;
+    case SDL_SCANCODE_APPLICATION:    *ext = 1; return 0x5D;   /* VK_APPS */
+    /* Windows' key messages name the modifier, not its side. */
+    case SDL_SCANCODE_LSHIFT:
+    case SDL_SCANCODE_RSHIFT:         return 0x10;
+    case SDL_SCANCODE_LCTRL:          return 0x11;
+    case SDL_SCANCODE_RCTRL:          *ext = 1; return 0x11;
+    case SDL_SCANCODE_LALT:           return 0x12;
+    case SDL_SCANCODE_RALT:           *ext = 1; return 0x12;
+    case SDL_SCANCODE_LGUI:           *ext = 1; return 0x5B;
+    case SDL_SCANCODE_RGUI:           *ext = 1; return 0x5C;
+    default:                          return 0;
+    }
+}
+
+static void fb_key(SDL_Window *w, const SDL_KeyboardEvent *k)
+{
+    int ext, down = k->down, alt = (k->mod & SDL_KMOD_ALT) != 0;
+    int ctrl = (k->mod & SDL_KMOD_CTRL) != 0;
+    unsigned vk = fb_vk(k, &ext), m;
+    uint32_t lp;
+    int sys;
+
+    if (!vk || vk > 255)
+        return;
+    /* Windows: keys with Alt held (not AltGr's Ctrl+Alt), Alt itself and
+     * F10 are "system" keys. */
+    sys = (alt && !ctrl) || vk == FB_VK_MENU || vk == FB_VK_F10;
+    m = down ? (sys ? FB_WM_SYSKEYDOWN : FB_WM_KEYDOWN)
+             : (sys ? FB_WM_SYSKEYUP : FB_WM_KEYUP);
+    lp = 1u | (ext ? 1u << 24 : 0) | (alt ? 1u << 29 : 0)
+       | ((!down || k->repeat) ? 1u << 30 : 0) | (!down ? 1u << 31 : 0);
+    /* Zero-extended, as Windows' 32-bit value in a 64-bit LPARAM. */
+    if (fb_hook(w, m, vk, (intptr_t)(uintptr_t)lp))
+        return;
+
+    if (down) {
+        /* The full-screen keys are the window's, not the game's: Enter is
+         * the pad's Start, so Alt+Enter must not also pause. A key held
+         * down repeats, which would toggle back and forth. */
+        if (vk == FB_VK_F11 || (vk == FB_VK_RETURN && m == FB_WM_SYSKEYDOWN)) {
+            if (!k->repeat)
+                fb_set_fullscreen(w, !atomic_load(&s_fullscreen));
+            return;
+        }
+        if (vk == FB_VK_F9) {             /* trace this frame (nv2a_pb_exec.c) */
+            if (!k->repeat)
+                g_pb_ftrace_key = 1;
+            return;
+        }
+        s_key_down[vk] = 1;
+        xbox_KbmKey(vk, 1);
+        if (fb_trace()) {
+            static unsigned n;
+            if (n++ < 40) {
+                fprintf(stderr, "  [KEY] down vk=0x%02X\n", vk);
+                fflush(stderr);
+            }
+        }
+    } else {
+        s_key_down[vk] = 0;
+        xbox_KbmKey(vk, 0);
+    }
+}
+
+/* Typed text, one UTF-16 unit per WM_CHAR, as Windows sends it. */
+static void fb_text(SDL_Window *w, const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (p && *p) {
+        uint32_t c;
+        int more;
+        if (*p < 0x80)                { c = *p++; more = 0; }
+        else if ((*p & 0xE0) == 0xC0) { c = *p++ & 0x1F; more = 1; }
+        else if ((*p & 0xF0) == 0xE0) { c = *p++ & 0x0F; more = 2; }
+        else if ((*p & 0xF8) == 0xF0) { c = *p++ & 0x07; more = 3; }
+        else                          { p++; continue; }
+        while (more-- > 0 && (*p & 0xC0) == 0x80)
+            c = (c << 6) | (*p++ & 0x3F);
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            fb_hook(w, FB_WM_CHAR, 0xD800 + (c >> 10), 1);
+            fb_hook(w, FB_WM_CHAR, 0xDC00 + (c & 0x3FF), 1);
+        } else {
+            fb_hook(w, FB_WM_CHAR, c, 1);
+        }
+    }
+}
+
+static void fb_button(SDL_Window *w, const SDL_MouseButtonEvent *b)
+{
+    unsigned m, vk, mk;
+    uintptr_t xb = 0;
+    int down = b->down;
+
+    switch (b->button) {
+    case SDL_BUTTON_LEFT:
+        vk = FB_VK_LBUTTON; mk = FB_MK_LBUTTON;
+        m = down ? FB_WM_LBUTTONDOWN : FB_WM_LBUTTONUP; break;
+    case SDL_BUTTON_RIGHT:
+        vk = FB_VK_RBUTTON; mk = FB_MK_RBUTTON;
+        m = down ? FB_WM_RBUTTONDOWN : FB_WM_RBUTTONUP; break;
+    case SDL_BUTTON_MIDDLE:
+        vk = FB_VK_MBUTTON; mk = FB_MK_MBUTTON;
+        m = down ? FB_WM_MBUTTONDOWN : FB_WM_MBUTTONUP; break;
+    case SDL_BUTTON_X1:
+        vk = FB_VK_XBUTTON1; mk = FB_MK_XBUTTON1; xb = 1;
+        m = down ? FB_WM_XBUTTONDOWN : FB_WM_XBUTTONUP; break;
+    case SDL_BUTTON_X2:
+        vk = FB_VK_XBUTTON2; mk = FB_MK_XBUTTON2; xb = 2;
+        m = down ? FB_WM_XBUTTONDOWN : FB_WM_XBUTTONUP; break;
+    default:
+        return;
+    }
+    /* Windows' wParam is the state after the change: a button-down
+     * includes its own button, a button-up no longer does. */
+    if (down)
+        s_mk_buttons |= mk;
+    else
+        s_mk_buttons &= ~mk;
+    /* Before the hook: a menu that takes the click must not leave the mark
+     * on a later one (fb_present.c). */
+    if (down) {
+        s_click_activates = s_focus_click_open && b->timestamp >= s_focus_ns
+                            && b->timestamp - s_focus_ns < SDL_MS_TO_NS(50);
+        s_focus_click_open = 0;
+        if (s_click_activates && fb_trace())
+            fprintf(stderr, "  [FBWIN] this click brought the window back\n");
+    }
+    if (fb_hook(w, m, fb_mk_state() | (xb << 16), fb_client_xy(w, b->x, b->y)))
+        return;
+    kbm_button(w, m, vk, down);
+}
+
+static void fb_wheel(SDL_Window *w, const SDL_MouseWheelEvent *e)
+{
+    float f = e->y * FB_WHEEL_DELTA;
+    int delta = (int)(f + (f >= 0 ? 0.5f : -0.5f));
+
+    if (!delta)
+        return;
+    if (delta > 32767)  delta = 32767;
+    if (delta < -32768) delta = -32768;
+    if (fb_hook(w, FB_WM_MOUSEWHEEL,
+                (fb_mk_state() & 0xFFFF) | ((uintptr_t)(uint16_t)(int16_t)delta << 16),
+                fb_client_xy(w, e->mouse_x, e->mouse_y)))
+        return;
+    if (s_mouse_held) {
+        s_wheel_rest += delta;
+        if (s_wheel_rest >= FB_WHEEL_DELTA || s_wheel_rest <= -FB_WHEEL_DELTA) {
+            xbox_KbmWheel(s_wheel_rest / FB_WHEEL_DELTA);
+            s_wheel_rest %= FB_WHEEL_DELTA;
+        }
+    }
+}
+
+/* The X button, Alt+F4 or the desktop: quit, as the title's own quit does
+ * (fb_present.c). */
+static void fb_quit(const char *why)
+{
+    fprintf(stderr, "[EXIT] %s\n", why);
+    fflush(stderr);
+    xbox_InputStopRumble();         /* motors outlive the process */
+    exit(0);
+}
+
+static int s_redraw;                /* show the last picture again */
+
+static void fb_event(SDL_Window *w, const SDL_Event *ev)
+{
+    switch (ev->type) {
+    case SDL_EVENT_QUIT:
+        /* SIGINT / SIGTERM (SDL's handlers) or the desktop session ending;
+         * the window's own X is SDL_EVENT_WINDOW_CLOSE_REQUESTED. */
+        fb_quit("quit requested (a signal or the desktop)");
+        break;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        if (!fb_hook(w, FB_WM_CLOSE, 0, 0))
+            fb_quit("window closed");
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        atomic_store(&s_focused, 1);
+        s_focus_ns = ev->common.timestamp;
+        s_focus_click_open = 1;
+        if (!fb_hook(w, FB_WM_SETFOCUS, 0, 0))
+            kbm_follow(w);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        atomic_store(&s_focused, 0);
+        if (fb_hook(w, FB_WM_KILLFOCUS, 0, 0))
+            break;
+        /* Alt-tabbing away with a key held would leave it held for ever. */
+        memset((void *)s_key_down, 0, sizeof s_key_down);
+        xbox_KbmReleaseAll();
+        s_mk_buttons = 0;             /* a release elsewhere is not seen */
+        s_mouse_clicked = 0;
+        kbm_follow(w);
+        break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        s_redraw = 1;
+        if (!fb_hook(w, FB_WM_SIZE, 0,
+                     fb_lparam_xy(ev->window.data1, ev->window.data2)))
+            kbm_follow(w);
+        break;
+    case SDL_EVENT_WINDOW_MOVED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+        fb_note_place(w);
+        s_redraw = 1;
+        break;
+    case SDL_EVENT_WINDOW_EXPOSED:
+        s_redraw = 1;
+        break;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        fb_key(w, &ev->key);
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        fb_text(w, ev->text.text);
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        fb_hook(w, FB_WM_MOUSEMOVE, fb_mk_state(),
+                fb_client_xy(w, ev->motion.x, ev->motion.y));
+        if (s_mouse_held) {
+            long dx, dy;
+            s_rel_x += ev->motion.xrel;
+            s_rel_y += ev->motion.yrel;
+            dx = (long)s_rel_x;
+            dy = (long)s_rel_y;
+            s_rel_x -= (float)dx;
+            s_rel_y -= (float)dy;
+            if (dx || dy)
+                xbox_KbmMouseMove(dx, dy);
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        fb_button(w, &ev->button);
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        fb_wheel(w, &ev->wheel);
+        break;
+    default:
+        if (s_wake_type && ev->type == s_wake_type)
+            atomic_store(&s_wake_pending, 0);
+        break;
+    }
+}
+
+/* ── The window thread ──────────────────────────────────────────────────── */
+
+static void fb_draw(void)
+{
+    int ow = 0, oh = 0, x, y, fw, fh;
+
+    if (!s_ren)
+        return;
+    if (s_tex)
+        SDL_UpdateTexture(s_tex, NULL, s_rgb, (int)(s_fb_width * 4));
+    SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+    SDL_RenderClear(s_ren);
+    if (s_tex && SDL_GetCurrentRenderOutputSize(s_ren, &ow, &oh) && ow > 0 && oh > 0) {
+        SDL_FRect r;
+        xbox_FitAspect(ow, oh, s_aspect_w, s_aspect_h, &x, &y, &fw, &fh);
+        r.x = (float)x; r.y = (float)y; r.w = (float)fw; r.h = (float)fh;
+        SDL_RenderTexture(s_ren, s_tex, NULL, &r);
+    }
+    SDL_RenderPresent(s_ren);
+}
+
+/* The first size: the frame's 640 x 480; with RECOMP_RENDER_RES the
+ * picture's shape, as big as fits in 80 % of the display's usable area and
+ * no bigger than the picture itself (fb_present.c). In SDL's coordinates,
+ * which a scaled display (200 %...) makes smaller than pixels. */
+static void fb_first_size(int *cw, int *ch)
+{
+    unsigned pw, ph;
+    SDL_DisplayID d = SDL_GetPrimaryDisplay();
+    SDL_Rect wa;
+
+    *cw = (int)s_fb_width;
+    *ch = (int)s_fb_height;
+    if (xbox_RenderRes(&pw, &ph) && d && SDL_GetDisplayUsableBounds(d, &wa)) {
+        float scale = SDL_GetDisplayContentScale(d);
+        int x, y, fw, fh, aw = wa.w * 4 / 5, ah = wa.h * 4 / 5;
+        int pwp, php;
+        if (scale <= 0)
+            scale = 1;
+        pwp = (int)(pw / scale);
+        php = (int)(ph / scale);
+        if (aw > pwp) aw = pwp;
+        if (ah > php) ah = php;
+        xbox_FitAspect(aw, ah, (int)pw, (int)ph, &x, &y, &fw, &fh);
+        if (fw > 0 && fh > 0) {
+            *cw = fw;
+            *ch = fh;
+        }
+    }
+}
+
+static void fb_set_title(SDL_Window *w, const char *suffix)
+{
+    char tb[sizeof s_title + 64];
+    pthread_mutex_lock(&s_title_lock);
+    snprintf(tb, sizeof tb, "%s%s", s_title, suffix ? suffix : "");
+    pthread_mutex_unlock(&s_title_lock);
+    SDL_SetWindowTitle(w, tb);
+}
+
+/* Requests other threads left for the window. */
+static void fb_requests(SDL_Window *w)
+{
+    int r;
+    long long sh;
+
+    r = atomic_exchange(&s_req_mode, -1);
+    if (r >= 0) {
+        if (r != DM_WINDOWED)
+            s_full_kind = r;
+        fb_set_fullscreen(w, r != DM_WINDOWED);
+    }
+    r = atomic_exchange(&s_req_fullscreen, -1);
+    if (r >= 0)
+        fb_set_fullscreen(w, r);
+    sh = atomic_exchange(&s_req_shape, -1);
+    if (sh >= 0) {
+        unsigned sw, shh;
+        if (xbox_DisplayShape(&sw, &shh)) {
+            s_aspect_w = (int)sw;
+            s_aspect_h = (int)shh;
+        } else if ((sh >> 32) && (sh & 0xFFFFFFFF)) {
+            s_aspect_w = (int)(sh >> 32);
+            s_aspect_h = (int)(sh & 0xFFFFFFFF);
+        }
+        s_redraw = 1;
+    }
+    if (atomic_exchange(&s_req_kbm, 0))
+        kbm_follow(w);
+    if (atomic_exchange(&s_title_dirty, 0) && !atomic_load(&s_title_stats))
+        fb_set_title(w, NULL);
+}
+
+static void *fb_thread(void *unused)
+{
+    SDL_Window *w;
+    const char *drv;
+    int cw, ch, text_on = 0, frames = 0;
+    unsigned shown = 0;
+    Uint64 t0 = 0;
+    long f0 = 0;
+
+    (void)unused;
+    /* The game decides when it quits: closing the window is a message the
+     * hook may take (WM_CLOSE), not SDL's quit. */
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    /* The click that brings the window back reaches us (kbm_button decides,
+     * as on Windows), instead of SDL dropping it. */
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "  [FBWIN] no window: SDL video did not start (%s);"
+                " the game runs on without one\n", SDL_GetError());
+        fflush(stderr);
+        atomic_store(&s_failed, 1);
+        atomic_store(&s_running, 0);
+        return NULL;
+    }
+    drv = SDL_GetCurrentVideoDriver();
+    s_headless = drv && (!strcmp(drv, "dummy") || !strcmp(drv, "offscreen"));
+    s_wake_type = SDL_RegisterEvents(1);
+    {
+        /* "native" for RECOMP_RENDER_RES: the primary display, in pixels. */
+        const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+        if (dm && dm->w > 0 && dm->h > 0) {
+            float px = dm->pixel_density > 0 ? dm->pixel_density : 1;
+            atomic_store(&s_native_wh,
+                         (long long)(unsigned)(dm->w * px + 0.5f) << 32
+                         | (unsigned)(dm->h * px + 0.5f));
+        }
+    }
+    fb_first_size(&cw, &ch);
+    {
+        char t[sizeof s_title];
+        pthread_mutex_lock(&s_title_lock);
+        memcpy(t, s_title, sizeof t);
+        pthread_mutex_unlock(&s_title_lock);
+        w = SDL_CreateWindow(t, cw, ch, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN
+                                        | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    }
+    if (!w) {
+        fprintf(stderr, "  [FBWIN] no window: %s; the game runs on without"
+                " one\n", SDL_GetError());
+        fflush(stderr);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        atomic_store(&s_failed, 1);
+        atomic_store(&s_running, 0);
+        return NULL;
+    }
+    s_ren = SDL_CreateRenderer(w, NULL);
+    if (s_ren) {
+        SDL_SetRenderVSync(s_ren, 1);
+        s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_XRGB8888,
+                                  SDL_TEXTUREACCESS_STREAMING,
+                                  (int)s_fb_width, (int)s_fb_height);
+        if (s_tex)
+            SDL_SetTextureScaleMode(s_tex, SDL_SCALEMODE_LINEAR);
+    }
+    if (!s_ren || !s_tex)
+        fprintf(stderr, "  [FBWIN] no picture: %s (the window still takes"
+                " keys)\n", SDL_GetError());
+    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+    {
+        unsigned sw, sh;
+        if (xbox_DisplayShape(&sw, &sh)) {
+            s_aspect_w = (int)sw;
+            s_aspect_h = (int)sh;
+        }
+    }
+    fb_remembered_place(w);
+    SDL_ShowWindow(w);
+    atomic_store(&s_focused, (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0);
+    atomic_store(&s_win, w);
+    xbox_KbmSetWake(kbm_wake);
+    fb_note_place(w);
+    fb_start_mode(w);
+
+    fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u; SDL %s video,"
+            " %s renderer)\n", s_fb_width, s_fb_height, drv ? drv : "?",
+            s_ren ? SDL_GetRendererName(s_ren) : "no");
+    fflush(stderr);
+
+    while (atomic_load(&s_running)) {
+        SDL_Event ev;
+        int drawn = 0;
+
+        if (SDL_WaitEventTimeout(&ev, 16)) {
+            fb_event(w, &ev);
+            while (SDL_PollEvent(&ev))
+                fb_event(w, &ev);
+        }
+        fb_requests(w);
+        {
+            /* Text input (WM_CHAR) only while there is a hook to read it:
+             * on a Steam Deck it may bring up the on-screen keyboard. */
+            int want = atomic_load(&s_msg_hook) != NULL;
+            if (want != text_on) {
+                if (want)
+                    SDL_StartTextInput(w);
+                else
+                    SDL_StopTextInput(w);
+                text_on = want;
+            }
+        }
+
+        if (atomic_load(&s_gpu_owned)) {
+            /* A GPU back end presents; this thread pumps and keeps the title. */
+        } else if (atomic_load(&s_present_idx) >= 0 && s_rgb) {
+            /* A finished frame, published by the flip. */
+            unsigned seq = atomic_load(&s_present_seq);
+            int idx = atomic_load(&s_present_idx);
+            if ((seq != shown || s_redraw) && s_present[idx]) {
+                memcpy(s_rgb, s_present[idx], (size_t)s_fb_width * s_fb_height * 4);
+                fb_draw();
+                shown = seq;
+                drawn = 1;
+            }
+        } else if (atomic_load(&s_fb_va) && atomic_load(&s_fb_pitch) && s_rgb) {
+            /* No flip yet, or pinned with RECOMP_FB_VA: guest memory as it is
+             * (a title that never flips). */
+            const uint8_t *src = (const uint8_t *)((uintptr_t)atomic_load(&s_fb_va)
+                                                   + xbox_GetMemoryOffset());
+            fb_convert(src, atomic_load(&s_fb_pitch));
+            fb_draw();
+            drawn = 1;
+        } else if (s_redraw) {
+            fb_draw();
+        }
+        s_redraw = 0;
+
+        if (drawn) {
+            /* RECOMP_FB_DUMP: one dump a few seconds in, or every
+             * RECOMP_FB_WINDOW_DUMP_EVERY pictures (fb_present.c). Counted in
+             * pictures shown, about 60 a second as on Windows. */
+            const char *dump = getenv("RECOMP_FB_DUMP");
+            const char *every = getenv("RECOMP_FB_WINDOW_DUMP_EVERY");
+            int period = every ? atoi(every) : 0;
+            frames++;
+            if (dump && period > 0) {
+                if (frames % period == 0)
+                    xbox_FramebufferDumpBmp(dump);
+            } else if (dump && frames == 600) {
+                xbox_FramebufferDumpBmp(dump);
+            }
+        }
+        {
+            Uint64 now = SDL_GetTicks();
+            if (now - t0 >= 1000 && atomic_load(&s_title_stats)) {
+                long f = atomic_load(&s_flips);
+                char tb[64];
+                snprintf(tb, sizeof tb, " | FPS: %.1f | draws: %ld",
+                         t0 ? (f - f0) * 1000.0 / (double)(now - t0) : 0.0,
+                         atomic_load(&s_frame_draws));
+                fb_set_title(w, tb);
+                t0 = now;
+                f0 = f;
+            }
+        }
+    }
+
+    atomic_store(&s_win, NULL);
+    if (s_tex) SDL_DestroyTexture(s_tex);
+    if (s_ren) SDL_DestroyRenderer(s_ren);
+    s_tex = NULL;
+    s_ren = NULL;
+    SDL_DestroyWindow(w);
+    free(s_rgb);
+    s_rgb = NULL;
+    return NULL;
+}
+
+void xbox_FramebufferWindowStart(void)
+{
+    static int on = -1;     /* read once: every clear calls this */
+    int expect = 0;
+    pthread_t th;
+    pthread_attr_t a;
+
+    if (on < 0)
+        on = getenv("RECOMP_FB_WINDOW") != NULL;
+    if (!on || atomic_load(&s_failed))
+        return;
+    if (!atomic_compare_exchange_strong(&s_running, &expect, 1))
+        return;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &a, fb_thread, NULL) != 0)
+        atomic_store(&s_running, 0);
+    pthread_attr_destroy(&a);
+}
+
+#endif /* !_WIN32 */
