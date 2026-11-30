@@ -13,6 +13,12 @@
  * lock. Everyone else reads the snapshots, so SDL is never called from the
  * USB model's, the executor's or the game's threads.
  *
+ * Outside Windows there is no XInput: SDL reads every pad (Xbox-style ones,
+ * Steam's virtual pad and the Steam Deck's own as pads 0-3, PlayStation and
+ * Switch ones as 4-7; xinput_device.c's host pad n), and the thread does
+ * not run SDL's event loop, which is the game window's there (see the
+ * POSIX sdl_thread below).
+ *
  * Built only when the game project hands the toolkit an SDL3 target
  * (XBOXRECOMP_SDL3_TARGET, src/input/CMakeLists.txt); without one the
  * stubs at the end report no pads.
@@ -91,6 +97,7 @@ static volatile LONG g_rumble[SDL_PADS_MAX];
  * back ends are off (sdl_thread), so the same pad never shows up twice.
  * Buttons go by position (read_pad), so a Switch pad's bottom button (its
  * "B") is the Xbox A, as the hands expect. */
+#if defined(_WIN32)
 static BOOL wanted(SDL_JoystickID id)
 {
     SDL_GamepadType t = SDL_GetGamepadTypeForID(id);
@@ -98,6 +105,25 @@ static BOOL wanted(SDL_JoystickID id)
         || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
         || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
 }
+#else
+/* Every pad SDL knows as a gamepad. The PlayStation and Switch ones go to
+ * pads 4-7, the rest (Xbox-style, Steam's virtual pad, the Deck) to 0-3, so a
+ * saved slot choice ("1"-"4", "ps1"-"ps4") means what it does on Windows. */
+static BOOL wanted(SDL_JoystickID id)
+{
+    (void)id;
+    return TRUE;
+}
+
+static int first_pad_of(SDL_JoystickID id)
+{
+    SDL_GamepadType t = SDL_GetGamepadTypeForID(id);
+    return t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4
+        || t == SDL_GAMEPAD_TYPE_PS5
+        || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
+        || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ? 4 : 0;
+}
+#endif
 
 static void pad_added(SDL_JoystickID id)
 {
@@ -109,10 +135,24 @@ static void pad_added(SDL_JoystickID id)
     for (n = 0; n < SDL_PADS_MAX; n++)
         if (g_pads[n].pad && g_pads[n].id == id)
             return;
+#if defined(_WIN32)
     for (n = 0; n < SDL_PADS_MAX && g_pads[n].pad; n++)
         ;
     if (n == SDL_PADS_MAX)
         return;
+#else
+    {
+        int lo = first_pad_of(id);
+        for (n = lo; n < lo + 4 && g_pads[n].pad; n++)
+            ;
+        if (n == lo + 4) {
+            fprintf(stderr, "[INPUT] SDL: \"%s\" left out: four %s pads in use\n",
+                    SDL_GetGamepadNameForID(id),
+                    lo ? "PlayStation / Switch" : "Xbox-style");
+            return;
+        }
+    }
+#endif
     gp = SDL_OpenGamepad(id);
     if (!gp) {
         fprintf(stderr, "[INPUT] SDL: could not open \"%s\": %s\n",
@@ -375,6 +415,7 @@ static void gyro_tick(int n)
     }
 }
 
+#if defined(_WIN32)
 static DWORD WINAPI sdl_thread(LPVOID arg)
 {
     HANDLE timer;
@@ -453,6 +494,135 @@ static DWORD WINAPI sdl_thread(LPVOID arg)
             Sleep(2);
     }
 }
+#else /* POSIX */
+
+/* Outside Windows SDL has one event loop, and it is the game window's:
+ * SDL's main thread is the one that started its video (fb_present_sdl3.c),
+ * and only that thread may pump events (SDL_PumpEvents). Polling events
+ * here would also take the window's keys and mouse. So this thread pumps
+ * nothing: SDL's automatic joystick update is off (the window's pump leaves
+ * the pads alone), the pads are updated here (SDL_UpdateGamepads, which
+ * also finds pads plugged in or pulled out), and the controller events that
+ * makes (types 0x600-0x6FF: joystick and gamepad) are caught by an event
+ * filter as SDL makes them, on this thread: pads coming and going and the
+ * gyro's samples are kept for the loop below, the rest are dropped, so they
+ * never reach the window's queue (the state is read, not taken from
+ * events: SDL_GetGamepadButton reads the joystick itself). SDL's signal
+ * handlers are left on: Ctrl+C or a kill ends the game through the window's
+ * quit event. The one event filter SDL has is this one. */
+#define PAD_EVQ 1024
+static SRWLOCK   g_evq_lock = SRWLOCK_INIT;
+static SDL_Event g_evq[PAD_EVQ];
+static int       g_evq_n;
+static unsigned  g_evq_lost;
+
+static bool SDLCALL pad_event_filter(void *userdata, SDL_Event *e)
+{
+    (void)userdata;
+    if (e->type < SDL_EVENT_JOYSTICK_AXIS_MOTION || e->type >= SDL_EVENT_FINGER_DOWN)
+        return true;
+    if (e->type == SDL_EVENT_GAMEPAD_ADDED || e->type == SDL_EVENT_GAMEPAD_REMOVED
+        || e->type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE) {
+        AcquireSRWLockExclusive(&g_evq_lock);
+        if (g_evq_n < PAD_EVQ)
+            g_evq[g_evq_n++] = *e;
+        else
+            g_evq_lost++;
+        ReleaseSRWLockExclusive(&g_evq_lock);
+    }
+    return false;
+}
+
+/* Once a poll: each pad's gyro state, rumble and snapshot (the loop body of
+ * Windows' sdl_thread above, which stays as it is). */
+static void pads_tick(void)
+{
+    int n;
+
+    for (n = 0; n < SDL_PADS_MAX; n++) {
+        XINPUT_GAMEPAD g;
+        LONG want;
+        if (!g_pads[n].pad)
+            continue;
+        gyro_tick(n);
+        want = InterlockedCompareExchange(&g_rumble[n], 0, 0);
+        if (want != g_pads[n].rumble_sent
+            || (want && GetTickCount64() - g_pads[n].rumble_at >= RUMBLE_KEEP)) {
+            SDL_RumbleGamepad(g_pads[n].pad, (Uint16)((ULONG)want >> 16),
+                              (Uint16)(want & 0xFFFF), want ? RUMBLE_MS : 0);
+            g_pads[n].rumble_sent = want;
+            g_pads[n].rumble_at = GetTickCount64();
+        }
+        read_pad(g_pads[n].pad, &g);
+        if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
+            AcquireSRWLockExclusive(&g_lock);
+            g_pads[n].state.Gamepad = g;
+            g_pads[n].state.dwPacketNumber++;
+            ReleaseSRWLockExclusive(&g_lock);
+        }
+    }
+}
+
+static DWORD WINAPI sdl_thread(LPVOID arg)
+{
+    static SDL_Event got[PAD_EVQ];
+    SDL_JoystickID *ids;
+    int i, count;
+    (void)arg;
+
+    /* Read while the window is in the background (the host pad layer
+     * decides whether the game hears them). */
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "[INPUT] SDL: no controllers (%s)\n", SDL_GetError());
+        return 0;
+    }
+    SDL_SetEventFilter(pad_event_filter, NULL);
+    fprintf(stderr, "[INPUT] SDL %d.%d.%d: controllers on (updated on their own "
+            "thread, outside the window's event loop)\n",
+            SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
+            SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
+            SDL_VERSIONNUM_MICRO(SDL_GetVersion()));
+    /* The pads plugged in at the start: their "added" events may have gone
+     * by before the filter was in (to the window, which drops them). */
+    ids = SDL_GetGamepads(&count);
+    for (i = 0; ids && i < count; i++)
+        pad_added(ids[i]);
+    SDL_free(ids);
+
+    for (;;) {
+        int k, n;
+        unsigned lost;
+
+        SDL_UpdateGamepads();
+        /* Copied out first: handling an event calls SDL, which may make
+         * events, whose filter takes this lock. */
+        AcquireSRWLockExclusive(&g_evq_lock);
+        n = g_evq_n;
+        memcpy(got, g_evq, (size_t)n * sizeof(got[0]));
+        g_evq_n = 0;
+        lost = g_evq_lost;
+        g_evq_lost = 0;
+        ReleaseSRWLockExclusive(&g_evq_lock);
+        for (k = 0; k < n; k++) {
+            if (got[k].type == SDL_EVENT_GAMEPAD_ADDED)
+                pad_added(got[k].gdevice.which);
+            else if (got[k].type == SDL_EVENT_GAMEPAD_REMOVED)
+                pad_removed(got[k].gdevice.which);
+            else if (got[k].type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE)
+                gyro_sample(&got[k].gsensor);
+        }
+        if (lost)
+            fprintf(stderr, "[INPUT] SDL: %u controller events lost (queue full)\n",
+                    lost);
+        pads_tick();
+        /* Every 2 ms, as on Windows (a DualShock 4 reports every 4 ms on
+         * USB, faster on Bluetooth). */
+        SDL_DelayNS(2000000);
+    }
+}
+#endif
 
 void xbox_SdlPadsInit(void)
 {
