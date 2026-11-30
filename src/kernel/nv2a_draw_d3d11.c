@@ -11444,4 +11444,10 @@ int xbox_HdrStepOn(void)
     return 0;
 }
 
+/* The game's surface / texture hooks: nothing to hook without the renderer
+ * (callback types are the Windows half's; C links by name). */
+void xbox_SetSurfaceBoost(void (*fn)(void)) { (void)fn; }
+void xbox_SetSurfaceBoostBlur(float sigma) { (void)sigma; }
+void xbox_SetTextureSmooth(void (*fn)(void)) { (void)fn; }
+
 #endif

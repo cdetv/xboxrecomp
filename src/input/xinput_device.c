@@ -1290,4 +1290,13 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     return ERROR_SUCCESS;
 }
 
+/* The host-pad layer (slots, the F3 Slots tab, pad feed) is Windows-only so
+ * far; the shared SDL3 version is piece N3.7. */
+DWORD xbox_InputHostPadRead(DWORD slot, XINPUT_STATE *st)
+{
+    (void)slot;
+    if (st) memset(st, 0, sizeof *st);
+    return ERROR_DEVICE_NOT_CONNECTED;
+}
+
 #endif /* _WIN32 */

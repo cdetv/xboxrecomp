@@ -1734,4 +1734,25 @@ void nv2a_vsh_gpu_input_stats(uint64_t *batches, uint64_t *bytes,
     *wraps = s_in_wraps;
 }
 
+#else /* !_WIN32: the GPU vertex-program path comes with DXVK (N3.9) */
+#include <stdint.h>
+
+void nv2a_vsh_gpu_precompile_stats(uint32_t *compiled, uint32_t *had,
+                                   uint32_t *failed, uint32_t *waiting)
+{
+    if (compiled) *compiled = 0;
+    if (had) *had = 0;
+    if (failed) *failed = 0;
+    if (waiting) *waiting = 0;
+}
+
+void nv2a_vsh_gpu_draw_stats(uint32_t *compiled, uint32_t *failed,
+                             uint32_t *queued, double *ms)
+{
+    if (compiled) *compiled = 0;
+    if (failed) *failed = 0;
+    if (queued) *queued = 0;
+    if (ms) *ms = 0.0;
+}
+
 #endif /* _WIN32 */

@@ -612,5 +612,12 @@ int  xbox_KbmState(XBOX_INPUT_STATE *pState)
     memset(pState, 0, sizeof(*pState));
     return 0;
 }
+void xbox_KbmMouseDirect(int axes) { (void)axes; }
+int  xbox_KbmTakeMouse(long *dx, long *dy)
+{
+    if (dx) *dx = 0;
+    if (dy) *dy = 0;
+    return 0;
+}
 
 #endif
