@@ -67,6 +67,9 @@ extern "C" {
 #define PAGE_EXECUTE_READ      0x20u
 #define PAGE_EXECUTE_READWRITE 0x40u
 #define PAGE_GUARD             0x100u
+#define PAGE_EXECUTE_WRITECOPY 0x80u
+#define MEM_MAPPED             0x00040000u
+#define MEM_IMAGE              0x01000000u
 
 /* Code-page ids accepted by MultiByteToWideChar (only UTF8/ACP are honoured) */
 #define CP_ACP    0u
@@ -95,7 +98,12 @@ LONGLONG InterlockedCompareExchange64(volatile LONGLONG *Dest, LONGLONG Exchange
 PVOID InterlockedCompareExchangePointer(PVOID volatile *Dest, PVOID Exchange, PVOID Comparand);
 LONG InterlockedOr(volatile LONG *Dest, LONG Value);
 LONG InterlockedAnd(volatile LONG *Dest, LONG Value);
+LONG InterlockedXor(volatile LONG *Dest, LONG Value);
 LONGLONG InterlockedExchange64(volatile LONGLONG *Target, LONGLONG Value);
+/* Full fence (Windows' MemoryBarrier). */
+#ifndef MemoryBarrier
+#define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 /* Spin-wait hint (x86 PAUSE); nothing on other CPUs. */
 #if defined(__x86_64__) || defined(__i386__)
 #define YieldProcessor() __builtin_ia32_pause()

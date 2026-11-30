@@ -77,6 +77,7 @@ PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID xchg, PVOID cmp
 /* Like the Win32 ones, these return the value before the operation. */
 LONG InterlockedOr(volatile LONG *p, LONG v)  { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 LONG InterlockedAnd(volatile LONG *p, LONG v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
+LONG InterlockedXor(volatile LONG *p, LONG v) { return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); }
 LONGLONG InterlockedExchange64(volatile LONGLONG *p, LONGLONG v)
 { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
 
