@@ -1524,7 +1524,7 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share,
                    LPSECURITY_ATTRIBUTES sa, DWORD disp,
                    DWORD flags, HANDLE templ)
 {
-    (void)share; (void)sa; (void)flags; (void)templ;
+    (void)share; (void)sa; (void)templ;
     if (!name) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
 
     int rw = O_RDONLY;
@@ -1550,6 +1550,10 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share,
     xbox_path_normalize(norm);
     int fd = open(norm, rw | extra, 0644);
     if (fd < 0) { SetLastError(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    /* FILE_FLAG_DELETE_ON_CLOSE: gone from the folder now, the open handle
+     * keeps the data until it closes (POSIX unlink semantics). */
+    if (flags & 0x04000000u)
+        unlink(norm);
     return w32_open_handle(fd, name);
 }
 
@@ -1861,6 +1865,71 @@ BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags)
 }
 
 BOOL MoveFileA(LPCSTR from, LPCSTR to) { return MoveFileExA(from, to, 0); }
+
+/* SHCreateDirectoryExA: every missing folder on the way (mkdir -p).
+ * ERROR_SUCCESS, ERROR_ALREADY_EXISTS when the last one was there. */
+int SHCreateDirectoryExA(HWND hwnd, LPCSTR path, const void *sa)
+{
+    char norm[1024], *p;
+    struct stat st;
+    (void)hwnd; (void)sa;
+    if (!path || !path[0]) return (int)ERROR_INVALID_PARAMETER;
+    norm_path(path, norm, sizeof norm);
+    if (stat(norm, &st) == 0) return S_ISDIR(st.st_mode) ? (int)ERROR_ALREADY_EXISTS : (int)ERROR_FILE_EXISTS;
+    for (p = norm + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(norm, 0777) != 0 && errno != EEXIST) { *p = '/'; return (int)w32_error_from_errno(errno); }
+        *p = '/';
+    }
+    if (mkdir(norm, 0777) != 0 && errno != EEXIST) return (int)w32_error_from_errno(errno);
+    return (int)ERROR_SUCCESS;
+}
+
+/* The running binary's path (/proc/self/exe). */
+DWORD GetModuleFileNameA(HMODULE mod, LPSTR out, DWORD size)
+{
+    ssize_t n;
+    (void)mod;
+    if (!out || !size) return 0;
+    n = readlink("/proc/self/exe", out, size - 1);
+    if (n < 0) { out[0] = 0; return 0; }
+    out[n] = 0;
+    return (DWORD)n;
+}
+
+HMODULE GetModuleHandleA(LPCSTR name) { (void)name; return NULL; }
+
+/* The command line as one string, arguments quoted when they hold spaces
+ * (/proc/self/cmdline), for code written against WinMain's lpCmdLine. */
+LPSTR GetCommandLineA(void)
+{
+    static char s_cmd[8192];
+    if (!s_cmd[0]) {
+        FILE *f = fopen("/proc/self/cmdline", "rb");
+        size_t n = 0, o = 0, i;
+        char raw[8192];
+        if (f) { n = fread(raw, 1, sizeof raw - 1, f); fclose(f); }
+        raw[n] = 0;
+        for (i = 0; i < n && o + 4 < sizeof s_cmd; ) {
+            const char *a = raw + i;
+            size_t l = strlen(a);
+            int q = strchr(a, ' ') != NULL || !l;
+            if (o) s_cmd[o++] = ' ';
+            if (q) s_cmd[o++] = '"';
+            if (o + l + 2 >= sizeof s_cmd) break;
+            memcpy(s_cmd + o, a, l); o += l;
+            if (q) s_cmd[o++] = '"';
+            i += l + 1;
+        }
+        s_cmd[o] = 0;
+    }
+    return s_cmd;
+}
+
+UINT GetACP(void) { return CP_UTF8; }      /* Linux names and text are UTF-8 */
+BOOL SetStdHandle(DWORD which, HANDLE h) { (void)which; (void)h; return TRUE; }
+BOOL AllowSetForegroundWindow(DWORD pid) { (void)pid; return TRUE; }
 
 /* Win32 returns the length written and guarantees a trailing separator. */
 DWORD GetTempPathA(DWORD buflen, LPSTR buf)

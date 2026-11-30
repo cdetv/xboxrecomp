@@ -339,6 +339,22 @@ BOOL   FindClose(HANDLE h);
 BOOL   CopyFileA(LPCSTR from, LPCSTR to, BOOL fail_if_exists);
 BOOL   MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags);
 BOOL   MoveFileA(LPCSTR from, LPCSTR to);
+int    SHCreateDirectoryExA(HWND hwnd, LPCSTR path, const void *sa);
+DWORD  GetModuleFileNameA(HMODULE mod, LPSTR out, DWORD size);
+HMODULE GetModuleHandleA(LPCSTR name);
+#ifndef GetModuleHandle
+#define GetModuleHandle GetModuleHandleA
+#endif
+LPSTR  GetCommandLineA(void);
+UINT   GetACP(void);
+BOOL   SetStdHandle(DWORD which, HANDLE h);
+BOOL   AllowSetForegroundWindow(DWORD pid);
+#ifndef ASFW_ANY
+#define ASFW_ANY ((DWORD)-1)
+#endif
+#ifndef FILE_FLAG_DELETE_ON_CLOSE
+#define FILE_FLAG_DELETE_ON_CLOSE 0x04000000u
+#endif
 #ifndef ERROR_WRITE_FAULT
 #define ERROR_WRITE_FAULT 29u
 #endif
