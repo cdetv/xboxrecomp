@@ -15,5 +15,5 @@ else()
     # Native Linux: the framebuffer window is SDL3's (fb_present_sdl3.c);
     # fb_present.c keeps only what both share there.
     target_sources(xbox_video PRIVATE fb_present_sdl3.c)
-    target_link_libraries(xbox_video PRIVATE ${XBOXRECOMP_SDL3_TARGET})
+    target_link_libraries(xbox_video PRIVATE ${XBOXRECOMP_SDL3_TARGET} platform)
 endif()

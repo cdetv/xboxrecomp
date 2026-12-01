@@ -218,6 +218,13 @@ typedef struct _SYSTEM_INFO {
     WORD      wProcessorRevision;
 } SYSTEM_INFO, *LPSYSTEM_INFO;
 VOID   GetSystemInfo(LPSYSTEM_INFO info);
+/* Not Win32: SDL's subsystem start and stop (SDL_InitSubSystem /
+ * SDL_QuitSubSystem) count with plain variables, no lock, and SDL wants them
+ * on one thread; the toolkit starts its SDL parts on several (the window, the
+ * pads, the sound output), so each holds this lock around its init and quit.
+ * Here because every toolkit library links the platform layer. */
+void   xbox_SdlInitLock(void);
+void   xbox_SdlInitUnlock(void);
 VOID   SwitchToThread(void);
 DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);
 

@@ -23,6 +23,12 @@ add_library(xbox_apu_emu OBJECT
     apu_dll.c
 )
 
+if(NOT WIN32)
+    # The sound output there: apu_xaudio2.h's functions on SDL3's audio
+    # (apu_xaudio2.c is Windows-only).
+    target_sources(xbox_apu_emu PRIVATE apu_out_sdl3.c)
+endif()
+
 target_include_directories(xbox_apu_emu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 # qemu_shim.h lives in nv2a/ - shared QEMU type abstraction

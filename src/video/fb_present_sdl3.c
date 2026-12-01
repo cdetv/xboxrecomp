@@ -73,6 +73,8 @@ extern void xbox_KbmMouseMove(long dx, long dy);
 extern void xbox_KbmReleaseAll(void);
 extern void xbox_InputStopRumble(void);
 extern volatile long g_pb_ftrace_key;      /* F9: nv2a_pb_exec.c */
+extern void xbox_SdlInitLock(void);        /* platform/win32_compat.h */
+extern void xbox_SdlInitUnlock(void);
 
 /* The Win32 messages and key codes the hook and the pad expect. */
 enum {
@@ -1217,6 +1219,7 @@ static void *fb_thread(void *unused)
     unsigned shown = 0;
     Uint64 t0 = 0;
     long f0 = 0;
+    bool ok;
 
     (void)unused;
     /* The game decides when it quits: closing the window is a message the
@@ -1225,7 +1228,10 @@ static void *fb_thread(void *unused)
     /* The click that brings the window back reaches us (kbm_button decides,
      * as on Windows), instead of SDL dropping it. */
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
-    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+    xbox_SdlInitLock();
+    ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    xbox_SdlInitUnlock();
+    if (!ok) {
         fprintf(stderr, "  [FBWIN] no window: SDL video did not start (%s);"
                 " the game runs on without one\n", SDL_GetError());
         fflush(stderr);
@@ -1259,7 +1265,9 @@ static void *fb_thread(void *unused)
         fprintf(stderr, "  [FBWIN] no window: %s; the game runs on without"
                 " one\n", SDL_GetError());
         fflush(stderr);
+        xbox_SdlInitLock();
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        xbox_SdlInitUnlock();
         atomic_store(&s_failed, 1);
         atomic_store(&s_running, 0);
         return NULL;

@@ -568,13 +568,19 @@ static DWORD WINAPI sdl_thread(LPVOID arg)
     static SDL_Event got[PAD_EVQ];
     SDL_JoystickID *ids;
     int i, count;
+    bool ok;
     (void)arg;
 
     /* Read while the window is in the background (the host pad layer
      * decides whether the game hears them). */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
-    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+    /* The window and the sound output start their SDL parts on their own
+     * threads too: one at a time (win32_compat.h). */
+    xbox_SdlInitLock();
+    ok = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    xbox_SdlInitUnlock();
+    if (!ok) {
         fprintf(stderr, "[INPUT] SDL: no controllers (%s)\n", SDL_GetError());
         return 0;
     }

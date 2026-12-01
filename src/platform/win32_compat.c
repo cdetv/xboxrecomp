@@ -982,6 +982,12 @@ VOID GetSystemInfo(LPSYSTEM_INFO info)
     info->dwAllocationGranularity = 0x10000u;
 }
 
+/* SDL's subsystem counters have no lock (win32_compat.h). */
+static pthread_mutex_t s_sdl_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void xbox_SdlInitLock(void)   { pthread_mutex_lock(&s_sdl_init_lock); }
+void xbox_SdlInitUnlock(void) { pthread_mutex_unlock(&s_sdl_init_lock); }
+
 VOID SwitchToThread(void) { sched_yield(); }
 
 DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
