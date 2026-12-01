@@ -33,12 +33,13 @@
 #include <fnmatch.h>
 #endif
 
-/* File hooks for a title's own runtime code (Windows back end): told of each
- * file opened (host path, not directories), each successful read (the file
- * offset it started at and the bytes now in the buffer, which the hook may
- * change, e.g. to play an altered sound from a streamed bank) and each close.
- * NULL = none. They run on the thread doing the I/O. */
-void (*g_xbox_file_opened)(const wchar_t *host_path, HANDLE h);
+/* File hooks for a title's own runtime code (both back ends): told of each
+ * file opened (host path, not directories; wide on Windows, UTF-8 on POSIX),
+ * each successful read (the file offset it started at and the bytes now in
+ * the buffer, which the hook may change, e.g. to play an altered sound from a
+ * streamed bank) and each close. NULL = none. They run on the thread doing
+ * the I/O. */
+void (*g_xbox_file_opened)(const xbox_host_char *host_path, HANDLE h);
 void (*g_xbox_file_read)(HANDLE h, unsigned long long offset, void *buf,
                          unsigned long bytes);
 void (*g_xbox_file_closed)(HANDLE h);
@@ -1104,6 +1105,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         int part = xbox_partition_image_number(host_path);
         if (part)
             part_handle_add(*FileHandle, xbox_partition_image_bytes(part));
+        if (g_xbox_file_opened)
+            g_xbox_file_opened(host_path, *FileHandle);
     }
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1132,7 +1135,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
     ULONGLONG part_bytes = xbox_PartitionHandleBytes(FileHandle);
-    off_t start = part_bytes ? lseek(fd, 0, SEEK_CUR) : 0;
+    off_t start = (part_bytes || g_xbox_file_read) ? lseek(fd, 0, SEEK_CUR) : 0;
     ssize_t n = read(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
@@ -1157,6 +1160,8 @@ NTSTATUS __stdcall xbox_NtReadFile(
         IoStatusBlock->Status = STATUS_END_OF_FILE;
         return STATUS_END_OF_FILE;
     }
+    if (g_xbox_file_read && n > 0 && start >= 0)
+        g_xbox_file_read(FileHandle, (unsigned long long)start, Buffer, (unsigned long)n);
     IoStatusBlock->Status = STATUS_SUCCESS;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
@@ -1180,6 +1185,13 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     if (ByteOffset && ByteOffset->QuadPart >= 0)
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
+    /* Before the write, as on Windows: the hook may change the bytes. */
+    if (g_xbox_file_write && Buffer && Length) {
+        off_t at = lseek(fd, 0, SEEK_CUR);
+        if (at >= 0)
+            g_xbox_file_write(FileHandle, (unsigned long long)at, Buffer, Length);
+    }
+
     ssize_t n = write(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
@@ -1198,6 +1210,8 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
+        if (g_xbox_file_closed)
+            g_xbox_file_closed(Handle);
         part_handle_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
