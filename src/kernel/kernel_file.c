@@ -1093,6 +1093,11 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (fd < 0) {
         int e = errno;
         XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile FAILED: %s (errno=%d)", host_path, e);
+        /* The host side of a failed open (the bridge's [FILE] line follows with
+         * the status): which file on this disk, and why. Win32's codes for the
+         * two the bridge names, as the Windows backend leaves them. */
+        fprintf(stderr, "  [FILE] %s: %s\n", host_path, strerror(e));
+        g_xbox_last_file_error = e == ENOENT ? 2u : e == ENOTDIR ? 3u : (uint32_t)(10000 + e);
         if (IoStatusBlock) {
             IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
             IoStatusBlock->Information = 0;
