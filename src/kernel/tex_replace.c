@@ -20,7 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+/* With the GPU renderer, its only user (XBOX_D3D11: src/kernel/CMakeLists.txt).
+ * The PNGs are decoded by WIC, Windows only: Linux's decoder is open (N3.9). */
+#if defined(XBOX_D3D11)
 
 #define COBJMACROS
 #include <windows.h>

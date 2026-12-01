@@ -36,10 +36,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
+#if defined(XBOX_D3D11)
+
 #include <dxgi1_5.h>
 #include "vsync_d3d11.h"
 #include "host_info.h"

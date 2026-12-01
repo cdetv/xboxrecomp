@@ -13,11 +13,9 @@
 void xbox_SetAoTuning(float span, float luma, float floor_);
 void xbox_GetAoTuning(float *span, float *luma, float *floor_);
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
-#include <d3d11.h>
+#if defined(XBOX_D3D11)
 
 typedef struct {
     float zn, zf;           /* the camera's near and far planes */

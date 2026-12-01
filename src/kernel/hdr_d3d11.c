@@ -35,7 +35,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
+
+#if defined(XBOX_D3D11)
 
 #include "hdr_d3d11.h"
 #include <dxgi1_6.h>

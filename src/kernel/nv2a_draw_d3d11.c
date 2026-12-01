@@ -38,15 +38,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_pb_state.h"
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#if defined(_WIN32)
+#if defined(XBOX_D3D11)
 
-#define COBJMACROS
-#include <windows.h>
 #include <emmintrin.h>
-#include <d3d11_1.h>
-#include <d3dcompiler.h>
-#include <dxgi1_2.h>
 #include <dxgi1_4.h>    /* IDXGIAdapter3: video memory use */
 #include "postfx_d3d11.h"
 #include "dof_d3d11.h"

@@ -5,7 +5,7 @@
  * compiled; a program that fails to compile prints its HLSL anyway (the
  * first four).
  */
-#if defined(_WIN32)
+#if defined(XBOX_D3D11)
 #include "nv2a_vsh_gpu.h"
 #include "nv2a_vsh_hlsl.h"
 #include "nv2a_vsh_lit.h"
@@ -17,10 +17,7 @@
 #include <string.h>
 #include <ctype.h>
 
-#define COBJMACROS
-#include <windows.h>
-#include <d3d11_1.h>
-#include <d3dcompiler.h>
+#include "host_d3d11.h"     /* windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
 #define VSH_CACHE    512                /* programs kept */
 #define VSH_RUN_MAX  1024               /* vertices per stream-out pass */
@@ -1734,7 +1731,7 @@ void nv2a_vsh_gpu_input_stats(uint64_t *batches, uint64_t *bytes,
     *wraps = s_in_wraps;
 }
 
-#else /* !_WIN32: the GPU vertex-program path comes with DXVK (N3.9) */
+#else /* !XBOX_D3D11: Linux without XBOXRECOMP_DXVK */
 #include <stdint.h>
 
 void nv2a_vsh_gpu_precompile_stats(uint32_t *compiled, uint32_t *had,
@@ -1755,4 +1752,4 @@ void nv2a_vsh_gpu_draw_stats(uint32_t *compiled, uint32_t *failed,
     if (ms) *ms = 0.0;
 }
 
-#endif /* _WIN32 */
+#endif /* XBOX_D3D11 */
