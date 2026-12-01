@@ -98,9 +98,10 @@ if(WIN32)
                           d3d11 dxgi dxguid d3dcompiler
                           windowscodecs ole32 uuid)
 else()
-    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
-    find_package(OpenSSL REQUIRED)
-    target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
+    # Linux: platform layer (POSIX host primitives). No OpenSSL: kernel_crypto.c's
+    # SHA-1 / RC4 / HMAC are its own software code on every host (a Linux game
+    # build linked libcrypto.so.3 but took none of its symbols).
+    target_link_libraries(xbox_kernel PUBLIC platform)
     if(XBOXRECOMP_DXVK)
         target_link_libraries(xbox_kernel PRIVATE xbox_dxvk xbox_vkd3d_shader)
         # Texture packs on Linux: tex_replace.c's twin, PNGs through SDL3.
