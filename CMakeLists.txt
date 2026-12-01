@@ -41,6 +41,44 @@ if(NOT WIN32)
     endif()
 endif()
 
+# Linux: the GPU renderer (src/kernel/*_d3d11.c, nv2a_vsh_gpu.c,
+# tex_replace.c) on DXVK-native (D3D11 and DXGI on Vulkan), its run-time
+# HLSL compiler on vkd3d-shader. Off (the default): Linux has the software
+# renderer only. The renderer's files test XBOX_D3D11, which the kernel
+# library defines on Windows always and on Linux with this option. Both are
+# found through CMAKE_PREFIX_PATH: DXVK-native's release (its usr/, headers
+# in include/dxvk; its pkg-config files carry the prefix of the machine that
+# built it, so they are not used) and vkd3d's install prefix.
+if(NOT WIN32)
+    option(XBOXRECOMP_DXVK
+        "Linux: build the D3D11 renderer on DXVK-native + vkd3d-shader" OFF)
+    if(XBOXRECOMP_DXVK)
+        # windows_base.h: DXVK-native's own header, so a MinGW or Wine
+        # d3d11.h elsewhere on the path is not taken for it.
+        find_path(XBOXRECOMP_DXVK_INCLUDE_DIR windows_base.h
+            PATH_SUFFIXES dxvk REQUIRED)
+        find_library(XBOXRECOMP_DXVK_D3D11_LIB dxvk_d3d11 REQUIRED)
+        find_library(XBOXRECOMP_DXVK_DXGI_LIB dxvk_dxgi REQUIRED)
+        find_path(XBOXRECOMP_VKD3D_INCLUDE_DIR vkd3d_shader.h
+            PATH_SUFFIXES vkd3d REQUIRED)
+        find_library(XBOXRECOMP_VKD3D_SHADER_LIB vkd3d-shader REQUIRED)
+        message(STATUS "xboxrecomp: D3D11 renderer on DXVK-native "
+            "(${XBOXRECOMP_DXVK_INCLUDE_DIR}) + vkd3d-shader "
+            "(${XBOXRECOMP_VKD3D_SHADER_LIB})")
+        # SYSTEM: their headers' warnings are not ours.
+        add_library(xbox_dxvk INTERFACE)
+        target_include_directories(xbox_dxvk SYSTEM INTERFACE
+            ${XBOXRECOMP_DXVK_INCLUDE_DIR})
+        target_link_libraries(xbox_dxvk INTERFACE
+            ${XBOXRECOMP_DXVK_D3D11_LIB} ${XBOXRECOMP_DXVK_DXGI_LIB})
+        add_library(xbox_vkd3d_shader INTERFACE)
+        target_include_directories(xbox_vkd3d_shader SYSTEM INTERFACE
+            ${XBOXRECOMP_VKD3D_INCLUDE_DIR})
+        target_link_libraries(xbox_vkd3d_shader INTERFACE
+            ${XBOXRECOMP_VKD3D_SHADER_LIB})
+    endif()
+endif()
+
 add_subdirectory(src/platform)
 
 # Core: Xbox kernel replacement (memory layout, file I/O, threading, sync)
