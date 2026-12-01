@@ -1409,7 +1409,8 @@ void xbox_OhciInit(void)
                                 &old_protect)) {
                 s_enabled = 0;
                 fprintf(stderr, "  OHCI: cannot trap 0x%08X (error %lu); "
-                                "disabled\n", s_hc[i].base, GetLastError());
+                                "disabled\n", s_hc[i].base,
+                                (unsigned long)GetLastError());
                 return;
             }
         }

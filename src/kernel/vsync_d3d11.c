@@ -437,7 +437,8 @@ static void follow_mon_hz(IDXGISwapChain1 *swap)
         hz = (LONG)mode;
     if (InterlockedExchange(&s_mon_hz, hz) != hz)
         fprintf(stderr, "[VSYNC] monitor %ld Hz: frame rate cap %ld (on),"
-                " %ld (vrr)%c", hz, hz, hz ? hz - VRR_MARGIN : 0, 10);
+                " %ld (vrr)%c", (long)hz, (long)hz,
+                (long)(hz ? hz - VRR_MARGIN : 0), 10);
 }
 
 /* The highest frame rate worth running at: on = the monitor's refresh

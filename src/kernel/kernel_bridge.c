@@ -2119,7 +2119,7 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
             static LONG shown;
             if (InterlockedIncrement(&shown) <= 40) {
                 fprintf(stderr, "  [KERNEL] DPC 0x%08X routine 0x%08X ran %llu ms\n",
-                        dpc_va, routine, ms);
+                        dpc_va, routine, (unsigned long long)ms);
                 fflush(stderr);
             }
         }
@@ -3337,7 +3337,7 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
                 } else if (swm_codes() && !pgraph_w1c_install(h, tid)) {
                     fprintf(stderr, "  [KERNEL] timer thread: no write breakpoint"
                             " on PGRAPH_INTR (error %lu); a PGRAPH trap may be"
-                            " handled twice\n", GetLastError());
+                            " handled twice\n", (unsigned long)GetLastError());
                     fflush(stderr);
                 }
                 ResumeThread(h);

@@ -903,7 +903,8 @@ static void cache_save(uint64_t key, const void *code, size_t n)
     int ok;
 
     cache_path(path, sizeof path, key);
-    snprintf(tmp, sizeof tmp, "%s.%lu", path, GetCurrentThreadId());
+    snprintf(tmp, sizeof tmp, "%s.%lu", path,
+             (unsigned long)GetCurrentThreadId());
     if (fopen_s(&f, tmp, "wb") || !f)
         return;
     ok = fwrite(code, 1, n, f) == n;

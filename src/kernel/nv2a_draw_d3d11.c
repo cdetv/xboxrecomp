@@ -2075,7 +2075,8 @@ static ID3DBlob *compile_src_ex(const char *src, const char *entry,
         /* Written beside its name and renamed, so a run that stops halfway
          * never leaves a short file to be loaded next time. */
         if (path[0]) {
-            snprintf(tmp, sizeof tmp, "%s.%lu", path, GetCurrentThreadId());
+            snprintf(tmp, sizeof tmp, "%s.%lu", path,
+                     (unsigned long)GetCurrentThreadId());
             if (!fopen_s(&f, tmp, "wb") && f) {
                 size_t n = ID3D10Blob_GetBufferSize(code);
                 int ok = fwrite(ID3D10Blob_GetBufferPointer(code), 1, n, f) == n;
@@ -2398,11 +2399,11 @@ static void ps_pre_done(int kind)
                 " compile threads), %ld of them compiled (not in the cache),"
                 " %ld first wanted by a draw, %ld not in the cache (made"
                 " when drawn), %ld failed%c",
-                s_pss_pre_loaded + s_pss_pre_compiled, s_pss_listed,
+                (long)(s_pss_pre_loaded + s_pss_pre_compiled), s_pss_listed,
                 (double)(t.QuadPart - s_pss_pre_t0.QuadPart) * 1000.0
                 / fq.QuadPart, (double)s_pss_pre_us / 1e6,
-                s_pss_pre_compiled, s_pss_pre_drawn, s_pss_pre_missing,
-                s_pss_pre_failed, 10);
+                (long)s_pss_pre_compiled, (long)s_pss_pre_drawn,
+                (long)s_pss_pre_missing, (long)s_pss_pre_failed, 10);
     }
 }
 
@@ -10717,15 +10718,16 @@ static void d3d_report(void)
                 " of compile threads; batches %llu with their own shader,"
                 " %llu with the one (theirs not ready); %u listed at the"
                 " start, %ld of them loaded ahead, %ld compiled ahead%c",
-                s_pss_seen, s_pss_compiled, s_pss_loaded, s_pss_failed,
-                (double)s_pss_us / 1e6, (unsigned long long)s_pss_draws,
+                s_pss_seen, (long)s_pss_compiled, (long)s_pss_loaded,
+                (long)s_pss_failed, (double)s_pss_us / 1e6,
+                (unsigned long long)s_pss_draws,
                 (unsigned long long)s_pss_waits, s_pss_listed,
-                s_pss_pre_loaded, s_pss_pre_compiled, 10);
+                (long)s_pss_pre_loaded, (long)s_pss_pre_compiled, 10);
     if (s_names_pp || s_names_raw)
         fprintf(stderr, "[GPU] d3d11: shader cache names: %ld from the"
                 " preprocessed source (%.0f ms preprocessing), %ld from the"
-                " raw source (preprocessing failed)%c", s_names_pp,
-                (double)s_names_us / 1000.0, s_names_raw, 10);
+                " raw source (preprocessing failed)%c", (long)s_names_pp,
+                (double)s_names_us / 1000.0, (long)s_names_raw, 10);
     if (s_stat.dof_drawn || s_stat.dof_skipped)
         fprintf(stderr, "[GPU] d3d11: host depth of field: %u drawn, %u not"
                 " (no surface, depth buffer or shaders)%c", s_stat.dof_drawn,
