@@ -7,10 +7,11 @@
 #
 # Three targets (apu_host.h explains the split):
 #   xbox_apu_emu  the APU itself (LGPL, from xemu) + its audio output
-#   xemu_apu      Windows: those objects as xemu_apu.dll, which the game's
-#                 build copies next to its .exe (templates/new-game)
-#   xbox_apu      what the .exe links: the host table, the DLL loader and
-#                 the register trap; elsewhere the APU objects themselves
+#   xemu_apu      those objects as xemu_apu.dll (Windows) or libxemu_apu.so
+#                 (POSIX), which the game's build copies next to its program
+#                 (templates/new-game)
+#   xbox_apu      what the program links: the host table, the library's
+#                 loader and the register trap
 # xbox_apu_emu_static: the APU objects as a static library, for tests that
 # call into the APU directly.
 
@@ -84,8 +85,26 @@ if(WIN32)
     # Loaded at run time, not linked: built whenever the runtime is.
     add_dependencies(xbox_apu xemu_apu)
 else()
-    target_sources(xbox_apu PRIVATE $<TARGET_OBJECTS:xbox_apu_emu>)
-    target_link_libraries(xbox_apu PUBLIC ${_apu_emu_libs})
+    # libxemu_apu.so, loaded with dlopen (apu_loader.c), so a player can swap
+    # in one built from changed sources (LGPL), as xemu_apu.dll on Windows.
+    # Only xemu_apu_connect is exported (xemu_apu.map). The Win32 layer is
+    # not linked in: the library uses the program's (one handle table, one
+    # SDL start lock), which the program exports, xemu_apu.dynlist below.
+    add_library(xemu_apu SHARED $<TARGET_OBJECTS:xbox_apu_emu>)
+    target_link_libraries(xemu_apu PRIVATE ${XBOXRECOMP_SDL3_TARGET} m)
+    target_link_options(xemu_apu PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/xemu_apu.map")
+    # Its libSDL3.so.0 is the one the program loaded already; a search path
+    # of its own folder only (no build-tree path in a file that ships).
+    set_target_properties(xemu_apu PROPERTIES
+        LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/xemu_apu.map
+        BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+    add_dependencies(xbox_apu xemu_apu)
+    # The program that links xbox_apu exports the Win32-layer functions the
+    # library calls (a dlopen error names any one missing from the list).
+    target_link_libraries(xbox_apu PUBLIC ${CMAKE_DL_LIBS})
+    target_link_options(xbox_apu INTERFACE
+        "LINKER:--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/xemu_apu.dynlist")
 endif()
 
 if(MSVC)
