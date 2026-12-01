@@ -103,6 +103,9 @@ else()
     target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
     if(XBOXRECOMP_DXVK)
         target_link_libraries(xbox_kernel PRIVATE xbox_dxvk xbox_vkd3d_shader)
+        # Texture packs on Linux: tex_replace.c's twin, PNGs through SDL3.
+        target_sources(xbox_kernel PRIVATE tex_replace_posix.c)
+        target_link_libraries(xbox_kernel PRIVATE ${XBOXRECOMP_SDL3_TARGET})
     endif()
 endif()
 

@@ -23,12 +23,22 @@ extern "C" {
 #endif
 
 /* ---- Constants --------------------------------------------------------- */
+/* Guarded where DXVK-native's <windows.h> (XBOX_WINNT_DXVK, xbox_winnt.h)
+ * has them too, with the same values. */
+#ifndef WAIT_OBJECT_0
 #define WAIT_OBJECT_0        0x00000000u
+#endif
 #define WAIT_ABANDONED_0     0x00000080u
+#ifndef WAIT_ABANDONED
 #define WAIT_ABANDONED       0x00000080u
+#endif
 #define WAIT_IO_COMPLETION   0x000000C0u
+#ifndef WAIT_TIMEOUT
 #define WAIT_TIMEOUT         0x00000102u
+#endif
+#ifndef WAIT_FAILED
 #define WAIT_FAILED          0xFFFFFFFFu
+#endif
 #define MAXIMUM_WAIT_OBJECTS 64
 #ifndef INFINITE
 #define INFINITE             0xFFFFFFFFu
@@ -45,8 +55,12 @@ extern "C" {
 #define THREAD_PRIORITY_HIGHEST       2
 #define THREAD_PRIORITY_TIME_CRITICAL 15
 
+#ifndef DUPLICATE_CLOSE_SOURCE
 #define DUPLICATE_CLOSE_SOURCE   0x00000001u
+#endif
+#ifndef DUPLICATE_SAME_ACCESS
 #define DUPLICATE_SAME_ACCESS    0x00000002u
+#endif
 
 #define WT_EXECUTEONLYONCE       0x00000008u
 #define WT_EXECUTEDEFAULT        0x00000000u
@@ -103,6 +117,7 @@ LONG InterlockedOr(volatile LONG *Dest, LONG Value);
 LONG InterlockedAnd(volatile LONG *Dest, LONG Value);
 LONG InterlockedXor(volatile LONG *Dest, LONG Value);
 LONGLONG InterlockedExchange64(volatile LONGLONG *Target, LONGLONG Value);
+LONGLONG InterlockedAdd64(volatile LONGLONG *Addend, LONGLONG Value);   /* the new value */
 /* Full fence (Windows' MemoryBarrier). */
 #ifndef MemoryBarrier
 #define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
@@ -154,20 +169,29 @@ int         w32_handle_fd(HANDLE h);
 const char *w32_handle_path(HANDLE h);
 
 /* ---- Events ----------------------------------------------------------- */
+/* XBOX_WINNT_DXVK (a GPU renderer file, xbox_winnt.h): WCHAR is DXVK's
+ * 32-bit wchar_t there, so the ...W calls below, which take the 16-bit one,
+ * are left out of such files. */
 HANDLE CreateEventA(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, BOOL initialState, LPCSTR name);
+#if !defined(XBOX_WINNT_DXVK)
 HANDLE CreateEventW(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, BOOL initialState, LPCWSTR name);
+#endif
 BOOL   SetEvent(HANDLE h);
 BOOL   ResetEvent(HANDLE h);
 BOOL   PulseEvent(HANDLE h);
 
 /* ---- Semaphores ------------------------------------------------------- */
 HANDLE CreateSemaphoreA(LPSECURITY_ATTRIBUTES sa, LONG initial, LONG maximum, LPCSTR name);
+#if !defined(XBOX_WINNT_DXVK)
 HANDLE CreateSemaphoreW(LPSECURITY_ATTRIBUTES sa, LONG initial, LONG maximum, LPCWSTR name);
+#endif
 BOOL   ReleaseSemaphore(HANDLE h, LONG releaseCount, PLONG previousCount);
 
 /* ---- Mutexes ---------------------------------------------------------- */
 HANDLE CreateMutexA(LPSECURITY_ATTRIBUTES sa, BOOL initialOwner, LPCSTR name);
+#if !defined(XBOX_WINNT_DXVK)
 HANDLE CreateMutexW(LPSECURITY_ATTRIBUTES sa, BOOL initialOwner, LPCWSTR name);
+#endif
 BOOL   ReleaseMutex(HANDLE h);
 
 /* ---- Waiting ---------------------------------------------------------- */
@@ -218,6 +242,12 @@ typedef struct _SYSTEM_INFO {
     WORD      wProcessorRevision;
 } SYSTEM_INFO, *LPSYSTEM_INFO;
 VOID   GetSystemInfo(LPSYSTEM_INFO info);
+/* The logical processors online, as GetSystemInfo counts them; one group
+ * here, so every group number gives the same count. */
+#ifndef ALL_PROCESSOR_GROUPS
+#define ALL_PROCESSOR_GROUPS 0xFFFFu
+#endif
+DWORD  GetActiveProcessorCount(WORD group);
 /* Not Win32: SDL's subsystem start and stop (SDL_InitSubSystem /
  * SDL_QuitSubSystem) count with plain variables, no lock, and SDL wants them
  * on one thread; the toolkit starts its SDL parts on several (the window, the
@@ -251,15 +281,19 @@ BOOL   TrySubmitThreadpoolCallback(PTP_SIMPLE_CALLBACK callback,
 
 /* ---- Waitable timers --------------------------------------------------- */
 typedef VOID (*PTIMERAPCROUTINE)(PVOID arg, DWORD lowValue, DWORD highValue);
+#if !defined(XBOX_WINNT_DXVK)
 HANDLE CreateWaitableTimerW(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, LPCWSTR name);
+#endif
 BOOL   SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
                         PTIMERAPCROUTINE completion, PVOID arg, BOOL resume);
 BOOL   CancelWaitableTimer(HANDLE h);
 #define TIMER_ALL_ACCESS 0x1F0003u
+#if !defined(XBOX_WINNT_DXVK)
 /* POSIX: no high-resolution timer object; NULL makes callers use CreateWaitableTimerW. */
 static inline HANDLE CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES sa, LPCWSTR name,
                                             DWORD flags, DWORD access)
 { (void)sa; (void)name; (void)flags; (void)access; return NULL; }
+#endif
 
 /* ---- Heap ------------------------------------------------------------- */
 HANDLE GetProcessHeap(void);
@@ -287,7 +321,9 @@ BOOL  QueryPerformanceFrequency(PLARGE_INTEGER freq);
 
 /* ---- Misc ------------------------------------------------------------- */
 VOID  OutputDebugStringA(LPCSTR str);
+#if !defined(XBOX_WINNT_DXVK)
 VOID  OutputDebugStringW(LPCWSTR str);
+#endif
 VOID  ExitProcess(UINT exitCode);
 BOOL  IsDebuggerPresent(void);
 VOID  DebugBreak(void);
@@ -326,9 +362,11 @@ unsigned int _clearfp(void);   /* clear pending FPU exception flags */
 HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share,
                    LPSECURITY_ATTRIBUTES sa, DWORD disp,
                    DWORD flags, HANDLE templ);
+#if !defined(XBOX_WINNT_DXVK)
 HANDLE CreateFileW(LPCWSTR name, DWORD access, DWORD share,
                    LPSECURITY_ATTRIBUTES sa, DWORD disp,
                    DWORD flags, HANDLE templ);
+#endif
 BOOL   ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD nread, void *overlapped);
 BOOL   WriteFile(HANDLE h, LPCVOID buf, DWORD len, LPDWORD nwritten, void *overlapped);
 DWORD  GetFileSize(HANDLE h, LPDWORD high);
@@ -417,6 +455,13 @@ BOOL   AllowSetForegroundWindow(DWORD pid);
 #endif
 DWORD  GetTempPathA(DWORD buflen, LPSTR buf);
 BOOL   FlushFileBuffers(HANDLE h);
+/* Last access / last write time of an open file (futimens); NULL leaves one
+ * as it is. Linux keeps no settable creation time: that one is ignored. */
+#ifndef FILE_WRITE_ATTRIBUTES
+#define FILE_WRITE_ATTRIBUTES 0x00000100u
+#endif
+BOOL   SetFileTime(HANDLE h, const FILETIME *creation, const FILETIME *access,
+                   const FILETIME *write);
 
 /* ---- Keyboard + window helpers (stubs on POSIX) --------------------- */
 SHORT GetAsyncKeyState(int vKey);
@@ -545,10 +590,12 @@ DWORD XInputGetState(DWORD idx, XINPUT_STATE *state);
 #define XINPUT_GAMEPAD_Y              0x8000
 #define XINPUT_DEVTYPE_GAMEPAD        0x01
 #define XINPUT_DEVSUBTYPE_GAMEPAD     0x01
+#if !defined(XBOX_WINNT_DXVK)
 int   MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR mb, int mbCount,
                           LPWSTR wide, int wideCount);
 int   WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR wide, int wideCount,
                           LPSTR mb, int mbCount, LPCSTR defChar, PBOOL usedDef);
+#endif
 
 /* ---- Win32 error codes (subset used by RtlNtStatusToDosError) --------- */
 #define ERROR_SUCCESS                 0u
@@ -705,8 +752,10 @@ BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX buffer);
 #define FILE_MAP_ALL_ACCESS  0x000F001Fu
 HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name);
+#if !defined(XBOX_WINNT_DXVK)
 HANDLE CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCWSTR name);
+#endif
 LPVOID MapViewOfFile(HANDLE mapping, DWORD access,
                      DWORD offHigh, DWORD offLow, SIZE_T count);
 LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access,
@@ -726,15 +775,30 @@ int _strnicmp(const char *a, const char *b, SIZE_T n);
 /* strtok_s takes the same (str, delim, context) arguments as POSIX strtok_r
  * and returns the same thing, so the name is all that differs. */
 #define strtok_s strtok_r
+/* fopen_s / sscanf_s, declared only in the GPU renderer's files
+ * (XBOX_WINNT_DXVK): a game may bring its own (Conker's compat_msvc.h:
+ * static functions of the same names), and other files need no <stdio.h>
+ * from here. xbox_fopen_s takes Windows paths like the file calls here ('\'
+ * becomes '/'); xbox_sscanf_s drops the buffer size after each %c / %s / %[
+ * pointer and keeps it as the field's width limit (win32_compat.c). */
+#if defined(XBOX_WINNT_DXVK)
+#include <stdio.h>
+int xbox_fopen_s(FILE **f, const char *path, const char *mode);
+int xbox_sscanf_s(const char *str, const char *fmt, ...);
+#define fopen_s  xbox_fopen_s
+#define sscanf_s xbox_sscanf_s
+#endif
 
 /* ---- Wide-string helpers (operate on the 16-bit Xbox WCHAR) ----------
  * Named xbox_wcs* (not macros over wcs*) so they never collide with the
  * 32-bit-wchar_t CRT functions in <wchar.h>. On Windows xbox_winnt.h maps
  * these names to the real CRT functions. */
+#if !defined(XBOX_WINNT_DXVK)
 SIZE_T xbox_wcslen(const WCHAR *s);
 int    xbox_wcsncmp(const WCHAR *a, const WCHAR *b, SIZE_T n);
 WCHAR *xbox_wcscat(WCHAR *dst, const WCHAR *src);
 WCHAR *xbox_wcscpy(WCHAR *dst, const WCHAR *src);
+#endif
 
 /* ---- Time conversion ------------------------------------------------- */
 BOOL SystemTimeToFileTime(const SYSTEMTIME *st, LPFILETIME ft);

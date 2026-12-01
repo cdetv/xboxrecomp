@@ -42,6 +42,9 @@
 #include "hdr_d3d11.h"
 #include <dxgi1_6.h>
 
+/* The window facade (fb_present.c / fb_present_sdl3.c). */
+extern void *xbox_FramebufferWindowMonitor(void *hwnd);
+
 /* ---- settings ------------------------------------------------------------- */
 
 #define PAPER_LO   80.0f
@@ -240,7 +243,14 @@ static int s_probed;
 
 /* Windows' SDR content brightness for the monitor whose GDI name is gdi
  * (\\.\DISPLAYn), in nits; 0 when it cannot be read (before Windows 10
- * 1709, or under Wine). */
+ * 1709, under Wine, or on native Linux, which has no such setting). */
+#if !defined(_WIN32)
+static float sdr_white(const WCHAR *gdi)
+{
+    (void)gdi;
+    return 0.0f;
+}
+#else
 static float sdr_white(const WCHAR *gdi)
 {
     UINT32 np = 0, nm = 0, i;
@@ -280,6 +290,7 @@ static float sdr_white(const WCHAR *gdi)
     free(mi);
     return nits;
 }
+#endif
 
 /* Monitor mon as DXGI describes it, through a factory made now: one made
  * before Windows HDR was turned on or off still describes the old state. */
@@ -309,8 +320,13 @@ static void probe(HMONITOR mon, HdrMonitor *m)
             IDXGIOutput6 *o6 = NULL;
             if (SUCCEEDED(IDXGIOutput_GetDesc(o, &d)) && d.Monitor == mon) {
                 found = 1;
+#if defined(_WIN32)
                 WideCharToMultiByte(CP_UTF8, 0, d.DeviceName, -1, m->name,
                                     (int)sizeof m->name, NULL, NULL);
+#else
+                /* DXVK's WCHAR is the 32-bit wchar_t here. */
+                snprintf(m->name, sizeof m->name, "%ls", d.DeviceName);
+#endif
                 if (SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput6,
                                                          (void **)&o6))) {
                     DXGI_OUTPUT_DESC1 d1;
@@ -333,7 +349,7 @@ static void probe(HMONITOR mon, HdrMonitor *m)
 
 int hdr_follow(HWND hwnd, HdrMonitor *m)
 {
-    HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    HMONITOR mon = hwnd ? (HMONITOR)xbox_FramebufferWindowMonitor(hwnd)
                         : NULL;
     HdrMonitor now;
 

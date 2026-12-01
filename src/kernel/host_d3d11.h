@@ -31,6 +31,15 @@
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
+#if !defined(_WIN32)
+/* Linux: DXVK-native's <windows.h> first, then the toolkit's own Win32 layer
+ * (xbox_winnt.h + win32_compat.h: critical sections, events, threads, files,
+ * timers) on top of it, leaving DXVK the types both define
+ * (XBOX_WINNT_DXVK, see xbox_winnt.h). */
+#define XBOX_WINNT_DXVK 1
+#include <windows.h>
+#include "xbox_winnt.h"
+#endif
 #include <windows.h>
 #include <d3d11_1.h>
 #include <dxgi1_2.h>

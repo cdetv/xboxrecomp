@@ -67,6 +67,10 @@ extern void xbox_FramebufferWindowOnFrame(int on);
 extern void xbox_FramebufferWindowReplace(void);
 extern int xbox_HostIsWine(void);
 extern int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h);
+/* The window facade (fb_present.c / fb_present_sdl3.c): no window calls here. */
+extern int xbox_FramebufferWindowClientSize(void *hwnd, int *w, int *h);
+extern int xbox_FramebufferWindowFocus(void *hwnd);
+extern int xbox_FramebufferWindowMinimized(void *hwnd);
 extern void xbox_FitAspect(int cw, int ch, int w, int h, int *x, int *y,
                            int *fw, int *fh);
 extern void xbox_Nv2aIdle(DWORD ms);
@@ -312,6 +316,7 @@ static int present_on_window(void)
     static int on = -1;
 
     if (on < 0) {
+#if defined(_WIN32)
         const char *e = getenv("RECOMP_PRESENT_ON_WINDOW");
         int wine = xbox_HostIsWine();
         on = e && *e ? atoi(e) != 0 : wine;
@@ -319,6 +324,13 @@ static int present_on_window(void)
                 "WINDOW=%d, %s)%c", on ? "the frame window, the picture"
                 " fitted on black" : "the picture's view", on,
                 e && *e ? "set" : wine ? "Wine" : "Windows", 10);
+#else
+        /* Linux: the SDL3 window has no child view (fb_present_sdl3.c), so
+         * the swap chain is always on the window itself. */
+        on = 1;
+        fprintf(stderr, "[GPU] d3d11: swap chain on the window, the picture"
+                " fitted on black (Linux: no child view)%c", 10);
+#endif
     }
     return on;
 }
@@ -1112,16 +1124,21 @@ static int ensure_swap_chain(void)
     view = (HWND)xbox_FramebufferWindowGpuView(s_bb_w, s_bb_h);
     if (!view)
         view = hwnd;
+#if defined(_WIN32)
     s_excl = frame && view != hwnd;
+#else
+    s_excl = frame;             /* no child view: the window is the frame */
+#endif
 
     memset(&d, 0, sizeof d);
     d.Width = s_bb_w;
     d.Height = s_bb_h;
     if (s_excl) {
-        RECT r;
-        if (GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0) {
-            d.Width = (UINT)r.right;
-            d.Height = (UINT)r.bottom;
+        int cw, ch;
+        if (xbox_FramebufferWindowClientSize(hwnd, &cw, &ch) && cw > 0
+            && ch > 0) {
+            d.Width = (UINT)cw;
+            d.Height = (UINT)ch;
         }
     }
     d.Format = swap_format();
@@ -1216,9 +1233,8 @@ static void apply_display_mode(void)
     int excl = !s_excl_broken && xbox_FramebufferWindowExclusive();
     int frame = !s_excl_broken && (excl || present_on_window());
     HWND hwnd = (HWND)xbox_FramebufferWindowHandle();
-    HWND fg;
+    int focus, cw, ch;
     BOOL fs = FALSE;
-    RECT r;
 
     if (anyfocus < 0)
         anyfocus = getenv("RECOMP_EXCLUSIVE_ANYFOCUS")
@@ -1252,8 +1268,8 @@ static void apply_display_mode(void)
             resize_out();
             xbox_FramebufferWindowReplace();
         }
-        if (GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0
-            && ((uint32_t)r.right != s_out_w || (uint32_t)r.bottom != s_out_h))
+        if (xbox_FramebufferWindowClientSize(hwnd, &cw, &ch) && cw > 0
+            && ch > 0 && ((uint32_t)cw != s_out_w || (uint32_t)ch != s_out_h))
             resize_out();
         return;
     }
@@ -1265,8 +1281,9 @@ static void apply_display_mode(void)
         s_excl_on = 0;
         resize_out();
     }
-    fg = GetForegroundWindow();
-    if (!s_excl_on && (fg == hwnd || (anyfocus && !fg)) && !IsIconic(hwnd)
+    focus = xbox_FramebufferWindowFocus(hwnd);
+    if (!s_excl_on && (focus > 0 || (anyfocus && focus < 0))
+        && !xbox_FramebufferWindowMinimized(hwnd)
         && GetTickCount64() >= s_excl_retry) {
         HRESULT hr = IDXGISwapChain1_SetFullscreenState(s_swap, TRUE, NULL);
         if (SUCCEEDED(hr)) {
@@ -1283,8 +1300,8 @@ static void apply_display_mode(void)
     }
     /* Taken or not, the buffer follows the window (moved to another
      * monitor while windowed by Windows). */
-    if (GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0
-        && ((uint32_t)r.right != s_out_w || (uint32_t)r.bottom != s_out_h))
+    if (xbox_FramebufferWindowClientSize(hwnd, &cw, &ch) && cw > 0 && ch > 0
+        && ((uint32_t)cw != s_out_w || (uint32_t)ch != s_out_h))
         resize_out();
 }
 
@@ -1293,20 +1310,20 @@ static void apply_display_mode(void)
 static void canvas_to_out(void)
 {
     static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    int x, y, w, h;
-    RECT c;
+    int x, y, w, h, cw, ch;
     HWND hwnd = (HWND)xbox_FramebufferWindowHandle();
 
     if (!s_out_rtv || !s_canvas)
         return;
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_out_rtv, black);
     if (xbox_FramebufferWindowGpuViewRect(&x, &y, &w, &h) && hwnd
-        && GetClientRect(hwnd, &c) && c.right > 0 && c.bottom > 0) {
+        && xbox_FramebufferWindowClientSize(hwnd, &cw, &ch) && cw > 0
+        && ch > 0) {
         /* Client pixels to buffer pixels: the same while they match. */
-        x = (int)((long long)x * s_out_w / c.right);
-        w = (int)((long long)w * s_out_w / c.right);
-        y = (int)((long long)y * s_out_h / c.bottom);
-        h = (int)((long long)h * s_out_h / c.bottom);
+        x = (int)((long long)x * s_out_w / cw);
+        w = (int)((long long)w * s_out_w / cw);
+        y = (int)((long long)y * s_out_h / ch);
+        h = (int)((long long)h * s_out_h / ch);
     } else {
         xbox_FitAspect((int)s_out_w, (int)s_out_h, (int)s_bb_w, (int)s_bb_h,
                        &x, &y, &w, &h);
@@ -11314,6 +11331,12 @@ const Nv2aPbBackend *nv2a_pb_backend_d3d11_open(int shadow)
     IDXGIAdapter *adapter = NULL;
     HRESULT hr;
 
+#if !defined(_WIN32)
+    /* DXVK-native presents through its SDL3 window back end (the window is
+     * fb_present_sdl3.c's SDL_Window *); it reads this at its first DXGI /
+     * D3D11 call. A value already set wins. */
+    setenv("DXVK_WSI_DRIVER", "SDL3", 0);
+#endif
     {
         const char *dbg = getenv("RECOMP_D3D_DEBUG");
         hr = E_FAIL;

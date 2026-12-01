@@ -16,4 +16,9 @@ else()
     # fb_present.c keeps only what both share there.
     target_sources(xbox_video PRIVATE fb_present_sdl3.c)
     target_link_libraries(xbox_video PRIVATE ${XBOXRECOMP_SDL3_TARGET} platform)
+    # With the GPU renderer (XBOXRECOMP_DXVK) the window can be its Vulkan
+    # window: fb_present_sdl3.c tests XBOX_D3D11 as the renderer does.
+    if(XBOXRECOMP_DXVK)
+        target_compile_definitions(xbox_video PRIVATE XBOX_D3D11)
+    endif()
 endif()

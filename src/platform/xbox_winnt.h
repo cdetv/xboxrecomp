@@ -87,6 +87,18 @@ static inline void xbox_path_normalize(char *p)
 #include <stdarg.h>
 #include <string.h>   /* windows.h users relied on string.h being visible */
 
+/* XBOX_WINNT_DXVK: a GPU renderer file on Linux (src/kernel/host_d3d11.h
+ * defines it before including this). DXVK-native's own <windows.h> comes
+ * first then and owns the types it shares with this header but spells
+ * differently: WCHAR (its wchar_t, 32-bit here; its DXGI structs hold
+ * wchar_t strings), the struct tags of RECT / POINT / SIZE / GUID /
+ * LARGE_INTEGER (the same layouts: checked below) and REFGUID / REFIID /
+ * REFCLSID (macros there). win32_compat.h leaves out its wide-character
+ * calls then (they take this header's 16-bit WCHAR). Native Linux N3.9. */
+#if defined(XBOX_WINNT_DXVK)
+#include <windows.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -175,8 +187,10 @@ typedef struct _CONTEXT {
 typedef void              *PCONTEXT;
 #endif
 /* Xbox/UTF-16 wide char is 16-bit, unlike the 32-bit Linux wchar_t. */
+#if !defined(XBOX_WINNT_DXVK)
 typedef uint16_t           WCHAR, *PWCHAR, *LPWSTR, *PWSTR;
 typedef const uint16_t    *LPCWSTR, *PCWSTR;
+#endif
 
 /* Narrow string pointers */
 typedef char              *LPSTR,  *PSTR;
@@ -202,11 +216,15 @@ typedef LONG               HRESULT;
 typedef LONG               NTSTATUS;
 
 /* ---- LARGE_INTEGER / ULARGE_INTEGER ------------------------------------ */
+#if !defined(XBOX_WINNT_DXVK)
 typedef union _LARGE_INTEGER {
     struct { DWORD LowPart; LONG  HighPart; };
     struct { DWORD LowPart; LONG  HighPart; } u;
     LONGLONG QuadPart;
 } LARGE_INTEGER, *PLARGE_INTEGER;
+#else
+typedef LARGE_INTEGER *PLARGE_INTEGER;
+#endif
 
 typedef union _ULARGE_INTEGER {
     struct { DWORD LowPart; DWORD HighPart; };
@@ -215,6 +233,7 @@ typedef union _ULARGE_INTEGER {
 } ULARGE_INTEGER, *PULARGE_INTEGER;
 
 /* ---- GUID -------------------------------------------------------------- */
+#if !defined(XBOX_WINNT_DXVK)
 typedef struct _GUID {
     uint32_t Data1;
     uint16_t Data2;
@@ -223,6 +242,10 @@ typedef struct _GUID {
 } GUID, *LPGUID, *PGUID;
 typedef GUID IID, CLSID;
 typedef const GUID *REFGUID, *REFIID, *REFCLSID;
+#else
+typedef GUID *LPGUID, *PGUID;
+typedef GUID CLSID;
+#endif
 
 /* ---- Critical section --------------------------------------------------- */
 /* Opaque, deliberately sized generously: ported code embeds this in its own
@@ -258,9 +281,28 @@ typedef struct _FILETIME   { DWORD dwLowDateTime; DWORD dwHighDateTime; }
 typedef struct _SYSTEMTIME {
     WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
 } SYSTEMTIME, *PSYSTEMTIME, *LPSYSTEMTIME;
+#if !defined(XBOX_WINNT_DXVK)
 typedef struct _RECT  { LONG left, top, right, bottom; } RECT,  *PRECT,  *LPRECT;
 typedef struct _POINT { LONG x, y; }                     POINT, *PPOINT, *LPPOINT;
 typedef struct _SIZE  { LONG cx, cy; }                   SIZE,  *PSIZE,  *LPSIZE;
+#else
+typedef POINT *PPOINT;
+/* DXVK's spellings of these must have this header's layouts. */
+#ifdef __cplusplus
+#define XBOX_WINNT_LAYOUT(c, m) static_assert(c, m)
+#else
+#define XBOX_WINNT_LAYOUT(c, m) _Static_assert(c, m)
+#endif
+XBOX_WINNT_LAYOUT(sizeof(RECT) == 16 && offsetof(RECT, top) == 4 && offsetof(RECT, bottom) == 12,
+                  "RECT layout");
+XBOX_WINNT_LAYOUT(sizeof(POINT) == 8 && offsetof(POINT, y) == 4, "POINT layout");
+XBOX_WINNT_LAYOUT(sizeof(SIZE) == 8 && offsetof(SIZE, cy) == 4, "SIZE layout");
+XBOX_WINNT_LAYOUT(sizeof(GUID) == 16 && offsetof(GUID, Data2) == 4 && offsetof(GUID, Data4) == 8,
+                  "GUID layout");
+XBOX_WINNT_LAYOUT(sizeof(LARGE_INTEGER) == 8 && offsetof(LARGE_INTEGER, QuadPart) == 0
+                  && offsetof(LARGE_INTEGER, HighPart) == 4, "LARGE_INTEGER layout");
+#undef XBOX_WINNT_LAYOUT
+#endif
 
 /* ---- Boolean / null / misc constants ----------------------------------- */
 #ifndef TRUE

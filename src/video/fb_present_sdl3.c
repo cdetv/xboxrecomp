@@ -495,6 +495,82 @@ int xbox_FramebufferInFront(void)
     return !atomic_load(&s_win) || s_headless || atomic_load(&s_focused);
 }
 
+/* ── The window facade for the GPU renderer (fb_present.c says what each
+ * answers on Windows). SDL wants its window calls on the window thread, so
+ * that thread keeps the answers here (fb_note_window) and other threads read
+ * them. hwnd is the SDL_Window * (xbox_FramebufferWindowHandle). ───────── */
+
+static atomic_int  s_client_w, s_client_h;  /* in pixels */
+static atomic_int  s_minimized;
+static atomic_uint s_display;               /* the window's SDL_DisplayID; 0 = not known */
+static atomic_int  s_display_hz;            /* its refresh rate, whole Hz; 0 = not known */
+
+/* Window thread: read again at open and on the events that change them. */
+static void fb_note_window(SDL_Window *w)
+{
+    int pw = 0, ph = 0;
+    SDL_DisplayID id;
+    const SDL_DisplayMode *dm;
+
+    if (SDL_GetWindowSizeInPixels(w, &pw, &ph)) {
+        atomic_store(&s_client_w, pw);
+        atomic_store(&s_client_h, ph);
+    }
+    atomic_store(&s_minimized, (SDL_GetWindowFlags(w) & SDL_WINDOW_MINIMIZED) != 0);
+    id = SDL_GetDisplayForWindow(w);
+    dm = id ? SDL_GetCurrentDisplayMode(id) : NULL;
+    /* Whole Hz, cut as Windows' display mode does (59 for 59.94). */
+    atomic_store(&s_display_hz, dm && dm->refresh_rate >= 1.0f ? (int)dm->refresh_rate : 0);
+    atomic_store(&s_display, (unsigned)id);
+}
+
+static int fb_is_window(void *hwnd)
+{
+    return hwnd && hwnd == (void *)atomic_load(&s_win);
+}
+
+int xbox_FramebufferWindowClientSize(void *hwnd, int *w, int *h)
+{
+    if (!fb_is_window(hwnd))
+        return 0;
+    *w = atomic_load(&s_client_w);
+    *h = atomic_load(&s_client_h);
+    return 1;
+}
+
+/* 1 = in front, 0 = not (X11 / Wayland do not say which window is instead,
+ * so never -1). A window nobody can see (SDL's dummy driver) is in front. */
+int xbox_FramebufferWindowFocus(void *hwnd)
+{
+    if (!fb_is_window(hwnd))
+        return 0;
+    return s_headless || atomic_load(&s_focused);
+}
+
+int xbox_FramebufferWindowMinimized(void *hwnd)
+{
+    return fb_is_window(hwnd) && atomic_load(&s_minimized);
+}
+
+/* The display as an SDL_DisplayID in a pointer: the value DXVK-native's SDL3
+ * window back end uses for an HMONITOR (DXGI_OUTPUT_DESC.Monitor). */
+void *xbox_FramebufferWindowMonitor(void *hwnd)
+{
+    if (!fb_is_window(hwnd))
+        return NULL;
+    return (void *)(uintptr_t)atomic_load(&s_display);
+}
+
+/* Known for the window's own display only (another one would need SDL's
+ * video calls off the window thread). */
+int xbox_FramebufferMonitorHz(void *monitor)
+{
+    unsigned id = atomic_load(&s_display);
+    if (!monitor || !id || (uintptr_t)monitor != (uintptr_t)id)
+        return 0;
+    return atomic_load(&s_display_hz);
+}
+
 enum { DM_WINDOWED, DM_BORDERLESS, DM_EXCLUSIVE };
 static const char *const s_dm_names[] = { "windowed", "borderless",
                                           "fullscreen" };
@@ -1068,6 +1144,7 @@ static void fb_event(SDL_Window *w, const SDL_Event *ev)
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         s_redraw = 1;
+        fb_note_window(w);
         if (!fb_hook(w, FB_WM_SIZE, 0,
                      fb_lparam_xy(ev->window.data1, ev->window.data2)))
             kbm_follow(w);
@@ -1077,7 +1154,13 @@ static void fb_event(SDL_Window *w, const SDL_Event *ev)
     case SDL_EVENT_WINDOW_MAXIMIZED:
     case SDL_EVENT_WINDOW_RESTORED:
         fb_note_place(w);
+        fb_note_window(w);
         s_redraw = 1;
+        break;
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+        fb_note_window(w);
         break;
     case SDL_EVENT_WINDOW_EXPOSED:
         s_redraw = 1;
@@ -1178,6 +1261,21 @@ static void fb_set_title(SDL_Window *w, const char *suffix)
     SDL_SetWindowTitle(w, tb);
 }
 
+/* RECOMP_GPU=d3d11 (nv2a_pb_exec.c's choice) in a build with the GPU
+ * renderer: it presents into this window through DXVK-native's Vulkan swap
+ * chain, so the window is made for Vulkan and gets no SDL renderer: two
+ * presenters on one window fight (fb_present.c says the same of GDI). Until
+ * the swap chain is there the window stays black. */
+static int fb_gpu_window(void)
+{
+#if defined(XBOX_D3D11)
+    const char *g = getenv("RECOMP_GPU");
+    return g && strcmp(g, "d3d11") == 0;
+#else
+    return 0;
+#endif
+}
+
 /* Requests other threads left for the window. */
 static void fb_requests(SDL_Window *w)
 {
@@ -1215,11 +1313,13 @@ static void *fb_thread(void *unused)
 {
     SDL_Window *w;
     const char *drv;
-    int cw, ch, text_on = 0, frames = 0;
+    int cw, ch, text_on = 0, frames = 0, gpu = fb_gpu_window();
     unsigned shown = 0;
     Uint64 t0 = 0;
     long f0 = 0;
     bool ok;
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN
+                            | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
     (void)unused;
     /* The game decides when it quits: closing the window is a message the
@@ -1258,8 +1358,14 @@ static void *fb_thread(void *unused)
         pthread_mutex_lock(&s_title_lock);
         memcpy(t, s_title, sizeof t);
         pthread_mutex_unlock(&s_title_lock);
-        w = SDL_CreateWindow(t, cw, ch, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN
-                                        | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        w = SDL_CreateWindow(t, cw, ch, flags | (gpu ? SDL_WINDOW_VULKAN : 0));
+        if (!w && gpu) {
+            /* No Vulkan here: the GPU renderer will not get a swap chain. */
+            fprintf(stderr, "  [FBWIN] no Vulkan window (%s): a plain one\n",
+                    SDL_GetError());
+            gpu = 0;
+            w = SDL_CreateWindow(t, cw, ch, flags);
+        }
     }
     if (!w) {
         fprintf(stderr, "  [FBWIN] no window: %s; the game runs on without"
@@ -1272,18 +1378,20 @@ static void *fb_thread(void *unused)
         atomic_store(&s_running, 0);
         return NULL;
     }
-    s_ren = SDL_CreateRenderer(w, NULL);
-    if (s_ren) {
-        SDL_SetRenderVSync(s_ren, 1);
-        s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_XRGB8888,
-                                  SDL_TEXTUREACCESS_STREAMING,
-                                  (int)s_fb_width, (int)s_fb_height);
-        if (s_tex)
-            SDL_SetTextureScaleMode(s_tex, SDL_SCALEMODE_LINEAR);
+    if (!gpu) {
+        s_ren = SDL_CreateRenderer(w, NULL);
+        if (s_ren) {
+            SDL_SetRenderVSync(s_ren, 1);
+            s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_XRGB8888,
+                                      SDL_TEXTUREACCESS_STREAMING,
+                                      (int)s_fb_width, (int)s_fb_height);
+            if (s_tex)
+                SDL_SetTextureScaleMode(s_tex, SDL_SCALEMODE_LINEAR);
+        }
+        if (!s_ren || !s_tex)
+            fprintf(stderr, "  [FBWIN] no picture: %s (the window still takes"
+                    " keys)\n", SDL_GetError());
     }
-    if (!s_ren || !s_tex)
-        fprintf(stderr, "  [FBWIN] no picture: %s (the window still takes"
-                " keys)\n", SDL_GetError());
     s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
     {
         unsigned sw, sh;
@@ -1295,6 +1403,7 @@ static void *fb_thread(void *unused)
     fb_remembered_place(w);
     SDL_ShowWindow(w);
     atomic_store(&s_focused, (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0);
+    fb_note_window(w);
     atomic_store(&s_win, w);
     xbox_KbmSetWake(kbm_wake);
     fb_note_place(w);
@@ -1302,7 +1411,8 @@ static void *fb_thread(void *unused)
 
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u; SDL %s video,"
             " %s renderer)\n", s_fb_width, s_fb_height, drv ? drv : "?",
-            s_ren ? SDL_GetRendererName(s_ren) : "no");
+            gpu ? "the GPU renderer's (Vulkan window)"
+                : s_ren ? SDL_GetRendererName(s_ren) : "no");
     fflush(stderr);
 
     while (atomic_load(&s_running)) {

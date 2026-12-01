@@ -342,6 +342,60 @@ int xbox_FramebufferInFront(void)
     return !h || GetForegroundWindow() == h;
 }
 
+/* The window facade: what the GPU renderer (nv2a_draw_d3d11.c, vsync_d3d11.c,
+ * hdr_d3d11.c) asks about the window it presents into, so it makes no window
+ * calls of its own and runs on SDL3's window too (fb_present_sdl3.c, native
+ * Linux N3.9). Here each is the Win32 call the renderer made before, on the
+ * window it passes (xbox_FramebufferWindowHandle, or its swap chain's). */
+
+/* GetClientRect: the client area's size; 0 when the window has none. */
+int xbox_FramebufferWindowClientSize(void *hwnd, int *w, int *h)
+{
+    RECT r;
+    if (!GetClientRect((HWND)hwnd, &r))
+        return 0;
+    *w = r.right;
+    *h = r.bottom;
+    return 1;
+}
+
+/* 1 = hwnd is the window in front, 0 = another one is, -1 = none is. */
+int xbox_FramebufferWindowFocus(void *hwnd)
+{
+    HWND fg = GetForegroundWindow();
+    return fg == (HWND)hwnd ? 1 : fg ? 0 : -1;
+}
+
+/* IsIconic. */
+int xbox_FramebufferWindowMinimized(void *hwnd)
+{
+    return IsIconic((HWND)hwnd) != 0;
+}
+
+/* The monitor the window is on (most of it: MONITOR_DEFAULTTONEAREST); the
+ * same value while it stays there. */
+void *xbox_FramebufferWindowMonitor(void *hwnd)
+{
+    return (void *)MonitorFromWindow((HWND)hwnd, MONITOR_DEFAULTTONEAREST);
+}
+
+/* The monitor's refresh rate as its display mode says, in whole Hz (59 for
+ * 59.94); 0 when it does not say. */
+int xbox_FramebufferMonitorHz(void *monitor)
+{
+    MONITORINFOEXW mi;
+    DEVMODEW dm;
+
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    memset(&dm, 0, sizeof dm);
+    dm.dmSize = sizeof dm;
+    if (!GetMonitorInfoW((HMONITOR)monitor, (MONITORINFO *)&mi)
+            || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm))
+        return 0;
+    return (int)dm.dmDisplayFrequency;
+}
+
 /* Full screen: F11 or Alt+Enter, or RECOMP_DISPLAY_MODE / RECOMP_FULLSCREEN
  * at start. Two kinds, chosen with xbox_FramebufferWindowSetDisplayMode
  * (a settings menu); the keys go between the chosen kind and a window:

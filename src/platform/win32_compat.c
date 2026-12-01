@@ -80,6 +80,9 @@ LONG InterlockedAnd(volatile LONG *p, LONG v) { return __atomic_fetch_and(p, v, 
 LONG InterlockedXor(volatile LONG *p, LONG v) { return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); }
 LONGLONG InterlockedExchange64(volatile LONGLONG *p, LONGLONG v)
 { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+/* Win32's InterlockedAdd64 returns the value after the add. */
+LONGLONG InterlockedAdd64(volatile LONGLONG *p, LONGLONG v)
+{ return __atomic_add_fetch(p, v, __ATOMIC_SEQ_CST); }
 
 /* ===================================================================== */
 /* Critical sections (recursive pthread mutex)                           */
@@ -982,6 +985,13 @@ VOID GetSystemInfo(LPSYSTEM_INFO info)
     info->dwAllocationGranularity = 0x10000u;
 }
 
+DWORD GetActiveProcessorCount(WORD group)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    (void)group;                                /* one processor group here */
+    return n > 0 ? (DWORD)n : 1u;
+}
+
 /* SDL's subsystem counters have no lock (win32_compat.h). */
 static pthread_mutex_t s_sdl_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1796,6 +1806,18 @@ BOOL DeleteFileA(LPCSTR path)
     return FALSE;
 }
 
+/* MSVC's fopen_s (win32_compat.h: the GPU renderer's files), with the
+ * backslashes of a Windows path turned into '/' like every file call here. */
+int xbox_fopen_s(FILE **f, const char *path, const char *mode)
+{
+    char norm[1024];
+    if (!f) return EINVAL;
+    *f = NULL;
+    if (!path || !mode) return EINVAL;
+    *f = fopen(norm_path(path, norm, sizeof norm), mode);
+    return *f ? 0 : errno;
+}
+
 /* ---- FindFirstFileA / FindNextFileA / FindClose ------------------------
  * "dir\*.ext"-style patterns, backslashes allowed like everywhere here; the
  * name part matches without case (as on Windows), "*.*" matches every name.
@@ -2027,6 +2049,37 @@ BOOL FlushFileBuffers(HANDLE h)
     int fd = w32_handle_fd(h);
     if (fd < 0) return FALSE;
     return fsync(fd) == 0;
+}
+
+/* A FILETIME (100 ns since 1601) as futimens wants it; NULL: leave it. */
+static struct timespec filetime_to_ts(const FILETIME *ft)
+{
+    struct timespec ts;
+    ULONGLONG t;
+    if (!ft) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = UTIME_OMIT;
+        return ts;
+    }
+    t = ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    t = t > FILETIME_EPOCH_DIFF ? t - FILETIME_EPOCH_DIFF : 0;
+    ts.tv_sec = (time_t)(t / 10000000ULL);
+    ts.tv_nsec = (long)(t % 10000000ULL) * 100;
+    return ts;
+}
+
+BOOL SetFileTime(HANDLE h, const FILETIME *creation, const FILETIME *access,
+                 const FILETIME *write)
+{
+    struct timespec ts[2];
+    int fd = w32_handle_fd(h);
+    (void)creation;                  /* Linux keeps no settable creation time */
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    ts[0] = filetime_to_ts(access);
+    ts[1] = filetime_to_ts(write);
+    if (futimens(fd, ts) == 0) return TRUE;
+    SetLastError(w32_error_from_errno(errno));
+    return FALSE;
 }
 
 /* ===================================================================== */
@@ -2456,6 +2509,90 @@ void _aligned_free(void *ptr) { free(ptr); }
 
 int _stricmp(const char *a, const char *b)            { return strcasecmp(a, b); }
 int _strnicmp(const char *a, const char *b, SIZE_T n) { return strncasecmp(a, b, n); }
+
+/* MSVC's sscanf_s on sscanf (win32_compat.h: the GPU renderer's files).
+ * Each %c / %s / %[ pointer is followed by its buffer size (unsigned): it
+ * is taken off the arguments, and for %s / %[ without a width it becomes
+ * the width (size - 1, room for the 0), so the buffer can't overflow. One
+ * difference: a longer field is cut there, where MSVC fails it. At most 16
+ * conversions that store; a longer format returns EOF. */
+int xbox_sscanf_s(const char *str, const char *fmt, ...)
+{
+    char f2[512];
+    void *p[16];
+    size_t o = 0;
+    int np = 0, r = EOF;
+    const char *s = fmt;
+    va_list ap;
+
+    if (!str || !fmt)
+        return EOF;
+    va_start(ap, fmt);
+    while (*s) {
+        char width[16], len[4], conv;
+        size_t nw = 0, nl = 0;
+        int suppress = 0;
+        if (o + 40 >= sizeof f2)
+            goto out;
+        if (*s != '%') {
+            f2[o++] = *s++;
+            continue;
+        }
+        f2[o++] = *s++;
+        if (*s == '%') {
+            f2[o++] = *s++;
+            continue;
+        }
+        if (*s == '*') {
+            suppress = 1;
+            f2[o++] = *s++;
+        }
+        while (*s >= '0' && *s <= '9' && nw < sizeof width - 1)
+            width[nw++] = *s++;
+        while ((*s == 'h' || *s == 'l' || *s == 'j' || *s == 'z' || *s == 't'
+                || *s == 'L') && nl < sizeof len - 1)
+            len[nl++] = *s++;
+        conv = *s;
+        if (!conv)
+            goto out;
+        if (!suppress) {
+            if (np >= 16)
+                goto out;
+            p[np++] = va_arg(ap, void *);
+            if (conv == 'c' || conv == 's' || conv == '[') {
+                unsigned size = va_arg(ap, unsigned);
+                if (!size)
+                    goto out;
+                if (!nw && conv != 'c')
+                    nw = (size_t)snprintf(width, sizeof width, "%u", size - 1);
+            }
+        }
+        memcpy(f2 + o, width, nw);
+        o += nw;
+        memcpy(f2 + o, len, nl);
+        o += nl;
+        f2[o++] = *s++;
+        if (conv == '[') {                   /* the set, up to its ']' */
+            if (*s == '^')
+                f2[o++] = *s++;
+            if (*s == ']')
+                f2[o++] = *s++;
+            while (*s && *s != ']' && o + 2 < sizeof f2)
+                f2[o++] = *s++;
+            if (*s != ']')
+                goto out;
+            f2[o++] = *s++;
+        }
+    }
+    f2[o] = 0;
+    while (np < 16)
+        p[np++] = NULL;
+    r = sscanf(str, f2, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+               p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+out:
+    va_end(ap);
+    return r;
+}
 
 /* ===================================================================== */
 /* Wide-string helpers (16-bit Xbox WCHAR)                                */
