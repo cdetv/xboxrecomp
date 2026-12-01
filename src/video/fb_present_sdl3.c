@@ -1744,6 +1744,24 @@ static int fb_gpu_window(void)
 #endif
 }
 
+/* The software renderer's picture: an SDL renderer and a streaming texture
+ * (window thread). */
+static void fb_make_renderer(SDL_Window *w)
+{
+    s_ren = SDL_CreateRenderer(w, NULL);
+    if (s_ren) {
+        SDL_SetRenderVSync(s_ren, 1);
+        s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_XRGB8888,
+                                  SDL_TEXTUREACCESS_STREAMING,
+                                  (int)s_fb_width, (int)s_fb_height);
+        if (s_tex)
+            SDL_SetTextureScaleMode(s_tex, SDL_SCALEMODE_LINEAR);
+    }
+    if (!s_ren || !s_tex)
+        fprintf(stderr, "  [FBWIN] no picture: %s (the window still takes"
+                " keys)\n", SDL_GetError());
+}
+
 /* Requests other threads left for the window. */
 static void fb_requests(SDL_Window *w)
 {
@@ -1850,20 +1868,8 @@ static void *fb_thread(void *unused)
         atomic_store(&s_running, 0);
         return NULL;
     }
-    if (!gpu) {
-        s_ren = SDL_CreateRenderer(w, NULL);
-        if (s_ren) {
-            SDL_SetRenderVSync(s_ren, 1);
-            s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_XRGB8888,
-                                      SDL_TEXTUREACCESS_STREAMING,
-                                      (int)s_fb_width, (int)s_fb_height);
-            if (s_tex)
-                SDL_SetTextureScaleMode(s_tex, SDL_SCALEMODE_LINEAR);
-        }
-        if (!s_ren || !s_tex)
-            fprintf(stderr, "  [FBWIN] no picture: %s (the window still takes"
-                    " keys)\n", SDL_GetError());
-    }
+    if (!gpu)
+        fb_make_renderer(w);
     s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
     {
         unsigned sw, sh;
@@ -1911,6 +1917,22 @@ static void *fb_thread(void *unused)
             }
         }
 
+        if (gpu && !s_ren && !atomic_load(&s_gpu_owned)
+                && atomic_load(&s_present_idx) >= 0) {
+            /* The window was made for the GPU renderer, which did not start
+             * (nv2a_pb_exec.c went on with the software one: only that one
+             * presents here): show its pictures instead of black. SDL makes
+             * its renderer on the Vulkan window (or makes the window again
+             * for the renderer it picks). */
+            fprintf(stderr, "  [FBWIN] the GPU renderer did not start: the"
+                    " window shows the software renderer's pictures\n");
+            fb_make_renderer(w);
+            gpu = 0;
+            s_redraw = 1;
+            if (s_ren)
+                fprintf(stderr, "  [FBWIN] %s renderer\n", SDL_GetRendererName(s_ren));
+            fflush(stderr);
+        }
         if (atomic_load(&s_gpu_owned)) {
             /* A GPU back end presents; this thread pumps and keeps the title. */
         } else if (atomic_load(&s_present_idx) >= 0 && s_rgb) {
