@@ -35,6 +35,11 @@ else()
     # unused parameter, which are left as vendored.
     enable_language(CXX)
     target_link_libraries(xbox_input PUBLIC platform ${XBOXRECOMP_SDL3_TARGET})
+    # gyro_motion.cpp needs the C++ runtime: a program linked as C (the
+    # toolkit's C test projects) gets it here; one linked as C++ has it.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(xbox_input INTERFACE $<$<LINK_LANGUAGE:C>:stdc++>)
+    endif()
     target_sources(xbox_input PRIVATE sdl_pads.c gyro_motion.cpp)
     target_include_directories(xbox_input SYSTEM PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/gamepadmotionhelpers)
