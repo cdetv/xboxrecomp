@@ -465,7 +465,10 @@ BOOL   SetFileTime(HANDLE h, const FILETIME *creation, const FILETIME *access,
 
 /* ---- Keyboard + window helpers (stubs on POSIX) --------------------- */
 SHORT GetAsyncKeyState(int vKey);
-SHORT GetKeyState(int vKey);              /* 0 until the SDL3 window feeds key state */
+SHORT GetKeyState(int vKey);              /* 0x8000 = held, as the SDL3 window says (0 before it) */
+/* Not Win32: where the two above get the keys and mouse buttons held
+ * (video/fb_present_sdl3.c, once its window is open). */
+void  xbox_SetKeyStateSource(SHORT (*fn)(int vKey));
 LPARAM GetMessageExtraInfo(void);         /* 0: no pen / touch marker on POSIX */
 HWND  FindWindowA(LPCSTR className, LPCSTR windowName);
 HWND  GetActiveWindow(void);
@@ -785,8 +788,12 @@ int _strnicmp(const char *a, const char *b, SIZE_T n);
 #include <stdio.h>
 int xbox_fopen_s(FILE **f, const char *path, const char *mode);
 int xbox_sscanf_s(const char *str, const char *fmt, ...);
+#ifndef fopen_s
 #define fopen_s  xbox_fopen_s
+#endif
+#ifndef sscanf_s                /* a game's own macro wins */
 #define sscanf_s xbox_sscanf_s
+#endif
 #endif
 
 /* ---- Wide-string helpers (operate on the 16-bit Xbox WCHAR) ----------

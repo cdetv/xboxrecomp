@@ -44,8 +44,16 @@
  *    and a window takes the mouse with it, as on Windows;
  *  - wheel messages carry client coordinates (Wayland has no screen ones);
  *  - letters take the keyboard layout's key code, as Windows' VK_A..VK_Z do;
- *    every other key its position on a US keyboard;
+ *    every other key its position on a US keyboard; a key message's lParam
+ *    carries the key's PC scan code as Windows' does (bits 16-23);
  *  - RECOMP_KEY_TRACE also lists the messages made for the hook ([WINMSG]).
+ *
+ * The host overlay's own window calls (PostMessage, SetCursor, ClipCursor,
+ * GetCursorPos, the folder dialog ...) are answered by the game's Linux layer
+ * with the xbox_FramebufferWindow* functions under "Win32 calls of a host
+ * overlay" below (native Linux N3.10). As on Windows, the mouse moving over
+ * the window asks the hook first which pointer to show (WM_SETCURSOR); one
+ * it doesn't choose is hidden in full screen and the arrow otherwise.
  */
 #if !defined(_WIN32)
 
@@ -75,6 +83,7 @@ extern void xbox_InputStopRumble(void);
 extern volatile long g_pb_ftrace_key;      /* F9: nv2a_pb_exec.c */
 extern void xbox_SdlInitLock(void);        /* platform/win32_compat.h */
 extern void xbox_SdlInitUnlock(void);
+extern void xbox_SetKeyStateSource(short (*fn)(int vk));
 
 /* The Win32 messages and key codes the hook and the pad expect. */
 enum {
@@ -82,6 +91,7 @@ enum {
     FB_WM_SETFOCUS    = 0x0007,
     FB_WM_KILLFOCUS   = 0x0008,
     FB_WM_CLOSE       = 0x0010,
+    FB_WM_SETCURSOR   = 0x0020,
     FB_WM_KEYDOWN     = 0x0100,
     FB_WM_KEYUP       = 0x0101,
     FB_WM_CHAR        = 0x0102,
@@ -504,14 +514,27 @@ static atomic_int  s_client_w, s_client_h;  /* in pixels */
 static atomic_int  s_minimized;
 static atomic_uint s_display;               /* the window's SDL_DisplayID; 0 = not known */
 static atomic_int  s_display_hz;            /* its refresh rate, whole Hz; 0 = not known */
+/* The client area's top left on the desktop, in pixels (SDL's position times
+ * the pixel density; Wayland does not say where a window is: 0, 0 there), so
+ * the overlay's screen coordinates turn back into client ones. */
+static atomic_int  s_origin_x, s_origin_y;
+static atomic_int  s_density_x1000 = 1000;  /* pixels per SDL coordinate, x 1000 */
 
 /* Window thread: read again at open and on the events that change them. */
 static void fb_note_window(SDL_Window *w)
 {
-    int pw = 0, ph = 0;
+    int pw = 0, ph = 0, x = 0, y = 0;
+    float d = SDL_GetWindowPixelDensity(w);
     SDL_DisplayID id;
     const SDL_DisplayMode *dm;
 
+    if (d <= 0)
+        d = 1;
+    atomic_store(&s_density_x1000, (int)(d * 1000.0f + 0.5f));
+    if (SDL_GetWindowPosition(w, &x, &y)) {
+        atomic_store(&s_origin_x, (int)(x * d));
+        atomic_store(&s_origin_y, (int)(y * d));
+    }
     if (SDL_GetWindowSizeInPixels(w, &pw, &ph)) {
         atomic_store(&s_client_w, pw);
         atomic_store(&s_client_h, ph);
@@ -959,6 +982,88 @@ static unsigned fb_vk(const SDL_KeyboardEvent *k, int *ext)
     }
 }
 
+/* The key's PC scan code (set 1), as Windows puts it in a key message's
+ * lParam: by the key's place, whatever the layout (the overlay finds its
+ * console key, the one left of 1, by it: 0x29). SDL's scan codes are USB HID
+ * usages, which name places too. 0 = none. Extended keys share their code
+ * with another key and differ by bit 24 (fb_vk's ext). */
+static unsigned fb_scan(SDL_Scancode sc)
+{
+    static const unsigned char letters[26] = {      /* A..Z */
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C
+    };
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z)
+        return letters[sc - SDL_SCANCODE_A];
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0)          /* 1..9, 0 */
+        return 0x02 + (unsigned)(sc - SDL_SCANCODE_1);
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F10)
+        return 0x3B + (unsigned)(sc - SDL_SCANCODE_F1);
+    switch (sc) {
+    case SDL_SCANCODE_RETURN:         return 0x1C;
+    case SDL_SCANCODE_ESCAPE:         return 0x01;
+    case SDL_SCANCODE_BACKSPACE:      return 0x0E;
+    case SDL_SCANCODE_TAB:            return 0x0F;
+    case SDL_SCANCODE_SPACE:          return 0x39;
+    case SDL_SCANCODE_MINUS:          return 0x0C;
+    case SDL_SCANCODE_EQUALS:         return 0x0D;
+    case SDL_SCANCODE_LEFTBRACKET:    return 0x1A;
+    case SDL_SCANCODE_RIGHTBRACKET:   return 0x1B;
+    case SDL_SCANCODE_BACKSLASH:
+    case SDL_SCANCODE_NONUSHASH:      return 0x2B;
+    case SDL_SCANCODE_SEMICOLON:      return 0x27;
+    case SDL_SCANCODE_APOSTROPHE:     return 0x28;
+    case SDL_SCANCODE_GRAVE:          return 0x29;
+    case SDL_SCANCODE_COMMA:          return 0x33;
+    case SDL_SCANCODE_PERIOD:         return 0x34;
+    case SDL_SCANCODE_SLASH:          return 0x35;
+    case SDL_SCANCODE_CAPSLOCK:       return 0x3A;
+    case SDL_SCANCODE_F11:            return 0x57;
+    case SDL_SCANCODE_F12:            return 0x58;
+    case SDL_SCANCODE_PRINTSCREEN:    return 0x37;
+    case SDL_SCANCODE_SCROLLLOCK:     return 0x46;
+    case SDL_SCANCODE_PAUSE:          return 0x45;
+    case SDL_SCANCODE_INSERT:         return 0x52;
+    case SDL_SCANCODE_HOME:           return 0x47;
+    case SDL_SCANCODE_PAGEUP:         return 0x49;
+    case SDL_SCANCODE_DELETE:         return 0x53;
+    case SDL_SCANCODE_END:            return 0x4F;
+    case SDL_SCANCODE_PAGEDOWN:       return 0x51;
+    case SDL_SCANCODE_RIGHT:          return 0x4D;
+    case SDL_SCANCODE_LEFT:           return 0x4B;
+    case SDL_SCANCODE_DOWN:           return 0x50;
+    case SDL_SCANCODE_UP:             return 0x48;
+    case SDL_SCANCODE_NUMLOCKCLEAR:   return 0x45;
+    case SDL_SCANCODE_KP_DIVIDE:      return 0x35;
+    case SDL_SCANCODE_KP_MULTIPLY:    return 0x37;
+    case SDL_SCANCODE_KP_MINUS:       return 0x4A;
+    case SDL_SCANCODE_KP_PLUS:        return 0x4E;
+    case SDL_SCANCODE_KP_ENTER:       return 0x1C;
+    case SDL_SCANCODE_KP_1:           return 0x4F;
+    case SDL_SCANCODE_KP_2:           return 0x50;
+    case SDL_SCANCODE_KP_3:           return 0x51;
+    case SDL_SCANCODE_KP_4:           return 0x4B;
+    case SDL_SCANCODE_KP_5:           return 0x4C;
+    case SDL_SCANCODE_KP_6:           return 0x4D;
+    case SDL_SCANCODE_KP_7:           return 0x47;
+    case SDL_SCANCODE_KP_8:           return 0x48;
+    case SDL_SCANCODE_KP_9:           return 0x49;
+    case SDL_SCANCODE_KP_0:           return 0x52;
+    case SDL_SCANCODE_KP_PERIOD:      return 0x53;
+    case SDL_SCANCODE_NONUSBACKSLASH: return 0x56;
+    case SDL_SCANCODE_APPLICATION:    return 0x5D;
+    case SDL_SCANCODE_LCTRL:
+    case SDL_SCANCODE_RCTRL:          return 0x1D;
+    case SDL_SCANCODE_LSHIFT:         return 0x2A;
+    case SDL_SCANCODE_RSHIFT:         return 0x36;
+    case SDL_SCANCODE_LALT:
+    case SDL_SCANCODE_RALT:           return 0x38;
+    case SDL_SCANCODE_LGUI:           return 0x5B;
+    case SDL_SCANCODE_RGUI:           return 0x5C;
+    default:                          return 0;
+    }
+}
+
 static void fb_key(SDL_Window *w, const SDL_KeyboardEvent *k)
 {
     int ext, down = k->down, alt = (k->mod & SDL_KMOD_ALT) != 0;
@@ -974,7 +1079,7 @@ static void fb_key(SDL_Window *w, const SDL_KeyboardEvent *k)
     sys = (alt && !ctrl) || vk == FB_VK_MENU || vk == FB_VK_F10;
     m = down ? (sys ? FB_WM_SYSKEYDOWN : FB_WM_KEYDOWN)
              : (sys ? FB_WM_SYSKEYUP : FB_WM_KEYUP);
-    lp = 1u | (ext ? 1u << 24 : 0) | (alt ? 1u << 29 : 0)
+    lp = 1u | (fb_scan(k->scancode) << 16) | (ext ? 1u << 24 : 0) | (alt ? 1u << 29 : 0)
        | ((!down || k->repeat) ? 1u << 30 : 0) | (!down ? 1u << 31 : 0);
     /* Zero-extended, as Windows' 32-bit value in a 64-bit LPARAM. */
     if (fb_hook(w, m, vk, (intptr_t)(uintptr_t)lp))
@@ -1110,6 +1215,365 @@ static void fb_quit(const char *why)
     exit(0);
 }
 
+/* ── Win32 calls of a host overlay (native Linux N3.10) ────────────────────
+ * The game's Linux layer (src/compat/winui_posix.cpp) answers the overlay's
+ * PostMessageA, SetCursor, ClipCursor, GetCursorPos, SetCursorPos,
+ * GetKeyState and folder dialog with these. Positions are in pixels: client
+ * ones, or "screen" ones = the client's plus s_origin. SDL wants its video
+ * calls on this window's thread, so other threads leave requests. */
+
+static pthread_t  s_win_thread;
+static atomic_int s_win_thread_known;
+
+static int fb_on_window_thread(void)
+{
+    return atomic_load(&s_win_thread_known)
+           && pthread_equal(pthread_self(), s_win_thread);
+}
+
+/* Posted messages: delivered to the hook from the window thread, as Windows'
+ * window procedure gets them; a WM_CLOSE the hook leaves closes the game, as
+ * the X button does ("Close game" in the menu). */
+#define FB_POST_MAX 32
+static pthread_mutex_t s_post_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { unsigned m; uintptr_t w; intptr_t l; } s_post[FB_POST_MAX];
+static int s_post_n;
+
+int xbox_FramebufferWindowPost(void *hwnd, unsigned msg, uintptr_t wp, intptr_t lp)
+{
+    int ok = 0;
+    if (!fb_is_window(hwnd))
+        return 0;
+    pthread_mutex_lock(&s_post_lock);
+    if (s_post_n < FB_POST_MAX) {
+        s_post[s_post_n].m = msg;
+        s_post[s_post_n].w = wp;
+        s_post[s_post_n].l = lp;
+        s_post_n++;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&s_post_lock);
+    if (ok)
+        fb_wake();
+    return ok;
+}
+
+static void fb_posted(SDL_Window *w)
+{
+    struct { unsigned m; uintptr_t w; intptr_t l; } q[FB_POST_MAX];
+    int n, i;
+
+    pthread_mutex_lock(&s_post_lock);
+    n = s_post_n;
+    memcpy(q, s_post, (size_t)n * sizeof q[0]);
+    s_post_n = 0;
+    pthread_mutex_unlock(&s_post_lock);
+    for (i = 0; i < n; i++)
+        if (!fb_hook(w, q[i].m, q[i].w, q[i].l) && q[i].m == FB_WM_CLOSE)
+            fb_quit("window closed (the game's own close)");
+}
+
+/* The mouse pointer. Windows' cursor ids (IDC_ARROW 32512 ...) as SDL's
+ * system cursors; 0 hides it. */
+static SDL_Cursor *s_sys_cursor[SDL_SYSTEM_CURSOR_COUNT];
+static atomic_int  s_cursor_req = -1;       /* an id another thread asked for */
+
+static SDL_SystemCursor fb_sys_cursor(int idc)
+{
+    switch (idc) {
+    case 32513: return SDL_SYSTEM_CURSOR_TEXT;          /* IDC_IBEAM */
+    case 32514: return SDL_SYSTEM_CURSOR_WAIT;          /* IDC_WAIT */
+    case 32515: return SDL_SYSTEM_CURSOR_CROSSHAIR;     /* IDC_CROSS */
+    case 32642: return SDL_SYSTEM_CURSOR_NWSE_RESIZE;   /* IDC_SIZENWSE */
+    case 32643: return SDL_SYSTEM_CURSOR_NESW_RESIZE;   /* IDC_SIZENESW */
+    case 32644: return SDL_SYSTEM_CURSOR_EW_RESIZE;     /* IDC_SIZEWE */
+    case 32645: return SDL_SYSTEM_CURSOR_NS_RESIZE;     /* IDC_SIZENS */
+    case 32646: return SDL_SYSTEM_CURSOR_MOVE;          /* IDC_SIZEALL */
+    case 32648: return SDL_SYSTEM_CURSOR_NOT_ALLOWED;   /* IDC_NO */
+    case 32649: return SDL_SYSTEM_CURSOR_POINTER;       /* IDC_HAND */
+    case 32650: return SDL_SYSTEM_CURSOR_PROGRESS;      /* IDC_APPSTARTING */
+    default:    return SDL_SYSTEM_CURSOR_DEFAULT;       /* IDC_ARROW and others */
+    }
+}
+
+/* Window thread. Each move asks again, so only a change goes to SDL. */
+static void fb_apply_cursor(int idc)
+{
+    static int shape = -1;
+    SDL_SystemCursor sc;
+    if (!idc) {
+        if (SDL_CursorVisible())
+            SDL_HideCursor();
+        return;
+    }
+    sc = fb_sys_cursor(idc);
+    if ((int)sc != shape) {
+        if (!s_sys_cursor[sc])
+            s_sys_cursor[sc] = SDL_CreateSystemCursor(sc);
+        if (s_sys_cursor[sc] && SDL_SetCursor(s_sys_cursor[sc]))
+            shape = (int)sc;
+    }
+    if (!s_mouse_held && !SDL_CursorVisible())
+        SDL_ShowCursor();
+}
+
+void xbox_FramebufferWindowSetCursor(int idc)
+{
+    if (fb_on_window_thread()) {
+        fb_apply_cursor(idc);
+        return;
+    }
+    atomic_store(&s_cursor_req, idc < 0 ? 0 : idc);
+    fb_wake();
+}
+
+/* The mouse moved over the window: the hook may choose the pointer
+ * (WM_SETCURSOR, HTCLIENT); else fb_present.c's rule: none in full screen,
+ * the arrow otherwise. */
+static void fb_setcursor(SDL_Window *w)
+{
+    if (fb_hook(w, FB_WM_SETCURSOR, (uintptr_t)w,
+                (intptr_t)(1u | (uint32_t)FB_WM_MOUSEMOVE << 16)))
+        return;
+    fb_apply_cursor(atomic_load(&s_fullscreen) ? 0 : 32512);
+}
+
+/* The mouse's last place, client pixels (the window thread's events). */
+static atomic_int s_mouse_x = -1, s_mouse_y = -1;
+
+static void fb_note_mouse(SDL_Window *w, float x, float y)
+{
+    float d = SDL_GetWindowPixelDensity(w);
+    if (d <= 0)
+        d = 1;
+    atomic_store(&s_mouse_x, (int)(x * d));
+    atomic_store(&s_mouse_y, (int)(y * d));
+}
+
+int xbox_FramebufferWindowOrigin(void *hwnd, int *x, int *y)
+{
+    if (!fb_is_window(hwnd))
+        return 0;
+    *x = atomic_load(&s_origin_x);
+    *y = atomic_load(&s_origin_y);
+    return 1;
+}
+
+/* The pointer in screen pixels, as last seen over the window; 0 = never. */
+int xbox_FramebufferWindowCursorPos(int *x, int *y)
+{
+    int mx = atomic_load(&s_mouse_x), my = atomic_load(&s_mouse_y);
+    if (mx < 0 && my < 0)
+        return 0;
+    *x = mx + atomic_load(&s_origin_x);
+    *y = my + atomic_load(&s_origin_y);
+    return 1;
+}
+
+/* Keeping the pointer inside a client rectangle (ClipCursor), and putting it
+ * somewhere (SetCursorPos): requests for the window thread. SDL takes window
+ * coordinates, pixels divided by the density. */
+static pthread_mutex_t s_ptr_lock = PTHREAD_MUTEX_INITIALIZER;
+static int s_clip_req, s_clip_on, s_clip_r[4];
+static int s_warp_req, s_warp_x, s_warp_y;
+
+void xbox_FramebufferWindowClip(int on, int x, int y, int w, int h)
+{
+    pthread_mutex_lock(&s_ptr_lock);
+    s_clip_req = 1;
+    s_clip_on = on && w > 0 && h > 0;
+    s_clip_r[0] = x; s_clip_r[1] = y; s_clip_r[2] = w; s_clip_r[3] = h;
+    pthread_mutex_unlock(&s_ptr_lock);
+    fb_wake();
+}
+
+void xbox_FramebufferWindowWarp(int x, int y)
+{
+    pthread_mutex_lock(&s_ptr_lock);
+    s_warp_req = 1;
+    s_warp_x = x;
+    s_warp_y = y;
+    pthread_mutex_unlock(&s_ptr_lock);
+    atomic_store(&s_mouse_x, x);
+    atomic_store(&s_mouse_y, y);
+    fb_wake();
+}
+
+/* Keys and mouse buttons held, for GetKeyState / GetAsyncKeyState (the
+ * platform layer asks through xbox_SetKeyStateSource): 0x8000 when down.
+ * s_mk_buttons: fb_button's (the window thread writes it). */
+static short fb_key_state(int vk)
+{
+    unsigned b = s_mk_buttons;
+    int down;
+    switch (vk) {
+    case 0x01: down = (b & FB_MK_LBUTTON) != 0; break;
+    case 0x02: down = (b & FB_MK_RBUTTON) != 0; break;
+    case 0x04: down = (b & FB_MK_MBUTTON) != 0; break;
+    case 0x05: down = (b & FB_MK_XBUTTON1) != 0; break;
+    case 0x06: down = (b & FB_MK_XBUTTON2) != 0; break;
+    case 0xA0: case 0xA1: down = xbox_FramebufferKeyDown(0x10); break;  /* L / R Shift */
+    case 0xA2: case 0xA3: down = xbox_FramebufferKeyDown(0x11); break;  /* L / R Ctrl */
+    case 0xA4: case 0xA5: down = xbox_FramebufferKeyDown(0x12); break;  /* L / R Alt */
+    default:   down = xbox_FramebufferKeyDown(vk); break;
+    }
+    return (short)(down ? 0x8000 : 0);
+}
+
+/* The folder dialog (SDL's: the desktop portal, else zenity / kdialog),
+ * asked from any thread but the window's, which it blocks until the player
+ * chooses: 1 = chosen (out), 0 = cancelled, -1 = no dialog here (why in
+ * the log). One at a time. */
+static pthread_mutex_t s_pick_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_pick_cond = PTHREAD_COND_INITIALIZER;
+static int  s_pick_state;           /* 0 idle, 1 asked, 2 showing, 3 answered */
+static int  s_pick_rc;
+static char s_pick_start[4096], s_pick_title[256], s_pick_path[4096];
+
+static void SDLCALL fb_pick_done(void *ud, const char *const *list, int filter)
+{
+    (void)ud; (void)filter;
+    pthread_mutex_lock(&s_pick_lock);
+    if (!list) {
+        fprintf(stderr, "  [FBWIN] no folder dialog: %s\n", SDL_GetError());
+        s_pick_rc = -1;
+    } else if (!list[0]) {
+        s_pick_rc = 0;
+    } else {
+        snprintf(s_pick_path, sizeof s_pick_path, "%s", list[0]);
+        s_pick_rc = 1;
+    }
+    s_pick_state = 3;
+    pthread_cond_broadcast(&s_pick_cond);
+    pthread_mutex_unlock(&s_pick_lock);
+}
+
+/* Window thread: show the asked dialog. */
+static void fb_pick_show(SDL_Window *w)
+{
+    SDL_PropertiesID p;
+    int show;
+
+    pthread_mutex_lock(&s_pick_lock);
+    show = s_pick_state == 1;
+    if (show)
+        s_pick_state = 2;
+    pthread_mutex_unlock(&s_pick_lock);
+    if (!show)
+        return;
+    p = SDL_CreateProperties();
+    if (!p) {
+        fb_pick_done(NULL, NULL, 0);
+        return;
+    }
+    SDL_SetPointerProperty(p, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, w);
+    if (s_pick_start[0])
+        SDL_SetStringProperty(p, SDL_PROP_FILE_DIALOG_LOCATION_STRING, s_pick_start);
+    if (s_pick_title[0])
+        SDL_SetStringProperty(p, SDL_PROP_FILE_DIALOG_TITLE_STRING, s_pick_title);
+    SDL_SetBooleanProperty(p, SDL_PROP_FILE_DIALOG_MANY_BOOLEAN, false);
+    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFOLDER, fb_pick_done, NULL, p);
+    SDL_DestroyProperties(p);
+}
+
+int xbox_FramebufferWindowPickFolder(const char *start, const char *title,
+                                     char *out, size_t size)
+{
+    int rc;
+    if (!atomic_load(&s_win) || fb_on_window_thread() || !out || !size)
+        return -1;
+    pthread_mutex_lock(&s_pick_lock);
+    if (s_pick_state != 0) {
+        pthread_mutex_unlock(&s_pick_lock);
+        return -1;
+    }
+    snprintf(s_pick_start, sizeof s_pick_start, "%s", start ? start : "");
+    snprintf(s_pick_title, sizeof s_pick_title, "%s", title ? title : "");
+    s_pick_state = 1;
+    pthread_mutex_unlock(&s_pick_lock);
+    fb_wake();
+    pthread_mutex_lock(&s_pick_lock);
+    while (s_pick_state != 3)
+        pthread_cond_wait(&s_pick_cond, &s_pick_lock);
+    rc = s_pick_rc;
+    if (rc == 1)
+        snprintf(out, size, "%s", s_pick_path);
+    s_pick_state = 0;
+    pthread_mutex_unlock(&s_pick_lock);
+    return rc;
+}
+
+/* The clipboard (Report Bug's Open GitHub Issue copies the issue's text):
+ * SDL's, set on the window thread; the window owns it on X11, so it lasts
+ * while the game runs. 1 = set or asked, 0 = no window. */
+static pthread_mutex_t s_cliptext_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *s_cliptext;            /* waiting for the window thread */
+
+int xbox_FramebufferWindowSetClipboard(const char *utf8)
+{
+    char *c;
+    if (!utf8 || !atomic_load(&s_win))
+        return 0;
+    if (fb_on_window_thread())
+        return SDL_SetClipboardText(utf8) ? 1 : 0;
+    c = strdup(utf8);
+    if (!c)
+        return 0;
+    pthread_mutex_lock(&s_cliptext_lock);
+    free(s_cliptext);
+    s_cliptext = c;
+    pthread_mutex_unlock(&s_cliptext_lock);
+    fb_wake();
+    return 1;
+}
+
+/* Window thread: the pointer requests (fb_requests), the folder dialog and
+ * the clipboard. */
+static void fb_pointer_requests(SDL_Window *w)
+{
+    char *ctext;
+    int idc = atomic_exchange(&s_cursor_req, -1);
+    int clip = 0, on = 0, r[4] = { 0, 0, 0, 0 }, warp = 0, wx = 0, wy = 0;
+    float d = (float)atomic_load(&s_density_x1000) / 1000.0f;
+
+    if (idc >= 0)
+        fb_apply_cursor(idc);
+    pthread_mutex_lock(&s_ptr_lock);
+    if (s_clip_req) {
+        clip = 1;
+        on = s_clip_on;
+        memcpy(r, s_clip_r, sizeof r);
+        s_clip_req = 0;
+    }
+    if (s_warp_req) {
+        warp = 1;
+        wx = s_warp_x;
+        wy = s_warp_y;
+        s_warp_req = 0;
+    }
+    pthread_mutex_unlock(&s_ptr_lock);
+    if (d <= 0)
+        d = 1;
+    if (clip) {
+        SDL_Rect sr;
+        sr.x = (int)(r[0] / d); sr.y = (int)(r[1] / d);
+        sr.w = (int)(r[2] / d); sr.h = (int)(r[3] / d);
+        SDL_SetWindowMouseRect(w, on ? &sr : NULL);
+    }
+    if (warp)
+        SDL_WarpMouseInWindow(w, (float)wx / d, (float)wy / d);
+    fb_pick_show(w);
+    pthread_mutex_lock(&s_cliptext_lock);
+    ctext = s_cliptext;
+    s_cliptext = NULL;
+    pthread_mutex_unlock(&s_cliptext_lock);
+    if (ctext) {
+        if (!SDL_SetClipboardText(ctext))
+            fprintf(stderr, "  [FBWIN] clipboard not set: %s\n", SDL_GetError());
+        free(ctext);
+    }
+}
+
 static int s_redraw;                /* show the last picture again */
 
 static void fb_event(SDL_Window *w, const SDL_Event *ev)
@@ -1173,6 +1637,9 @@ static void fb_event(SDL_Window *w, const SDL_Event *ev)
         fb_text(w, ev->text.text);
         break;
     case SDL_EVENT_MOUSE_MOTION:
+        fb_note_mouse(w, ev->motion.x, ev->motion.y);
+        if (!s_mouse_held)
+            fb_setcursor(w);
         fb_hook(w, FB_WM_MOUSEMOVE, fb_mk_state(),
                 fb_client_xy(w, ev->motion.x, ev->motion.y));
         if (s_mouse_held) {
@@ -1189,6 +1656,7 @@ static void fb_event(SDL_Window *w, const SDL_Event *ev)
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
+        fb_note_mouse(w, ev->button.x, ev->button.y);
         fb_button(w, &ev->button);
         break;
     case SDL_EVENT_MOUSE_WHEEL:
@@ -1307,6 +1775,8 @@ static void fb_requests(SDL_Window *w)
         kbm_follow(w);
     if (atomic_exchange(&s_title_dirty, 0) && !atomic_load(&s_title_stats))
         fb_set_title(w, NULL);
+    fb_pointer_requests(w);
+    fb_posted(w);
 }
 
 static void *fb_thread(void *unused)
@@ -1322,6 +1792,8 @@ static void *fb_thread(void *unused)
                             | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
     (void)unused;
+    s_win_thread = pthread_self();
+    atomic_store(&s_win_thread_known, 1);
     /* The game decides when it quits: closing the window is a message the
      * hook may take (WM_CLOSE), not SDL's quit. */
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
@@ -1406,6 +1878,7 @@ static void *fb_thread(void *unused)
     fb_note_window(w);
     atomic_store(&s_win, w);
     xbox_KbmSetWake(kbm_wake);
+    xbox_SetKeyStateSource(fb_key_state);
     fb_note_place(w);
     fb_start_mode(w);
 

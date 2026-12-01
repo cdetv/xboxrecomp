@@ -2083,12 +2083,26 @@ BOOL SetFileTime(HANDLE h, const FILETIME *creation, const FILETIME *access,
 }
 
 /* ===================================================================== */
-/* Keyboard + window helpers -- stubs. Real keyboard polling will come   */
-/* via SDL_GetKeyboardState when main.c gets its SDL2 port.              */
+/* Keyboard + window helpers. The keys and mouse buttons held come from  */
+/* the SDL3 window (video/fb_present_sdl3.c registers its answer with    */
+/* xbox_SetKeyStateSource); before it opens, or without it, nothing is   */
+/* held. The rest are stubs.                                             */
 /* ===================================================================== */
 
-SHORT GetAsyncKeyState(int vKey)          { (void)vKey; return 0; }
-SHORT GetKeyState(int vKey)               { (void)vKey; return 0; }
+static SHORT (*volatile s_key_state_fn)(int vKey);
+
+void xbox_SetKeyStateSource(SHORT (*fn)(int vKey)) { s_key_state_fn = fn; }
+
+SHORT GetAsyncKeyState(int vKey)
+{
+    SHORT (*fn)(int) = s_key_state_fn;
+    return fn ? fn(vKey) : 0;
+}
+SHORT GetKeyState(int vKey)
+{
+    SHORT (*fn)(int) = s_key_state_fn;
+    return fn ? fn(vKey) : 0;
+}
 LPARAM GetMessageExtraInfo(void)          { return 0; }
 HWND  FindWindowA(LPCSTR c, LPCSTR w)     { (void)c; (void)w; return NULL; }
 HWND  GetActiveWindow(void)               { return NULL; }
