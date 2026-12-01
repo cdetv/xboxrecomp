@@ -1987,6 +1987,14 @@ static int shader_path(const char *src, const char *entry,
         for (i = 0, n = strlen(parts[p]) + 1; i < n; i++)
             h = (h ^ (uint8_t)parts[p][i]) * FNV_PRIME;
     h = (h ^ D3DCOMPILE_OPTIMIZATION_LEVEL3) * FNV_PRIME;
+#if !defined(_WIN32)
+    {
+        /* Native Linux: the compiler in the key, as nv2a_vsh_gpu.c src_key. */
+        const char *c = xbox_ShaderCompilerId();
+        for (; *c; c++)
+            h = (h ^ (uint8_t)*c) * FNV_PRIME;
+    }
+#endif
     snprintf(path, cap, "%s\\%016llX.cso", dir, (unsigned long long)h);
     return 1;
 }

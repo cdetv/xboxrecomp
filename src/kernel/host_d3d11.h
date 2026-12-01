@@ -44,6 +44,11 @@
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
+#if !defined(_WIN32)
+/* d3dcompile_vkd3d.c: D3DCompile's compiler and version (vkd3d-shader), for
+ * the shader caches' keys on Linux. */
+const char *xbox_ShaderCompilerId(void);
+#endif
 
 #endif /* XBOX_D3D11 */
 

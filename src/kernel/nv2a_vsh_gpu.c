@@ -657,6 +657,18 @@ static uint64_t src_key(const char *s, size_t n)
         h = (h ^ ((flags >> (8 * i)) & 0xFF)) * 0x100000001B3ull;
     for (i = 0; i < n; i++)
         h = (h ^ (uint8_t)s[i]) * 0x100000001B3ull;
+#if !defined(_WIN32)
+    {
+        /* Native Linux: the compiler is part of the key (vkd3d-shader's
+         * version, d3dcompile_vkd3d.c), so a cache another compiler made
+         * (Windows', Proton's, another vkd3d) is never read here, nor ours
+         * there. Windows' keys stay as they were: its players keep their
+         * caches. */
+        const char *c = xbox_ShaderCompilerId();
+        for (; *c; c++)
+            h = (h ^ (uint8_t)*c) * 0x100000001B3ull;
+    }
+#endif
     return h;
 }
 
