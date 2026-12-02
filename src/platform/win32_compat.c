@@ -1497,7 +1497,19 @@ VOID OutputDebugStringA(LPCSTR str)
     if (str) fputs(str, stderr);
 }
 
-VOID ExitProcess(UINT exitCode) { exit((int)exitCode); }
+/* Windows' ExitProcess ends every other thread first and runs no atexit
+ * handler of the program (kernel_bridge.c's HalReturnToFirmware counts on
+ * that). exit() runs them, and every C++ static destructor (DXVK's,
+ * libstdc++'s, a game's menus) while the other threads still render and
+ * play: a quit with a menu up crashed on the Steam Deck (a read at 0x48 on a
+ * host thread right after [EXIT]; session 13). So: the stdio buffers out,
+ * then _exit, which ends all threads at once and runs nothing. Writes that
+ * went through WriteFile are on disk already. */
+VOID ExitProcess(UINT exitCode)
+{
+    fflush(NULL);
+    _exit((int)exitCode);
+}
 
 BOOL IsDebuggerPresent(void)
 {
@@ -2129,10 +2141,13 @@ LRESULT DispatchMessageA(const MSG *m) { (void)m; return 0; }
 DWORD XInputGetState(DWORD idx, XINPUT_STATE *state)
 { (void)idx; if (state) memset(state, 0, sizeof(*state)); return ERROR_DEVICE_NOT_CONNECTED; }
 
+/* This process only (no other process handles here). Immediate, as on
+ * Windows: no flush, no atexit, no destructors (a crash report ends with it;
+ * exit() there ran destructors in a broken process). */
 BOOL TerminateProcess(HANDLE process, UINT exitCode)
 {
     (void)process;
-    exit((int)exitCode);
+    _exit((int)exitCode);
 }
 
 VOID OutputDebugStringW(LPCWSTR str)

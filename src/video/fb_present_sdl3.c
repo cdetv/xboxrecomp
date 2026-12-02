@@ -83,6 +83,7 @@ extern void xbox_InputStopRumble(void);
 extern volatile long g_pb_ftrace_key;      /* F9: nv2a_pb_exec.c */
 extern void xbox_SdlInitLock(void);        /* platform/win32_compat.h */
 extern void xbox_SdlInitUnlock(void);
+extern void ExitProcess(unsigned code);    /* platform/win32_compat.c: _exit */
 extern void xbox_SetKeyStateSource(short (*fn)(int vk));
 
 /* The Win32 messages and key codes the hook and the pad expect. */
@@ -147,7 +148,9 @@ static atomic_uint       s_present_seq;
 
 static atomic_int        s_gpu_owned;
 static atomic_int        s_on_frame;
-static int               s_aspect_w = 4, s_aspect_h = 3;
+/* The picture's shape; set on the window thread, read by others too
+ * (xbox_FramebufferWindowGpuViewRect). */
+static atomic_int        s_aspect_w = 4, s_aspect_h = 3;
 
 /* Requests from other threads, taken by the window thread. */
 static atomic_int        s_req_fullscreen = -1;
@@ -179,11 +182,7 @@ void *xbox_FramebufferWindowGpuView(unsigned w, unsigned h)
     return NULL;
 }
 
-int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h)
-{
-    (void)x; (void)y; (void)w; (void)h;
-    return 0;
-}
+/* xbox_FramebufferWindowGpuViewRect: below the window's size (s_client_w). */
 
 void xbox_FramebufferWindowGpuOwned(int on)
 {
@@ -203,6 +202,50 @@ static atomic_llong s_native_wh;          /* the primary display in pixels; 0 = 
 static int render_res_ok(unsigned a, unsigned b)
 {
     return a >= 320 && b >= 240 && a <= 10240 && b <= 7680;
+}
+
+/* The primary display's desktop mode in pixels, packed as s_native_wh; 0 when
+ * SDL has none. Needs SDL's video up. */
+static long long display_pixels(void)
+{
+    const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    float px;
+
+    if (!dm || dm->w <= 0 || dm->h <= 0)
+        return 0;
+    px = dm->pixel_density > 0 ? dm->pixel_density : 1;
+    return (long long)(unsigned)(dm->w * px + 0.5f) << 32
+           | (unsigned)(dm->h * px + 0.5f);
+}
+
+/* The primary display's size in pixels, for a game's own "auto" render size
+ * (Windows: its display mode). What the window thread read when it opened;
+ * asked before that (a game reads its settings before the window opens),
+ * SDL's video starts for the question and stops again, so SDL is left as it
+ * was (the next start, the window thread's, makes that thread SDL's video
+ * thread again). 0 = no display. */
+int xbox_DisplayPixels(unsigned *w, unsigned *h)
+{
+    long long n = atomic_load(&s_native_wh);
+
+    if (!n) {
+        bool ok;
+        xbox_SdlInitLock();
+        ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
+        if (ok) {
+            n = display_pixels();
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        }
+        xbox_SdlInitUnlock();
+        if (!ok)
+            fprintf(stderr, "  [FBWIN] display size: SDL video did not start"
+                    " (%s)\n", SDL_GetError());
+        if (!n)
+            return 0;
+    }
+    *w = (unsigned)(n >> 32);
+    *h = (unsigned)(n & 0xFFFFFFFF);
+    return 1;
 }
 
 /* RECOMP_RENDER_RES=<W>x<H>, or "native" for the primary display's size.
@@ -559,6 +602,26 @@ int xbox_FramebufferWindowClientSize(void *hwnd, int *w, int *h)
     *w = atomic_load(&s_client_w);
     *h = atomic_load(&s_client_h);
     return 1;
+}
+
+/* Where the picture sits in the window, in client pixels: its shape fitted
+ * on black, as Windows lays out its hidden view when the swap chain is on the
+ * frame window (fb_present.c, RECOMP_PRESENT_ON_WINDOW). The menus turn mouse
+ * positions into back-buffer pixels with it (overlay.cpp to_back_buffer,
+ * menu_mouse.cpp) and the GPU back end fits its canvas by it (canvas_to_out).
+ * Before session 13 this said "none", so a click was taken as back-buffer
+ * pixels: wrong whenever window and picture differ in size. On the Steam
+ * Deck in Game Mode (a 1280x800 window, a 640x480 picture) every trackpad or
+ * touch click on F2 landed beside the menu, which then lost its focus. */
+int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h)
+{
+    int cw = atomic_load(&s_client_w), ch = atomic_load(&s_client_h);
+
+    if (!atomic_load(&s_win) || cw <= 0 || ch <= 0)
+        return 0;
+    xbox_FitAspect(cw, ch, atomic_load(&s_aspect_w), atomic_load(&s_aspect_h),
+                   x, y, w, h);
+    return *w > 0 && *h > 0;
 }
 
 /* 1 = in front, 0 = not (X11 / Wayland do not say which window is instead,
@@ -1206,13 +1269,15 @@ static void fb_wheel(SDL_Window *w, const SDL_MouseWheelEvent *e)
 }
 
 /* The X button, Alt+F4 or the desktop: quit, as the title's own quit does
- * (fb_present.c). */
+ * (fb_present.c). ExitProcess, as there, not exit(): exit() ran C++
+ * destructors while the render thread still drew a menu (a crash on the
+ * Steam Deck's "Exit game" with F2 open; win32_compat.c says more). */
 static void fb_quit(const char *why)
 {
     fprintf(stderr, "[EXIT] %s\n", why);
     fflush(stderr);
     xbox_InputStopRumble();         /* motors outlive the process */
-    exit(0);
+    ExitProcess(0);
 }
 
 /* ── Win32 calls of a host overlay (native Linux N3.10) ────────────────────
@@ -1840,13 +1905,9 @@ static void *fb_thread(void *unused)
     s_wake_type = SDL_RegisterEvents(1);
     {
         /* "native" for RECOMP_RENDER_RES: the primary display, in pixels. */
-        const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
-        if (dm && dm->w > 0 && dm->h > 0) {
-            float px = dm->pixel_density > 0 ? dm->pixel_density : 1;
-            atomic_store(&s_native_wh,
-                         (long long)(unsigned)(dm->w * px + 0.5f) << 32
-                         | (unsigned)(dm->h * px + 0.5f));
-        }
+        long long n = display_pixels();
+        if (n)
+            atomic_store(&s_native_wh, n);
     }
     fb_first_size(&cw, &ch);
     {
