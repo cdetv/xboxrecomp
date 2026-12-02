@@ -979,7 +979,8 @@ static ULONG mode_to_xbox_attrs(mode_t m)
 }
 
 /* 1 when the directory holding host_path exists. After sp00nznet/xboxrecomp
- * v0.17 (MIT); static here, only NtQueryFullAttributesFile uses it. */
+ * v0.17 (MIT); static here: NtCreateFile and NtQueryFullAttributesFile tell a
+ * missing folder (PATH_NOT_FOUND) from a missing file (NAME_NOT_FOUND) by it. */
 static int xbox_host_parent_exists(const char *host_path)
 {
     char dir[MAX_PATH];
@@ -1097,12 +1098,21 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          * the status): which file on this disk, and why. Win32's codes for the
          * two the bridge names, as the Windows backend leaves them. */
         fprintf(stderr, "  [FILE] %s: %s\n", host_path, strerror(e));
-        g_xbox_last_file_error = e == ENOENT ? 2u : e == ENOTDIR ? 3u : (uint32_t)(10000 + e);
+        /* A missing folder on the way is PATH_NOT_FOUND (error 3), a missing
+         * file in a folder that exists NAME_NOT_FOUND (error 2), as NT and the
+         * Windows backend tell them apart; POSIX says ENOENT for both. Titles
+         * act on the difference: Conker asks for a character's package
+         * (aid\zpackage\characters\<name>\...) first and, on error 3, for its
+         * loose model; on error 2 it halts (the Vampire Rat cheat's bat). */
+        NTSTATUS st = (e == ENOENT && !xbox_host_parent_exists(host_path))
+                    ? STATUS_OBJECT_PATH_NOT_FOUND : errno_to_status(e);
+        g_xbox_last_file_error = st == STATUS_OBJECT_PATH_NOT_FOUND ? 3u
+                               : e == ENOENT ? 2u : (uint32_t)(10000 + e);
         if (IoStatusBlock) {
-            IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;  /* as the Windows backend */
             IoStatusBlock->Information = 0;
         }
-        return errno_to_status(e);
+        return st;
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
