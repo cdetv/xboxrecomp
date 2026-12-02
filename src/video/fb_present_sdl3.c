@@ -184,6 +184,17 @@ void *xbox_FramebufferWindowGpuView(unsigned w, unsigned h)
 
 /* xbox_FramebufferWindowGpuViewRect: below the window's size (s_client_w). */
 
+/* A host's word when the GPU renderer did not start and the window falls back
+ * to the software renderer's pictures (a game's "graphics driver too old"
+ * message): called once, on the window thread (SDL's video thread, so it may
+ * show a message box), after the fallback is in place. */
+static void (*_Atomic s_gpu_fail_fn)(void);
+
+void xbox_FramebufferWindowOnGpuFail(void (*fn)(void))
+{
+    atomic_store(&s_gpu_fail_fn, fn);
+}
+
 void xbox_FramebufferWindowGpuOwned(int on)
 {
     atomic_store(&s_gpu_owned, on ? 1 : 0);
@@ -785,6 +796,18 @@ static void kbm_wake(void)
     fb_wake();
 }
 
+/* A host's own window is up over the game (a game's "graphics driver"
+ * message box, a process of its own): the mouse is let go and not held
+ * again until it is answered, or that window could get no click or key (the
+ * held mouse is grabbed, and with no window manager the keys follow it). */
+static atomic_int s_modal;
+
+void xbox_FramebufferWindowModal(int on)
+{
+    atomic_store(&s_modal, on ? 1 : 0);
+    kbm_wake();
+}
+
 static void fb_cursor(void)
 {
     if (atomic_load(&s_fullscreen))
@@ -798,7 +821,7 @@ static void fb_cursor(void)
  * or a click in the picture asked for it (fb_present.c's rules). */
 static void kbm_follow(SDL_Window *w)
 {
-    int want = xbox_KbmWantsMouse() && atomic_load(&s_focused)
+    int want = xbox_KbmWantsMouse() && atomic_load(&s_focused) && !atomic_load(&s_modal)
                && (atomic_load(&s_fullscreen) || s_mouse_clicked);
     if (want == s_mouse_held)
         return;
@@ -1999,6 +2022,11 @@ static void *fb_thread(void *unused)
             if (s_ren)
                 fprintf(stderr, "  [FBWIN] %s renderer\n", SDL_GetRendererName(s_ren));
             fflush(stderr);
+            if (!s_headless) {
+                void (*fail)(void) = atomic_exchange(&s_gpu_fail_fn, NULL);
+                if (fail)
+                    fail();
+            }
         }
         if (atomic_load(&s_gpu_owned)) {
             /* A GPU back end presents; this thread pumps and keeps the title. */
