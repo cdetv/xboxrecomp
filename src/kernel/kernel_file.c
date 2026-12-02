@@ -882,12 +882,17 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         BOOL dot = !wcscmp(ctx->find_data.cFileName, L".") ||
                    !wcscmp(ctx->find_data.cFileName, L"..");
         if (!dot) {
-            if (!g_xbox_dir_entry_redirect
-                || !g_xbox_dir_entry_redirect(ctx->dir, ctx->find_data.cFileName,
-                                              filename_ansi, MAX_PATH))
+            /* > 0: listed under the name written; 0: under its own name;
+             * < 0: hidden from the title (kernel.h). */
+            int shown = g_xbox_dir_entry_redirect
+                ? g_xbox_dir_entry_redirect(ctx->dir, ctx->find_data.cFileName,
+                                            filename_ansi, MAX_PATH)
+                : 0;
+            if (shown == 0)
                 xbox_guest_text_from_wide(ctx->find_data.cFileName, -1,
                                           filename_ansi, MAX_PATH);
-            if (!ctx->pattern[0] || dir_pattern_match(ctx->pattern, filename_ansi))
+            if (shown >= 0
+                && (!ctx->pattern[0] || dir_pattern_match(ctx->pattern, filename_ansi)))
                 break;
         }
         if (!FindNextFileW(ctx->find_handle, &ctx->find_data)) {
