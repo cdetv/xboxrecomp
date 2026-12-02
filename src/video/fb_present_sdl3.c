@@ -1818,6 +1818,12 @@ static void *fb_thread(void *unused)
     /* The click that brings the window back reaches us (kbm_button decides,
      * as on Windows), instead of SDL dropping it. */
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    /* Text input is on whenever a message hook reads WM_CHAR (below), and
+     * SDL3 then opens Steam's on-screen keyboard where it sees no keyboard:
+     * on a Steam Deck in Game Mode at every start, taking the focus and the
+     * controls (session 12). Never by itself; above any environment value. */
+    SDL_SetHintWithPriority(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0",
+                            SDL_HINT_OVERRIDE);
     xbox_SdlInitLock();
     ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
     xbox_SdlInitUnlock();
