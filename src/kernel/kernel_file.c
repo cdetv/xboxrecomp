@@ -1562,8 +1562,14 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
-        if (!g_xbox_dir_entry_redirect
-            || !g_xbox_dir_entry_redirect(ctx->real, de->d_name, shown, sizeof shown))
+        /* > 0: listed under the name written; 0: under its own name;
+         * < 0: hidden from the title (kernel.h), as on Windows. */
+        int listed = g_xbox_dir_entry_redirect
+            ? g_xbox_dir_entry_redirect(ctx->real, de->d_name, shown, sizeof shown)
+            : 0;
+        if (listed < 0)
+            continue;
+        if (listed == 0)
             snprintf(shown, sizeof shown, "%s", de->d_name);
         if (fnmatch(ctx->pattern, shown, FNM_CASEFOLD) == 0)
             break;
