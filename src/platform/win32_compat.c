@@ -1677,6 +1677,20 @@ DWORD SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method)
     return (DWORD)(n.QuadPart & 0xFFFFFFFFu);
 }
 
+/* The file ends at the current position (cut or grown with zeros). */
+BOOL SetEndOfFile(HANDLE h)
+{
+    int fd = w32_handle_fd(h);
+    off_t at;
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    at = lseek(fd, 0, SEEK_CUR);
+    if (at == (off_t)-1 || ftruncate(fd, at) != 0) {
+        SetLastError(ERROR_GEN_FAILURE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* The process's stdin / stdout / stderr as file handles (STD_*_HANDLE is
  * -10 / -11 / -12), made once each. */
 HANDLE GetStdHandle(DWORD which)

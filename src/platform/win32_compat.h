@@ -373,6 +373,7 @@ DWORD  GetFileSize(HANDLE h, LPDWORD high);
 BOOL   GetFileSizeEx(HANDLE h, PLARGE_INTEGER size);
 BOOL   SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER newpos, DWORD method);
 DWORD  SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method);
+BOOL   SetEndOfFile(HANDLE h);
 HANDLE GetStdHandle(DWORD which);
 DWORD  GetFileType(HANDLE h);
 #ifndef INVALID_SET_FILE_POINTER
