@@ -597,10 +597,13 @@ extern int (*g_xbox_path_redirect)(const char *xbox_path,
 /* Optional: lets a project show a host folder's entries under other names
  * (NtQueryDirectoryFile, Windows): called for every entry with the host
  * folder being listed (as GetFinalPathNameByHandleW gives it, without the
- * \\?\ prefix) and the entry's host name; returns nonzero after writing the
- * name the title sees into guest_name. Pair it with g_xbox_path_redirect so
- * opening that name leads back to the host entry. The title's search pattern
- * is then matched against the names it sees. NULL by default. */
+ * \\?\ prefix) and the entry's host name; returns a positive value after
+ * writing the name the title sees into guest_name, 0 to list the entry under
+ * its own name, or a negative value to leave it out of the listing (the title
+ * never sees it; opening it by name still goes through g_xbox_path_redirect).
+ * Pair it with g_xbox_path_redirect so opening that name leads back to the
+ * host entry. The title's search pattern is then matched against the names it
+ * sees. NULL by default. */
 extern int (*g_xbox_dir_entry_redirect)(const WCHAR *host_dir,
                                         const WCHAR *host_name,
                                         char *guest_name, DWORD buf_size);
