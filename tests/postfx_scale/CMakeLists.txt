@@ -23,5 +23,7 @@ add_executable(postfx-scale-test postfx_scale_test.c
     ../../src/kernel/postfx_d3d11.c ${texts})
 target_include_directories(postfx-scale-test PRIVATE ../../src/kernel
     ../../third_party)
+# The renderer's files are built where XBOX_D3D11 is defined (Windows: always).
+target_compile_definitions(postfx-scale-test PRIVATE XBOX_D3D11)
 target_link_libraries(postfx-scale-test PRIVATE d3d11 dxguid d3dcompiler)
 add_test(NAME postfx-scale COMMAND postfx-scale-test)

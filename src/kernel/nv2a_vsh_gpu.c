@@ -5,7 +5,7 @@
  * compiled; a program that fails to compile prints its HLSL anyway (the
  * first four).
  */
-#if defined(_WIN32)
+#if defined(XBOX_D3D11)
 #include "nv2a_vsh_gpu.h"
 #include "nv2a_vsh_hlsl.h"
 #include "nv2a_vsh_lit.h"
@@ -17,10 +17,7 @@
 #include <string.h>
 #include <ctype.h>
 
-#define COBJMACROS
-#include <windows.h>
-#include <d3d11_1.h>
-#include <d3dcompiler.h>
+#include "host_d3d11.h"     /* windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
 #define VSH_CACHE    512                /* programs kept */
 #define VSH_RUN_MAX  1024               /* vertices per stream-out pass */
@@ -660,6 +657,18 @@ static uint64_t src_key(const char *s, size_t n)
         h = (h ^ ((flags >> (8 * i)) & 0xFF)) * 0x100000001B3ull;
     for (i = 0; i < n; i++)
         h = (h ^ (uint8_t)s[i]) * 0x100000001B3ull;
+#if !defined(_WIN32)
+    {
+        /* Native Linux: the compiler is part of the key (vkd3d-shader's
+         * version, d3dcompile_vkd3d.c), so a cache another compiler made
+         * (Windows', Proton's, another vkd3d) is never read here, nor ours
+         * there. Windows' keys stay as they were: its players keep their
+         * caches. */
+        const char *c = xbox_ShaderCompilerId();
+        for (; *c; c++)
+            h = (h ^ (uint8_t)*c) * 0x100000001B3ull;
+    }
+#endif
     return h;
 }
 
@@ -894,7 +903,8 @@ static void cache_save(uint64_t key, const void *code, size_t n)
     int ok;
 
     cache_path(path, sizeof path, key);
-    snprintf(tmp, sizeof tmp, "%s.%lu", path, GetCurrentThreadId());
+    snprintf(tmp, sizeof tmp, "%s.%lu", path,
+             (unsigned long)GetCurrentThreadId());
     if (fopen_s(&f, tmp, "wb") || !f)
         return;
     ok = fwrite(code, 1, n, f) == n;
@@ -1734,4 +1744,25 @@ void nv2a_vsh_gpu_input_stats(uint64_t *batches, uint64_t *bytes,
     *wraps = s_in_wraps;
 }
 
-#endif /* _WIN32 */
+#else /* !XBOX_D3D11: Linux without XBOXRECOMP_DXVK */
+#include <stdint.h>
+
+void nv2a_vsh_gpu_precompile_stats(uint32_t *compiled, uint32_t *had,
+                                   uint32_t *failed, uint32_t *waiting)
+{
+    if (compiled) *compiled = 0;
+    if (had) *had = 0;
+    if (failed) *failed = 0;
+    if (waiting) *waiting = 0;
+}
+
+void nv2a_vsh_gpu_draw_stats(uint32_t *compiled, uint32_t *failed,
+                             uint32_t *queued, double *ms)
+{
+    if (compiled) *compiled = 0;
+    if (failed) *failed = 0;
+    if (queued) *queued = 0;
+    if (ms) *ms = 0.0;
+}
+
+#endif /* XBOX_D3D11 */

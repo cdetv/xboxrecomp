@@ -342,6 +342,60 @@ int xbox_FramebufferInFront(void)
     return !h || GetForegroundWindow() == h;
 }
 
+/* The window facade: what the GPU renderer (nv2a_draw_d3d11.c, vsync_d3d11.c,
+ * hdr_d3d11.c) asks about the window it presents into, so it makes no window
+ * calls of its own and runs on SDL3's window too (fb_present_sdl3.c, native
+ * Linux N3.9). Here each is the Win32 call the renderer made before, on the
+ * window it passes (xbox_FramebufferWindowHandle, or its swap chain's). */
+
+/* GetClientRect: the client area's size; 0 when the window has none. */
+int xbox_FramebufferWindowClientSize(void *hwnd, int *w, int *h)
+{
+    RECT r;
+    if (!GetClientRect((HWND)hwnd, &r))
+        return 0;
+    *w = r.right;
+    *h = r.bottom;
+    return 1;
+}
+
+/* 1 = hwnd is the window in front, 0 = another one is, -1 = none is. */
+int xbox_FramebufferWindowFocus(void *hwnd)
+{
+    HWND fg = GetForegroundWindow();
+    return fg == (HWND)hwnd ? 1 : fg ? 0 : -1;
+}
+
+/* IsIconic. */
+int xbox_FramebufferWindowMinimized(void *hwnd)
+{
+    return IsIconic((HWND)hwnd) != 0;
+}
+
+/* The monitor the window is on (most of it: MONITOR_DEFAULTTONEAREST); the
+ * same value while it stays there. */
+void *xbox_FramebufferWindowMonitor(void *hwnd)
+{
+    return (void *)MonitorFromWindow((HWND)hwnd, MONITOR_DEFAULTTONEAREST);
+}
+
+/* The monitor's refresh rate as its display mode says, in whole Hz (59 for
+ * 59.94); 0 when it does not say. */
+int xbox_FramebufferMonitorHz(void *monitor)
+{
+    MONITORINFOEXW mi;
+    DEVMODEW dm;
+
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    memset(&dm, 0, sizeof dm);
+    dm.dmSize = sizeof dm;
+    if (!GetMonitorInfoW((HMONITOR)monitor, (MONITORINFO *)&mi)
+            || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm))
+        return 0;
+    return (int)dm.dmDisplayFrequency;
+}
+
 /* Full screen: F11 or Alt+Enter, or RECOMP_DISPLAY_MODE / RECOMP_FULLSCREEN
  * at start. Two kinds, chosen with xbox_FramebufferWindowSetDisplayMode
  * (a settings menu); the keys go between the chosen kind and a window:
@@ -1217,35 +1271,4 @@ void xbox_FramebufferWindowStart(void)
         InterlockedExchange(&s_fb_running, 0);
 }
 
-#else
-#include <stddef.h>
-void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowStart(void) {}
-int xbox_FramebufferKeyDown(int vk) { (void)vk; return 0; }
-int xbox_FramebufferInFront(void) { return 1; }
-void xbox_FramebufferWindowSetTitle(const uint16_t *n, int m) { (void)n; (void)m; }
-void xbox_FramebufferWindowSetAppTitle(const wchar_t *t, int s) { (void)t; (void)s; }
-void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
-void *xbox_FramebufferWindowHandle(void) { return NULL; }
-void *xbox_FramebufferWindowGpuView(unsigned w, unsigned h) { (void)w; (void)h; return NULL; }
-void xbox_FramebufferWindowGpuOwned(int on) { (void)on; }
-int xbox_RenderRes(unsigned *w, unsigned *h) { (void)w; (void)h; return 0; }
-int xbox_SetRenderRes(unsigned w, unsigned h) { (void)w; (void)h; return 0; }
-void xbox_FramebufferWindowShapeChanged(unsigned w, unsigned h) { (void)w; (void)h; }
-int xbox_DisplayShape(unsigned *w, unsigned *h) { *w = 4; *h = 3; return 0; }
-void xbox_FramebufferWindowSetFullscreen(int on) { (void)on; }
-int xbox_FramebufferWindowIsFullscreen(void) { return 0; }
-int xbox_FramebufferWindowPlacement(int *x, int *y, int *w, int *h, int *m)
-{
-    (void)x; (void)y; (void)w; (void)h; (void)m;
-    return 0;
-}
-void xbox_FramebufferWindowSetDisplayMode(int mode) { (void)mode; }
-int xbox_FramebufferWindowExclusive(void) { return 0; }
-void xbox_FramebufferWindowOnFrame(int on) { (void)on; }
-void xbox_FramebufferWindowReplace(void) { }
-int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h)
-{ (void)x; (void)y; (void)w; (void)h; return 0; }
-void xbox_SetWindowMessageHook(void *hook) { (void)hook; }
-#endif
+#endif /* _WIN32; elsewhere the window is SDL3's: fb_present_sdl3.c */

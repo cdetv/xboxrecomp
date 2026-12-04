@@ -2076,10 +2076,17 @@ void nv2a_pb_exec_report(void)
     int i, j;
 
     {
-        /* Frames per second of guest time, from flips between reports. */
+        /* Frames per second of guest time, from flips between reports.
+         * clock() is wall time with MSVC but the CPU time of every thread on
+         * POSIX, which put Linux's figure far under the real one once the
+         * rasteriser drew on several threads: the tick count there. */
         static uint32_t last_flips;
         static unsigned long last_ms;
+#if defined(_WIN32)
         unsigned long now = (unsigned long)(clock() * 1000.0 / CLOCKS_PER_SEC);
+#else
+        unsigned long now = (unsigned long)GetTickCount();
+#endif
         if (last_ms && now > last_ms)
             fprintf(stderr, "[GPU] %.2f fps (%u flips), last fence run %08X%c",
                     (g_pb.flips - last_flips) * 1000.0 / (now - last_ms),

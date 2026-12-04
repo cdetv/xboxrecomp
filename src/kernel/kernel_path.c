@@ -675,6 +675,96 @@ static void mkdir_p(const char* path)
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "mkdir %s: %s", tmp, strerror(errno));
 }
 
+/* The partition devices, as on Windows (the comments above
+ * xbox_write_partition_table and xbox_partition_device_path): each backed by
+ * <save>/PartitionN.img, partition 0 the whole disk with the retail table at
+ * 0x800 (XNet's config volume and XAPI's cache-drive mount read it), the
+ * others only as long as what a title wrote (a read past the end returns
+ * zeros, kernel_file.c; the size queries answer the partition's size). */
+#include <fcntl.h>
+
+static const ULONGLONG s_part_sectors_posix[6] = {
+    0, 0x00465400ull, 0x000FA000ull, 0x00177000ull, 0x00177000ull, 0x00177000ull,
+};
+
+ULONGLONG xbox_partition_image_bytes(int n)
+{
+    if (n < 1 || n > 5)
+        return 0;
+    return s_part_sectors_posix[n] * 512ull;
+}
+
+int xbox_partition_image_number(const char *host_path)
+{
+    char prefix[MAX_PATH];
+    size_t n;
+    char d;
+
+    if (!host_path || !s_save_dir[0])
+        return 0;
+    snprintf(prefix, sizeof prefix, "%s/Partition", s_save_dir);
+    n = strlen(prefix);
+    if (strncasecmp(host_path, prefix, n) != 0)
+        return 0;
+    d = host_path[n];
+    if (d < '1' || d > '5' || strcasecmp(host_path + n + 1, ".img") != 0)
+        return 0;
+    return d - '0';
+}
+
+static void xbox_write_partition_table_posix(const char *path)
+{
+    static const struct { const char *name; ULONG start, size; } parts[] = {
+        { "XBOX_PART_X",  0x00000400, 0x00177000 },  /* X: cache      */
+        { "XBOX_PART_Y",  0x00177400, 0x00177000 },  /* Y: cache      */
+        { "XBOX_PART_Z",  0x002EE400, 0x00177000 },  /* Z: cache      */
+        { "XBOX_PART_C",  0x00465400, 0x000FA000 },  /* C: system     */
+        { "XBOX_PART_E",  0x0055F400, 0x00465400 },  /* E: game/save  */
+    };
+    unsigned char sector[512];
+    size_t i;
+    int fd = open(path, O_WRONLY | O_CREAT, 0644);
+
+    if (fd < 0)
+        return;
+    memset(sector, 0, sizeof(sector));
+    memcpy(sector, "****PARTINFO****", 16);
+    for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        unsigned char *e = sector + 48 + i * 32;
+        size_t n = strlen(parts[i].name);
+        ULONG v[4] = { 0x80000000u, parts[i].start, parts[i].size, 0 };
+        memset(e, ' ', 16);
+        memcpy(e, parts[i].name, n < 16 ? n : 16);
+        memcpy(e + 16, v, sizeof v);
+    }
+    if (pwrite(fd, sector, sizeof(sector), 0x800) != (ssize_t)sizeof(sector))
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "%s: partition table not written", path);
+    close(fd);
+}
+
+/* "\Device\Harddisk0\PartitionN" with nothing below it (one trailing
+ * separator allowed) -> <save>/PartitionN.img. */
+static BOOL xbox_partition_device_path_posix(const char *xbox_path, char *out, DWORD n)
+{
+    static const char prefix[] = "\\Device\\Harddisk0\\Partition";
+    size_t len = sizeof(prefix) - 1;
+    const char *rest;
+    char digit;
+
+    if (strncasecmp(xbox_path, prefix, len) != 0)
+        return FALSE;
+    digit = xbox_path[len];
+    if (digit < '0' || digit > '9')
+        return FALSE;
+    rest = xbox_path + len + 1;
+    if (*rest == '\\' || *rest == '/')
+        rest++;
+    if (*rest != '\0')
+        return FALSE;
+    snprintf(out, n, "%s/Partition%c.img", s_save_dir, digit);
+    return TRUE;
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     if (game_dir) {
@@ -703,6 +793,28 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
 
     strip_trailing_slash(s_game_dir);
     strip_trailing_slash(s_save_dir);
+
+    /* The save-side folders and the partition images, as on Windows: a title
+     * that opens a file there with a create disposition fails without its
+     * parent, and \Device\Harddisk0\PartitionN needs its image. */
+    {
+        static const char *subs[] = { "TitleData", "UserData", "Cache", "SystemData" };
+        char p[MAX_PATH];
+        mkdir_p(s_save_dir);
+        for (int i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
+            snprintf(p, sizeof p, "%s/%s", s_save_dir, subs[i]);
+            mkdir_p(p);
+        }
+        snprintf(p, sizeof p, "%s/Partition0.img", s_save_dir);
+        xbox_write_partition_table_posix(p);
+        for (int i = 1; i <= 5; i++) {
+            int fd;
+            snprintf(p, sizeof p, "%s/Partition%d.img", s_save_dir, i);
+            fd = open(p, O_WRONLY | O_CREAT, 0644);     /* kept as it is when there */
+            if (fd >= 0)
+                close(fd);
+        }
+    }
 
     s_initialized = TRUE;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s",
@@ -787,6 +899,12 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
             return xbox_translate_path(linked, host_path_buf, buf_size);
     }
 
+    if (xbox_partition_device_path_posix(xbox_path, host_path_buf, buf_size)) {
+        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+        fflush(stderr);
+        return TRUE;
+    }
+
     for (int i = 0; i < PATH_RULE_COUNT; i++) {
         skip = match_rule(xbox_path, s_rules[i].prefix);
         if (skip) {
@@ -805,6 +923,12 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     return TRUE;
 
 translate:
+    /* As the Windows half: every translated path in the log, so a [FILE] failure
+     * (and the game's own [FATAL] "last file above") names the file. */
+    if (g_xbox_path_hook)
+        g_xbox_path_hook(xbox_path);
+    fprintf(stderr, "  [PATH] %s\n", xbox_path);
+    fflush(stderr);
     {
         char remainder_posix[MAX_PATH];
         snprintf(remainder_posix, sizeof(remainder_posix), "%s", remainder);
@@ -833,8 +957,12 @@ translate:
 
         fold_path_case(host_path_buf, strlen(base_dir) + (sub_dir ? strlen(sub_dir) : 0));
 
-        if (g_xbox_path_redirect)
-            g_xbox_path_redirect(xbox_path, host_path_buf, buf_size);
+        /* A redirect may build its path with Windows separators (code shared
+         * with the Windows build): the kernel opens it with plain POSIX calls. */
+        if (g_xbox_path_redirect
+            && g_xbox_path_redirect(xbox_path, host_path_buf, buf_size))
+            for (char* p = host_path_buf; *p; p++)
+                if (*p == '\\') *p = '/';
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         return TRUE;

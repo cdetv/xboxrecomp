@@ -20,7 +20,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+/* With the GPU renderer, its only user (XBOX_D3D11: src/kernel/CMakeLists.txt).
+ * The PNGs are decoded by WIC, Windows only; Linux's twin is
+ * tex_replace_posix.c (SDL3's PNG reader, native Linux N3.9). */
+#if defined(XBOX_D3D11) && defined(_WIN32)
 
 #define COBJMACROS
 #include <windows.h>
@@ -522,7 +525,7 @@ void tex_replace_dump(uint64_t hash, const uint32_t *px, uint32_t w,
                 (unsigned long)hr);
 }
 
-#else
+#elif !defined(XBOX_D3D11)
 
 void tex_replace_set_namer(TexReplaceNamer namer, void *ctx)
 {

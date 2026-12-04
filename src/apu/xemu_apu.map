@@ -1,0 +1,7 @@
+/* libxemu_apu.so (POSIX): its one export, as xemu_apu.dll's (apu_host.h). */
+{
+  global:
+    xemu_apu_connect;
+  local:
+    *;
+};

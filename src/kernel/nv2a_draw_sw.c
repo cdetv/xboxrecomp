@@ -2131,10 +2131,12 @@ static void triq_rows(int k, int n, XfCount *cnt)
  * part is done, spins on the count before sleeping on the done event:
  * RECOMP_POOL_SPIN=<pauses> (default 20000, 0 = off). Workers that spin for
  * the next job instead of sleeping were slower (they share cores with the
- * title on an 8-core/16-thread CPU). */
+ * title on an 8-core/16-thread CPU). The same pool on every host: on POSIX
+ * the events, threads and GetSystemInfo come from win32_compat (it used to be
+ * Windows-only, so Linux drew on one thread: ~1 frame/s in the 3D bar menu
+ * where Windows' software renderer does ~4 on the same PC). */
 typedef void (*PoolJob)(int k, int n);
 
-#if defined(_WIN32)
 static struct {
     int n;                                  /* threads incl. the caller */
     int m;                                  /* threads in the current job */
@@ -2208,11 +2210,6 @@ static void pool_run_n(PoolJob job, int m)
 }
 
 static void pool_run(PoolJob job) { pool_run_n(job, s_pool.n); }
-#else
-static int raster_pool_size(void) { return 1; }
-static void pool_run_n(PoolJob job, int m) { (void)m; job(0, 1); }
-static void pool_run(PoolJob job) { job(0, 1); }
-#endif
 
 static XfCount s_triq_cnt[NV_RASTER_MAX_THREADS];
 

@@ -296,4 +296,9 @@ void nv2a_vsh_prescan_request(const char *why)
     LeaveCriticalSection(&s_cs);
 }
 
+#else /* !_WIN32: no GPU vertex programs to pre-scan until DXVK (N3.9) */
+
+int nv2a_vsh_prescan_busy(void) { return 0; }
+void nv2a_vsh_prescan_request(const char *why) { (void)why; }
+
 #endif /* _WIN32 */

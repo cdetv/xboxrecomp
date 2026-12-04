@@ -7,11 +7,9 @@
 #ifndef VSYNC_D3D11_H
 #define VSYNC_D3D11_H
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
-#include <dxgi1_2.h>
+#if defined(XBOX_D3D11)
 
 /* The flags the swap chain is made with (and resized with): "may tear"
  * when the system supports it, so VSync can change live. Call once, before

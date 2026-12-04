@@ -46,7 +46,7 @@ set(KERNEL_SOURCES
     nv2a_combiner.c
 )
 
-if(WIN32)
+if(WIN32 OR XBOXRECOMP_DXVK)
     # The filter chain's anti-aliasing and FSR shaders (third_party/,
     # vendored) are compiled at run time like the rest of postfx_d3d11.c:
     # their source goes into the library as text.
@@ -81,19 +81,35 @@ target_include_directories(xbox_kernel PUBLIC
     ${XBOXRECOMP_SRC_DIR}
 )
 
-if(WIN32)
+if(WIN32 OR XBOXRECOMP_DXVK)
     # SMAA's lookup images, as C headers (postfx_d3d11.c).
     target_include_directories(xbox_kernel PRIVATE
         "${XBOXRECOMP_ROOT_DIR}/third_party")
+    # The GPU renderer (*_d3d11.c, nv2a_vsh_gpu.c, tex_replace.c and their
+    # headers) is built where XBOX_D3D11 is defined:
+    # always on Windows, on Linux with XBOXRECOMP_DXVK (DXVK-native,
+    # top-level CMakeLists.txt). Without it those files are their stubs.
+    target_compile_definitions(xbox_kernel PRIVATE XBOX_D3D11)
+endif()
+
+if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt
                           d3d11 dxgi dxguid d3dcompiler
                           windowscodecs ole32 uuid)
 else()
-    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
-    find_package(OpenSSL REQUIRED)
-    target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
+    # Linux: platform layer (POSIX host primitives). No OpenSSL: kernel_crypto.c's
+    # SHA-1 / RC4 / HMAC are its own software code on every host (a Linux game
+    # build linked libcrypto.so.3 but took none of its symbols).
+    target_link_libraries(xbox_kernel PUBLIC platform)
+    if(XBOXRECOMP_DXVK)
+        target_link_libraries(xbox_kernel PRIVATE xbox_dxvk xbox_vkd3d_shader)
+        # Texture packs on Linux: tex_replace.c's twin, PNGs through SDL3.
+        # D3DCompile / D3DCreateBlob on vkd3d-shader's C API.
+        target_sources(xbox_kernel PRIVATE tex_replace_posix.c d3dcompile_vkd3d.c)
+        target_link_libraries(xbox_kernel PRIVATE ${XBOXRECOMP_SDL3_TARGET})
+    endif()
 endif()
 
 if(MSVC)

@@ -622,13 +622,22 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     if (apu_pace_on())
         xa2_set_max_buffers(6);
     if (xa2_init()) {
+#if defined(_WIN32)
         fprintf(stderr, "[APU] Using XAudio2 audio backend\n");
+#else
+        fprintf(stderr, "[APU] Using SDL3's audio (apu_out_sdl3.c)\n");
+#endif
         if (surround)
             out_layout(xa2_source_channels() == 6);
         return;
     }
     if (surround)
         out_layout(0);
+#if !defined(_WIN32)
+    /* No waveOut outside Windows (win32_compat.h's do nothing). */
+    fprintf(stderr, "[APU] no sound output: SDL3's audio did not start\n");
+    return;
+#endif
     fprintf(stderr, "[APU] XAudio2 unavailable, falling back to waveOut\n");
 
     WAVEFORMATEX wfx = { 0 };
