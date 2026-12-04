@@ -312,6 +312,9 @@ int pb_rc_input_stage(int st);
  * pb_note_stage_modes: one [TEXMODE] line per stage setup a draw uses with a
  * mode 8 or above (the dot-product and dependent-read modes), once each. */
 int pb_dot_modes_on(void);
+/* pb_depth_write: 1 when the batch writes depth (the mask, and the test on;
+ * RECOMP_ZWRITE_NO_TEST=1 = the mask alone, the old way). */
+int pb_depth_write(void);
 void pb_dot_map(int st, const float in[4], float v[3]);
 void pb_note_stage_modes(void);
 /* pb_point_quad: the square a POINTS vertex p (screen space, as

@@ -1695,6 +1695,62 @@ int pb_dot_modes_on(void)
     return on;
 }
 
+/* Whether a batch writes depth: SET_DEPTH_MASK only while SET_DEPTH_TEST_ENABLE
+ * is on, as GL (glDisable(GL_DEPTH_TEST) stops depth writes too), D3D and xemu
+ * (both renderers) have it. Both paths wrote depth with the test off before
+ * (2026-10-10): Conker's overhead icons (0x00357CF0: test off, mask on, z 5)
+ * then put their whole square into depth and the smoke, blasts and streaks
+ * drawn after them were cut out of it, a dark box round each icon (Conker
+ * to-do 309). RECOMP_ZWRITE_NO_TEST=1: depth written with the test off again,
+ * the old way, for comparisons; RECOMP_ZWRITE_OLD_FILE=<path>: the old way
+ * while that file exists (looked at once a flip: a frozen frame drawn both
+ * ways). RECOMP_ZWRITE_LOG=1: a [DEPTH] line for each new stage-0 texture of
+ * a batch the rule changes (at most 64 a run), to see which draws it touches. */
+int pb_depth_write(void)
+{
+    static int old = -1, log_on, file_old;
+    static const char *old_file;
+    static uint32_t seen[64], file_flip = ~0u;
+    static int nseen;
+    if (old < 0) {
+        const char *e = getenv("RECOMP_ZWRITE_NO_TEST"), *l = getenv("RECOMP_ZWRITE_LOG");
+        old = e && e[0] == '1';
+        log_on = l && l[0] == '1';
+        old_file = getenv("RECOMP_ZWRITE_OLD_FILE");
+        if (old_file && !old_file[0])
+            old_file = NULL;
+        if (old)
+            fprintf(stderr, "[DEPTH] RECOMP_ZWRITE_NO_TEST=1: depth written with the test off (the old way)\n");
+    }
+    if (old_file && file_flip != g_pb.flips) {
+        FILE *f = fopen(old_file, "rb");
+        int now = f != NULL;
+        if (f)
+            fclose(f);
+        file_flip = g_pb.flips;
+        if (now != file_old)
+            fprintf(stderr, "[DEPTH] flip %u: depth with the test off %s (RECOMP_ZWRITE_OLD_FILE)\n", g_pb.flips,
+                    now ? "written, the old way" : "not written");
+        file_old = now;
+    }
+    if (file_old)
+        return g_pb.depth_mask != 0;
+    if (log_on && g_pb.depth_mask && !g_pb.depth_test && nseen < 64) {
+        uint32_t off = g_pb.texs[0].valid ? g_pb.texs[0].offset : 0u;
+        int i;
+        for (i = 0; i < nseen && seen[i] != off; i++)
+            ;
+        if (i == nseen) {
+            seen[nseen++] = off;
+            fprintf(stderr, "[DEPTH] flip %u: a batch with the depth test off and the mask on (%s): tex0 %08X"
+                    " fmt %02X %ux%u, blend %u, alpha test %u, %u indices\n", g_pb.flips,
+                    old ? "written" : "not written", off, g_pb.texs[0].color, g_pb.texs[0].width,
+                    g_pb.texs[0].height, g_pb.blend_enable, g_pb.alpha_test, g_pb.idx_count);
+        }
+    }
+    return g_pb.depth_mask && (g_pb.depth_test || old);
+}
+
 /* PS_DOTMAPPING (xemu psh.c's dotmap_*): how a dot-product stage turns its
  * input stage's colour into a vector. The input is the colour as a stage
  * result holds it (a signed channel as its two's-complement byte read
@@ -2060,7 +2116,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                     }
                     stencil_apply(sp, g_pb.stencil_op_zpass);
                 }
-                if (zp && g_pb.depth_mask)
+                if (zp && pb_depth_write())
                     *zp = z;
                 if (g_pb.zpass_enable)
                     cnt->zpass++;

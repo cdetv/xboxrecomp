@@ -3450,12 +3450,16 @@ static int s_dss_next;
 static ID3D11DepthStencilState *ds_state(void)
 {
     D3D11_DEPTH_STENCIL_DESC d;
-    uint32_t key[8], zon = g_pb.depth_test || g_pb.depth_mask;
+    /* Depth written only with the test on (pb_depth_write; Conker to-do 309:
+     * the overhead icons' boxes). With the old way (RECOMP_ZWRITE_NO_TEST=1) a
+     * write with the test off is a test of ALWAYS. */
+    uint32_t zwrite = (uint32_t)pb_depth_write();
+    uint32_t key[8], zon = g_pb.depth_test || zwrite;
     uint32_t son = g_pb.stencil_test != 0;
     int i;
 
     memset(key, 0, sizeof key);
-    key[0] = zon | son << 1 | (g_pb.depth_mask ? 4u : 0u);
+    key[0] = zon | son << 1 | (zwrite ? 4u : 0u);
     key[1] = g_pb.depth_test ? g_pb.depth_func : 0x207;
     if (son) {
         key[2] = g_pb.stencil_func;
@@ -3471,8 +3475,8 @@ static ID3D11DepthStencilState *ds_state(void)
 
     memset(&d, 0, sizeof d);
     d.DepthEnable = zon ? TRUE : FALSE;
-    d.DepthWriteMask = g_pb.depth_mask ? D3D11_DEPTH_WRITE_MASK_ALL
-                                       : D3D11_DEPTH_WRITE_MASK_ZERO;
+    d.DepthWriteMask = zwrite ? D3D11_DEPTH_WRITE_MASK_ALL
+                              : D3D11_DEPTH_WRITE_MASK_ZERO;
     d.DepthFunc = cmp_func(key[1]);
     d.StencilEnable = son ? TRUE : FALSE;
     d.StencilReadMask = (UINT8)key[3];
