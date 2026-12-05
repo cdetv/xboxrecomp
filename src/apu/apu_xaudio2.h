@@ -1,5 +1,6 @@
 /**
- * XAudio2 Audio Output Backend
+ * XAudio2 Audio Output Backend (Windows: apu_xaudio2.c; elsewhere the same
+ * functions on SDL3's audio: apu_out_sdl3.c)
  */
 #ifndef APU_XAUDIO2_H
 #define APU_XAUDIO2_H

@@ -77,8 +77,12 @@ PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID xchg, PVOID cmp
 /* Like the Win32 ones, these return the value before the operation. */
 LONG InterlockedOr(volatile LONG *p, LONG v)  { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 LONG InterlockedAnd(volatile LONG *p, LONG v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
+LONG InterlockedXor(volatile LONG *p, LONG v) { return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); }
 LONGLONG InterlockedExchange64(volatile LONGLONG *p, LONGLONG v)
 { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+/* Win32's InterlockedAdd64 returns the value after the add. */
+LONGLONG InterlockedAdd64(volatile LONGLONG *p, LONGLONG v)
+{ return __atomic_add_fetch(p, v, __ATOMIC_SEQ_CST); }
 
 /* ===================================================================== */
 /* Critical sections (recursive pthread mutex)                           */
@@ -777,6 +781,7 @@ static void *thread_trampoline(void *arg)
     w32_object *o = (w32_object *)arg;
     t_self_obj = o;
     t_tid      = o->tid;
+    xbox_veh_thread_init();
 
 #if defined(__linux__)
     /* A new thread gets the process's mask, as on Win32, not its creator's
@@ -961,6 +966,38 @@ BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
     return TRUE;
 }
 
+VOID GetSystemInfo(LPSYSTEM_INFO info)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN), page = sysconf(_SC_PAGESIZE);
+    if (!info)
+        return;
+    memset(info, 0, sizeof *info);
+#if defined(__aarch64__)
+    info->wProcessorArchitecture = 12;          /* PROCESSOR_ARCHITECTURE_ARM64 */
+#else
+    info->wProcessorArchitecture = 9;           /* PROCESSOR_ARCHITECTURE_AMD64 */
+#endif
+    info->dwPageSize = page > 0 ? (DWORD)page : 4096u;
+    info->lpMinimumApplicationAddress = (LPVOID)(uintptr_t)0x10000u;
+    info->lpMaximumApplicationAddress = (LPVOID)(uintptr_t)0x7FFFFFFEFFFFull;
+    info->dwActiveProcessorMask = process_mask_capture();
+    info->dwNumberOfProcessors = n > 0 ? (DWORD)n : 1u;
+    info->dwAllocationGranularity = 0x10000u;
+}
+
+DWORD GetActiveProcessorCount(WORD group)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    (void)group;                                /* one processor group here */
+    return n > 0 ? (DWORD)n : 1u;
+}
+
+/* SDL's subsystem counters have no lock (win32_compat.h). */
+static pthread_mutex_t s_sdl_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void xbox_SdlInitLock(void)   { pthread_mutex_lock(&s_sdl_init_lock); }
+void xbox_SdlInitUnlock(void) { pthread_mutex_unlock(&s_sdl_init_lock); }
+
 VOID SwitchToThread(void) { sched_yield(); }
 
 DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
@@ -999,6 +1036,47 @@ DWORD SleepEx(DWORD ms, BOOL alertable)
         return WAIT_IO_COMPLETION;
     return 0;
 }
+
+#if defined(__linux__)
+/* WaitOnAddress / WakeByAddress* on a futex: the executor's hand-offs
+ * (xbox_memory_layout.c) wait on 32-bit generation counters. Like Windows:
+ * returns at once when the value already differs, may wake spuriously, FALSE
+ * on timeout. Other sizes fall back to one short sleep. */
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
+
+BOOL WaitOnAddress(volatile VOID *addr, PVOID cmp, SIZE_T size, DWORD ms)
+{
+    struct timespec ts, *tp = NULL;
+    uint32_t expect;
+    if (size != 4) {
+        if (memcmp((const void *)addr, cmp, size) == 0)
+            Sleep(ms ? 1 : 0);
+        return TRUE;
+    }
+    memcpy(&expect, cmp, 4);
+    if (ms != INFINITE) {
+        ts.tv_sec  = ms / 1000;
+        ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+        tp = &ts;
+    }
+    if (syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expect, tp, NULL, 0) == -1
+            && errno == ETIMEDOUT)
+        return FALSE;
+    return TRUE;
+}
+
+VOID WakeByAddressSingle(PVOID addr)
+{
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+VOID WakeByAddressAll(PVOID addr)
+{
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+#endif
 
 /* ===================================================================== */
 /* Timer queues (one helper thread per timer)                            */
@@ -1419,7 +1497,19 @@ VOID OutputDebugStringA(LPCSTR str)
     if (str) fputs(str, stderr);
 }
 
-VOID ExitProcess(UINT exitCode) { exit((int)exitCode); }
+/* Windows' ExitProcess ends every other thread first and runs no atexit
+ * handler of the program (kernel_bridge.c's HalReturnToFirmware counts on
+ * that). exit() runs them, and every C++ static destructor (DXVK's,
+ * libstdc++'s, a game's menus) while the other threads still render and
+ * play: a quit with a menu up crashed on the Steam Deck (a read at 0x48 on a
+ * host thread right after [EXIT]; session 13). So: the stdio buffers out,
+ * then _exit, which ends all threads at once and runs nothing. Writes that
+ * went through WriteFile are on disk already. */
+VOID ExitProcess(UINT exitCode)
+{
+    fflush(NULL);
+    _exit((int)exitCode);
+}
 
 BOOL IsDebuggerPresent(void)
 {
@@ -1481,7 +1571,7 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share,
                    LPSECURITY_ATTRIBUTES sa, DWORD disp,
                    DWORD flags, HANDLE templ)
 {
-    (void)share; (void)sa; (void)flags; (void)templ;
+    (void)share; (void)sa; (void)templ;
     if (!name) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
 
     int rw = O_RDONLY;
@@ -1507,6 +1597,10 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share,
     xbox_path_normalize(norm);
     int fd = open(norm, rw | extra, 0644);
     if (fd < 0) { SetLastError(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    /* FILE_FLAG_DELETE_ON_CLOSE: gone from the folder now, the open handle
+     * keeps the data until it closes (POSIX unlink semantics). */
+    if (flags & 0x04000000u)
+        unlink(norm);
     return w32_open_handle(fd, name);
 }
 
@@ -1563,15 +1657,124 @@ BOOL GetFileSizeEx(HANDLE h, PLARGE_INTEGER size)
     return TRUE;
 }
 
-/* Plain stat() on the path as given; only the directory / readonly bits. */
-DWORD GetFileAttributesA(LPCSTR name)
+BOOL SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER newpos, DWORD method)
 {
+    int fd = w32_handle_fd(h);
+    int whence = method == 1 ? SEEK_CUR : method == 2 ? SEEK_END : SEEK_SET;
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    off_t r = lseek(fd, (off_t)dist.QuadPart, whence);
+    if (r == (off_t)-1) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
+    if (newpos) newpos->QuadPart = (LONGLONG)r;
+    return TRUE;
+}
+
+DWORD SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method)
+{
+    LARGE_INTEGER d, n;
+    d.QuadPart = high ? (((LONGLONG)*high) << 32) | (uint32_t)dist : (LONGLONG)dist;
+    if (!SetFilePointerEx(h, d, &n, method)) return INVALID_SET_FILE_POINTER;
+    if (high) *high = (LONG)(n.QuadPart >> 32);
+    return (DWORD)(n.QuadPart & 0xFFFFFFFFu);
+}
+
+/* The file ends at the current position (cut or grown with zeros). */
+BOOL SetEndOfFile(HANDLE h)
+{
+    int fd = w32_handle_fd(h);
+    off_t at;
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    at = lseek(fd, 0, SEEK_CUR);
+    if (at == (off_t)-1 || ftruncate(fd, at) != 0) {
+        SetLastError(ERROR_GEN_FAILURE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* The process's stdin / stdout / stderr as file handles (STD_*_HANDLE is
+ * -10 / -11 / -12), made once each. */
+HANDLE GetStdHandle(DWORD which)
+{
+    static HANDLE s_std[3];
+    int i = (int)(0u - which) - 10;         /* -10 -> 0, -11 -> 1, -12 -> 2 */
+    if (i < 0 || i > 2) return INVALID_HANDLE_VALUE;
+    if (!s_std[i]) s_std[i] = w32_open_handle(i, NULL);
+    return s_std[i];
+}
+
+/* FILE_TYPE_DISK for regular files, FILE_TYPE_CHAR for terminals, PIPE for
+ * pipes and sockets. */
+DWORD GetFileType(HANDLE h)
+{
+    int fd = w32_handle_fd(h);
     struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return FILE_TYPE_UNKNOWN;
+    if (S_ISREG(st.st_mode)) return FILE_TYPE_DISK;
+    if (S_ISCHR(st.st_mode)) return FILE_TYPE_CHAR;
+    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return FILE_TYPE_PIPE;
+    return FILE_TYPE_UNKNOWN;
+}
+
+/* The directory / readonly bits from stat(), and REPARSE_POINT for a symbolic
+ * link (lstat), as Windows sets it on a link or junction (callers use it to
+ * leave a linked folder alone). Backslashes allowed, as in the calls below. */
+static DWORD attrs_of(const char *path)
+{
+    struct stat st, lst;
     DWORD a = 0;
-    if (!name || stat(name, &st) != 0) { SetLastError(ERROR_FILE_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
+    if (stat(path, &st) != 0) return INVALID_FILE_ATTRIBUTES;
     if (S_ISDIR(st.st_mode)) a |= FILE_ATTRIBUTE_DIRECTORY;
     if (!(st.st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) a |= FILE_ATTRIBUTE_REPARSE_POINT;
     return a ? a : FILE_ATTRIBUTE_NORMAL;
+}
+
+static const char *norm_path(const char *in, char *buf, size_t n);
+static void filetime_from_unix(FILETIME *ft, time_t t);
+
+DWORD GetFileAttributesA(LPCSTR name)
+{
+    char norm[1024];
+    DWORD a;
+    if (!name) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
+    a = attrs_of(norm_path(name, norm, sizeof norm));
+    if (a == INVALID_FILE_ATTRIBUTES) SetLastError(ERROR_FILE_NOT_FOUND);
+    return a;
+}
+
+BOOL GetFileAttributesExA(LPCSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info)
+{
+    WIN32_FILE_ATTRIBUTE_DATA *d = (WIN32_FILE_ATTRIBUTE_DATA *)info;
+    char norm[1024];
+    struct stat st;
+    if (!name || !d || level != GetFileExInfoStandard) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    norm_path(name, norm, sizeof norm);
+    if (stat(norm, &st) != 0) { SetLastError(ERROR_FILE_NOT_FOUND); return FALSE; }
+    memset(d, 0, sizeof *d);
+    d->dwFileAttributes = attrs_of(norm);
+    d->nFileSizeHigh = (DWORD)(((uint64_t)st.st_size) >> 32);
+    d->nFileSizeLow  = (DWORD)(((uint64_t)st.st_size) & 0xFFFFFFFFu);
+    filetime_from_unix(&d->ftLastWriteTime, st.st_mtime);
+    filetime_from_unix(&d->ftLastAccessTime, st.st_atime);
+    filetime_from_unix(&d->ftCreationTime, st.st_ctime);
+    return TRUE;
+}
+
+/* As Win32: the length without the 0 when it fits, else the size needed. */
+DWORD GetFinalPathNameByHandleA(HANDLE h, LPSTR out, DWORD size, DWORD flags)
+{
+    char link[64], path[4096];
+    ssize_t n;
+    int fd = w32_handle_fd(h);
+    (void)flags;
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return 0; }
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    n = readlink(link, path, sizeof path - 1);
+    if (n <= 0) { SetLastError(ERROR_GEN_FAILURE); return 0; }
+    path[n] = 0;
+    if ((DWORD)n >= size) return (DWORD)n + 1;
+    memcpy(out, path, (size_t)n + 1);
+    return (DWORD)n;
 }
 
 /* Directory, delete and temp-path calls, from sp00nznet/xboxrecomp v0.17
@@ -1629,6 +1832,228 @@ BOOL DeleteFileA(LPCSTR path)
     return FALSE;
 }
 
+/* MSVC's fopen_s (win32_compat.h: the GPU renderer's files), with the
+ * backslashes of a Windows path turned into '/' like every file call here. */
+int xbox_fopen_s(FILE **f, const char *path, const char *mode)
+{
+    char norm[1024];
+    if (!f) return EINVAL;
+    *f = NULL;
+    if (!path || !mode) return EINVAL;
+    *f = fopen(norm_path(path, norm, sizeof norm), mode);
+    return *f ? 0 : errno;
+}
+
+/* ---- FindFirstFileA / FindNextFileA / FindClose ------------------------
+ * "dir\*.ext"-style patterns, backslashes allowed like everywhere here; the
+ * name part matches without case (as on Windows), "*.*" matches every name.
+ * "." and ".." are listed, as Windows lists them. */
+#include <dirent.h>
+#include <fnmatch.h>
+
+#define W32_FIND_MAGIC 0x46494E44u   /* "FIND" */
+typedef struct {
+    uint32_t magic;
+    DIR *dir;
+    char dirpath[1024];
+    char mask[260];
+} w32_find;
+
+static void filetime_from_unix(FILETIME *ft, time_t t)
+{
+    uint64_t v = ((uint64_t)t + 11644473600ULL) * 10000000ULL;
+    ft->dwLowDateTime = (DWORD)(v & 0xFFFFFFFFu);
+    ft->dwHighDateTime = (DWORD)(v >> 32);
+}
+
+static int find_fill(w32_find *f, LPWIN32_FIND_DATAA fd)
+{
+    struct dirent *e;
+    while ((e = readdir(f->dir)) != NULL) {
+        char full[1400];
+        struct stat st;
+        if (fnmatch(f->mask, e->d_name, FNM_CASEFOLD) != 0) continue;
+        memset(fd, 0, sizeof *fd);
+        snprintf(full, sizeof full, "%s/%s", f->dirpath, e->d_name);
+        if (stat(full, &st) == 0) {
+            fd->dwFileAttributes = attrs_of(full);
+            fd->nFileSizeHigh = (DWORD)(((uint64_t)st.st_size) >> 32);
+            fd->nFileSizeLow  = (DWORD)(((uint64_t)st.st_size) & 0xFFFFFFFFu);
+            filetime_from_unix(&fd->ftLastWriteTime, st.st_mtime);
+            filetime_from_unix(&fd->ftLastAccessTime, st.st_atime);
+            filetime_from_unix(&fd->ftCreationTime, st.st_ctime);
+        } else {
+            fd->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        snprintf(fd->cFileName, sizeof fd->cFileName, "%s", e->d_name);
+        return 1;
+    }
+    return 0;
+}
+
+HANDLE FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA fd)
+{
+    char norm[1024], *slash;
+    w32_find *f;
+    if (!pattern || !fd) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    norm_path(pattern, norm, sizeof norm);
+    f = (w32_find *)calloc(1, sizeof *f);
+    if (!f) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    f->magic = W32_FIND_MAGIC;
+    slash = strrchr(norm, '/');
+    if (slash) {
+        *slash = 0;
+        snprintf(f->dirpath, sizeof f->dirpath, "%s", norm[0] ? norm : "/");
+        snprintf(f->mask, sizeof f->mask, "%s", slash + 1);
+    } else {
+        snprintf(f->dirpath, sizeof f->dirpath, ".");
+        snprintf(f->mask, sizeof f->mask, "%s", norm);
+    }
+    if (strcmp(f->mask, "*.*") == 0 || !f->mask[0]) snprintf(f->mask, sizeof f->mask, "*");
+    f->dir = opendir(f->dirpath);
+    if (!f->dir) {
+        SetLastError(errno == ENOENT ? ERROR_PATH_NOT_FOUND : w32_error_from_errno(errno));
+        free(f);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!find_fill(f, fd)) {
+        closedir(f->dir);
+        free(f);
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    return (HANDLE)f;
+}
+
+BOOL FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA fd)
+{
+    w32_find *f = (w32_find *)h;
+    if (!f || h == INVALID_HANDLE_VALUE || f->magic != W32_FIND_MAGIC || !fd) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (find_fill(f, fd)) return TRUE;
+    SetLastError(ERROR_NO_MORE_FILES);
+    return FALSE;
+}
+
+BOOL FindClose(HANDLE h)
+{
+    w32_find *f = (w32_find *)h;
+    if (!f || h == INVALID_HANDLE_VALUE || f->magic != W32_FIND_MAGIC) return FALSE;
+    closedir(f->dir);
+    f->magic = 0;
+    free(f);
+    return TRUE;
+}
+
+BOOL CopyFileA(LPCSTR from, LPCSTR to, BOOL fail_if_exists)
+{
+    char a[1024], b[1024], buf[65536];
+    int in, out;
+    ssize_t n;
+    struct stat st;
+    if (!from || !to) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    in = open(norm_path(from, a, sizeof a), O_RDONLY);
+    if (in < 0) { SetLastError(w32_error_from_errno(errno)); return FALSE; }
+    fstat(in, &st);
+    out = open(norm_path(to, b, sizeof b),
+               O_WRONLY | O_CREAT | (fail_if_exists ? O_EXCL : O_TRUNC), st.st_mode & 0777);
+    if (out < 0) { SetLastError(errno == EEXIST ? ERROR_FILE_EXISTS : w32_error_from_errno(errno)); close(in); return FALSE; }
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t)n) != n) { n = -1; break; }
+    }
+    close(in);
+    if (close(out) != 0 || n < 0) { SetLastError(ERROR_WRITE_FAULT); unlink(b); return FALSE; }
+    return TRUE;
+}
+
+/* rename() replaces like MOVEFILE_REPLACE_EXISTING; without that flag an
+ * existing target fails first. Across file systems (EXDEV) it copies when
+ * MOVEFILE_COPY_ALLOWED (2) is given. */
+BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags)
+{
+    char a[1024], b[1024];
+    if (!from || !to) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    norm_path(from, a, sizeof a);
+    norm_path(to, b, sizeof b);
+    if (!(flags & 0x1) && access(b, F_OK) == 0) { SetLastError(ERROR_ALREADY_EXISTS); return FALSE; }
+    if (rename(a, b) == 0) return TRUE;
+    if (errno == EXDEV && (flags & 0x2)) {
+        if (CopyFileA(a, b, FALSE) && unlink(a) == 0) return TRUE;
+        return FALSE;
+    }
+    SetLastError(w32_error_from_errno(errno));
+    return FALSE;
+}
+
+BOOL MoveFileA(LPCSTR from, LPCSTR to) { return MoveFileExA(from, to, 0); }
+
+/* SHCreateDirectoryExA: every missing folder on the way (mkdir -p).
+ * ERROR_SUCCESS, ERROR_ALREADY_EXISTS when the last one was there. */
+int SHCreateDirectoryExA(HWND hwnd, LPCSTR path, const void *sa)
+{
+    char norm[1024], *p;
+    struct stat st;
+    (void)hwnd; (void)sa;
+    if (!path || !path[0]) return (int)ERROR_INVALID_PARAMETER;
+    norm_path(path, norm, sizeof norm);
+    if (stat(norm, &st) == 0) return S_ISDIR(st.st_mode) ? (int)ERROR_ALREADY_EXISTS : (int)ERROR_FILE_EXISTS;
+    for (p = norm + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(norm, 0777) != 0 && errno != EEXIST) { *p = '/'; return (int)w32_error_from_errno(errno); }
+        *p = '/';
+    }
+    if (mkdir(norm, 0777) != 0 && errno != EEXIST) return (int)w32_error_from_errno(errno);
+    return (int)ERROR_SUCCESS;
+}
+
+/* The running binary's path (/proc/self/exe). */
+DWORD GetModuleFileNameA(HMODULE mod, LPSTR out, DWORD size)
+{
+    ssize_t n;
+    (void)mod;
+    if (!out || !size) return 0;
+    n = readlink("/proc/self/exe", out, size - 1);
+    if (n < 0) { out[0] = 0; return 0; }
+    out[n] = 0;
+    return (DWORD)n;
+}
+
+HMODULE GetModuleHandleA(LPCSTR name) { (void)name; return NULL; }
+
+/* The command line as one string, arguments quoted when they hold spaces
+ * (/proc/self/cmdline), for code written against WinMain's lpCmdLine. */
+LPSTR GetCommandLineA(void)
+{
+    static char s_cmd[8192];
+    if (!s_cmd[0]) {
+        FILE *f = fopen("/proc/self/cmdline", "rb");
+        size_t n = 0, o = 0, i;
+        char raw[8192];
+        if (f) { n = fread(raw, 1, sizeof raw - 1, f); fclose(f); }
+        raw[n] = 0;
+        for (i = 0; i < n && o + 4 < sizeof s_cmd; ) {
+            const char *a = raw + i;
+            size_t l = strlen(a);
+            int q = strchr(a, ' ') != NULL || !l;
+            if (o) s_cmd[o++] = ' ';
+            if (q) s_cmd[o++] = '"';
+            if (o + l + 2 >= sizeof s_cmd) break;
+            memcpy(s_cmd + o, a, l); o += l;
+            if (q) s_cmd[o++] = '"';
+            i += l + 1;
+        }
+        s_cmd[o] = 0;
+    }
+    return s_cmd;
+}
+
+UINT GetACP(void) { return CP_UTF8; }      /* Linux names and text are UTF-8 */
+BOOL SetStdHandle(DWORD which, HANDLE h) { (void)which; (void)h; return TRUE; }
+BOOL AllowSetForegroundWindow(DWORD pid) { (void)pid; return TRUE; }
+
 /* Win32 returns the length written and guarantees a trailing separator. */
 DWORD GetTempPathA(DWORD buflen, LPSTR buf)
 {
@@ -1652,12 +2077,59 @@ BOOL FlushFileBuffers(HANDLE h)
     return fsync(fd) == 0;
 }
 
+/* A FILETIME (100 ns since 1601) as futimens wants it; NULL: leave it. */
+static struct timespec filetime_to_ts(const FILETIME *ft)
+{
+    struct timespec ts;
+    ULONGLONG t;
+    if (!ft) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = UTIME_OMIT;
+        return ts;
+    }
+    t = ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    t = t > FILETIME_EPOCH_DIFF ? t - FILETIME_EPOCH_DIFF : 0;
+    ts.tv_sec = (time_t)(t / 10000000ULL);
+    ts.tv_nsec = (long)(t % 10000000ULL) * 100;
+    return ts;
+}
+
+BOOL SetFileTime(HANDLE h, const FILETIME *creation, const FILETIME *access,
+                 const FILETIME *write)
+{
+    struct timespec ts[2];
+    int fd = w32_handle_fd(h);
+    (void)creation;                  /* Linux keeps no settable creation time */
+    if (fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    ts[0] = filetime_to_ts(access);
+    ts[1] = filetime_to_ts(write);
+    if (futimens(fd, ts) == 0) return TRUE;
+    SetLastError(w32_error_from_errno(errno));
+    return FALSE;
+}
+
 /* ===================================================================== */
-/* Keyboard + window helpers -- stubs. Real keyboard polling will come   */
-/* via SDL_GetKeyboardState when main.c gets its SDL2 port.              */
+/* Keyboard + window helpers. The keys and mouse buttons held come from  */
+/* the SDL3 window (video/fb_present_sdl3.c registers its answer with    */
+/* xbox_SetKeyStateSource); before it opens, or without it, nothing is   */
+/* held. The rest are stubs.                                             */
 /* ===================================================================== */
 
-SHORT GetAsyncKeyState(int vKey)          { (void)vKey; return 0; }
+static SHORT (*volatile s_key_state_fn)(int vKey);
+
+void xbox_SetKeyStateSource(SHORT (*fn)(int vKey)) { s_key_state_fn = fn; }
+
+SHORT GetAsyncKeyState(int vKey)
+{
+    SHORT (*fn)(int) = s_key_state_fn;
+    return fn ? fn(vKey) : 0;
+}
+SHORT GetKeyState(int vKey)
+{
+    SHORT (*fn)(int) = s_key_state_fn;
+    return fn ? fn(vKey) : 0;
+}
+LPARAM GetMessageExtraInfo(void)          { return 0; }
 HWND  FindWindowA(LPCSTR c, LPCSTR w)     { (void)c; (void)w; return NULL; }
 HWND  GetActiveWindow(void)               { return NULL; }
 BOOL  SetWindowTextA(HWND h, LPCSTR t)    { (void)h; (void)t; return TRUE; }
@@ -1683,10 +2155,13 @@ LRESULT DispatchMessageA(const MSG *m) { (void)m; return 0; }
 DWORD XInputGetState(DWORD idx, XINPUT_STATE *state)
 { (void)idx; if (state) memset(state, 0, sizeof(*state)); return ERROR_DEVICE_NOT_CONNECTED; }
 
+/* This process only (no other process handles here). Immediate, as on
+ * Windows: no flush, no atexit, no destructors (a crash report ends with it;
+ * exit() there ran destructors in a broken process). */
 BOOL TerminateProcess(HANDLE process, UINT exitCode)
 {
     (void)process;
-    exit((int)exitCode);
+    _exit((int)exitCode);
 }
 
 VOID OutputDebugStringW(LPCWSTR str)
@@ -2078,6 +2553,90 @@ void _aligned_free(void *ptr) { free(ptr); }
 int _stricmp(const char *a, const char *b)            { return strcasecmp(a, b); }
 int _strnicmp(const char *a, const char *b, SIZE_T n) { return strncasecmp(a, b, n); }
 
+/* MSVC's sscanf_s on sscanf (win32_compat.h: the GPU renderer's files).
+ * Each %c / %s / %[ pointer is followed by its buffer size (unsigned): it
+ * is taken off the arguments, and for %s / %[ without a width it becomes
+ * the width (size - 1, room for the 0), so the buffer can't overflow. One
+ * difference: a longer field is cut there, where MSVC fails it. At most 16
+ * conversions that store; a longer format returns EOF. */
+int xbox_sscanf_s(const char *str, const char *fmt, ...)
+{
+    char f2[512];
+    void *p[16];
+    size_t o = 0;
+    int np = 0, r = EOF;
+    const char *s = fmt;
+    va_list ap;
+
+    if (!str || !fmt)
+        return EOF;
+    va_start(ap, fmt);
+    while (*s) {
+        char width[16], len[4], conv;
+        size_t nw = 0, nl = 0;
+        int suppress = 0;
+        if (o + 40 >= sizeof f2)
+            goto out;
+        if (*s != '%') {
+            f2[o++] = *s++;
+            continue;
+        }
+        f2[o++] = *s++;
+        if (*s == '%') {
+            f2[o++] = *s++;
+            continue;
+        }
+        if (*s == '*') {
+            suppress = 1;
+            f2[o++] = *s++;
+        }
+        while (*s >= '0' && *s <= '9' && nw < sizeof width - 1)
+            width[nw++] = *s++;
+        while ((*s == 'h' || *s == 'l' || *s == 'j' || *s == 'z' || *s == 't'
+                || *s == 'L') && nl < sizeof len - 1)
+            len[nl++] = *s++;
+        conv = *s;
+        if (!conv)
+            goto out;
+        if (!suppress) {
+            if (np >= 16)
+                goto out;
+            p[np++] = va_arg(ap, void *);
+            if (conv == 'c' || conv == 's' || conv == '[') {
+                unsigned size = va_arg(ap, unsigned);
+                if (!size)
+                    goto out;
+                if (!nw && conv != 'c')
+                    nw = (size_t)snprintf(width, sizeof width, "%u", size - 1);
+            }
+        }
+        memcpy(f2 + o, width, nw);
+        o += nw;
+        memcpy(f2 + o, len, nl);
+        o += nl;
+        f2[o++] = *s++;
+        if (conv == '[') {                   /* the set, up to its ']' */
+            if (*s == '^')
+                f2[o++] = *s++;
+            if (*s == ']')
+                f2[o++] = *s++;
+            while (*s && *s != ']' && o + 2 < sizeof f2)
+                f2[o++] = *s++;
+            if (*s != ']')
+                goto out;
+            f2[o++] = *s++;
+        }
+    }
+    f2[o] = 0;
+    while (np < 16)
+        p[np++] = NULL;
+    r = sscanf(str, f2, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+               p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+out:
+    va_end(ap);
+    return r;
+}
+
 /* ===================================================================== */
 /* Wide-string helpers (16-bit Xbox WCHAR)                                */
 /* ===================================================================== */
@@ -2149,6 +2708,46 @@ BOOL FileTimeToSystemTime(const FILETIME *ft, LPSYSTEMTIME st)
     return TRUE;
 }
 
+/* UTC -> local time, with the zone's offset at that moment (localtime_r). */
+BOOL FileTimeToLocalFileTime(const FILETIME *ft, LPFILETIME lt)
+{
+    ULONGLONG ticks = ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    long long off;
+    time_t t;
+    struct tm tm;
+    if (ticks < FILETIME_EPOCH_DIFF) { *lt = *ft; return TRUE; }
+    t = (time_t)((ticks - FILETIME_EPOCH_DIFF) / 10000000ULL);
+    off = localtime_r(&t, &tm) ? (long long)tm.tm_gmtoff : 0;
+    ticks = (ULONGLONG)((long long)ticks + off * 10000000LL);
+    lt->dwLowDateTime  = (DWORD)(ticks & 0xFFFFFFFFULL);
+    lt->dwHighDateTime = (DWORD)(ticks >> 32);
+    return TRUE;
+}
+
+/* A relative path against the current folder; '\' -> '/'; no links resolved
+ * and no file needed, as on Windows. Returns the length, or the size needed
+ * (with the 0) when it doesn't fit, 0 on failure. */
+DWORD GetFullPathNameA(LPCSTR name, DWORD size, LPSTR buf, LPSTR *file_part)
+{
+    char full[4096], cwd[4096];
+    size_t n;
+    if (!name || !name[0]) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+    if (name[0] == '/' || name[0] == '\\')
+        snprintf(full, sizeof full, "%s", name);
+    else if (getcwd(cwd, sizeof cwd))
+        snprintf(full, sizeof full, "%s/%s", cwd, name);
+    else { SetLastError(ERROR_GEN_FAILURE); return 0; }
+    xbox_path_normalize(full);
+    n = strlen(full);
+    if (n + 1 > size) return (DWORD)(n + 1);
+    memcpy(buf, full, n + 1);
+    if (file_part) {
+        char *slash = strrchr(buf, '/');
+        *file_part = slash && slash[1] ? slash + 1 : NULL;
+    }
+    return (DWORD)n;
+}
+
 /* ===================================================================== */
 /* Exception handling (compile-shim -- SEH not yet emulated on Linux)     */
 /* ===================================================================== */
@@ -2167,8 +2766,7 @@ VOID RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args)
     /* TODO: on Windows this does not return; SEH dispatch unimplemented. */
 }
 
-PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler)
-{ (void)First; (void)Handler; return NULL; }   /* TODO: wire to sigaction */
-ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 1; }
+/* AddVectoredExceptionHandler / RemoveVectoredExceptionHandler /
+ * SetUnhandledExceptionFilter: platform/veh_posix.c. */
 
 #endif /* !_WIN32 */

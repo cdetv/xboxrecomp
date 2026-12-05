@@ -8,7 +8,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include "win32_compat.h"   /* Sleep: the toolkit's POSIX one */
+#endif
 
 #include "xbox_kbm.h"
 

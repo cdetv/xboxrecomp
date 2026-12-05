@@ -29,7 +29,21 @@ if(WIN32)
         target_compile_definitions(xbox_input PRIVATE XBOX_INPUT_SDL3=1)
     endif()
 else()
+    # Every pad through SDL3 (sdl_pads.c, host pads 0-7), gyro included
+    # (gyro_motion.cpp; GamepadMotionHelpers needs C++17, std::clamp). Its
+    # header is a system include here: clang warns about its comments and an
+    # unused parameter, which are left as vendored.
+    enable_language(CXX)
     target_link_libraries(xbox_input PUBLIC platform ${XBOXRECOMP_SDL3_TARGET})
+    # gyro_motion.cpp needs the C++ runtime: a program linked as C (the
+    # toolkit's C test projects) gets it here; one linked as C++ has it.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(xbox_input INTERFACE $<$<LINK_LANGUAGE:C>:stdc++>)
+    endif()
+    target_sources(xbox_input PRIVATE sdl_pads.c gyro_motion.cpp)
+    target_include_directories(xbox_input SYSTEM PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/gamepadmotionhelpers)
+    target_compile_features(xbox_input PRIVATE cxx_std_17)
     target_compile_definitions(xbox_input PRIVATE XBOX_INPUT_SDL3=1)
 endif()
 

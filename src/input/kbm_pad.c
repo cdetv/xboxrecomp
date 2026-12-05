@@ -44,6 +44,11 @@
  * Held keys come from the window thread one byte at a time and need no
  * lock, like the window's own key table (fb_present.c). Profiles are
  * swapped under a lock the USB thread takes once per report.
+ *
+ * The same code on Windows and Linux: there the SDL3 window
+ * (fb_present_sdl3.c) reports keys, buttons, the wheel and relative mouse
+ * movement through the same calls, and the locks, atomics and counter are
+ * the toolkit's POSIX ones (win32_compat.h).
  */
 
 #include "xbox_kbm.h"
@@ -53,9 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-
-#define MIN_PRESS_MS     70     /* about two frames at 30 fps */
+#define MIN_PRESS_MS    70     /* about two frames at 30 fps */
 #define FRAME_MS         33.0f  /* a turn owed is paid over about a frame */
 #define TURN_CAP_X_MS    1000.0f  /* most full-tilt time owed, left/right */
 #define TURN_CAP_Y_MS    400.0f   /* and up/down (the title stops at a limit) */
@@ -587,30 +590,3 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
     pState->Gamepad.sThumbRY = axis(ry, &m.right);
     return 1;
 }
-
-#else /* !_WIN32: the window side is Windows-only so far */
-
-void xbox_KbmSetProfile(int slot, const xbox_KbmBinding *b, int n,
-                        const xbox_KbmMouse *mouse)
-{ (void)slot; (void)b; (void)n; (void)mouse; }
-void xbox_KbmSelectProfile(int slot) { (void)slot; }
-void xbox_KbmSetEnabled(int on) { (void)on; }
-void xbox_KbmSetActive(int on) { (void)on; }
-void xbox_KbmSetKeysOnly(int on) { (void)on; }
-int  xbox_KbmConfigured(void) { return 0; }
-int  xbox_KbmWantsMouse(void) { return 0; }
-void xbox_KbmSetWake(void (*wake)(void)) { (void)wake; }
-void xbox_KbmKey(unsigned input, int down) { (void)input; (void)down; }
-void xbox_KbmWheel(int notches) { (void)notches; }
-void xbox_KbmMouseMove(long dx, long dy) { (void)dx; (void)dy; }
-void xbox_KbmReleaseAll(void) {}
-int  xbox_KbmHeld(unsigned input) { (void)input; return 0; }
-int  xbox_KbmComboHeld(unsigned hold, unsigned input) { (void)hold; (void)input; return 0; }
-void xbox_KbmForce(unsigned output, int on) { (void)output; (void)on; }
-int  xbox_KbmState(XBOX_INPUT_STATE *pState)
-{
-    memset(pState, 0, sizeof(*pState));
-    return 0;
-}
-
-#endif

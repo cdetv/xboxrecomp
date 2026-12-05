@@ -15,11 +15,16 @@
  * platform's MMIO hook is active, so define it before the #if guard. */
 MCPXAPUState *g_apu_state = NULL;
 
-/* The MMIO hook is a Win32-VEH x86-64 instruction decoder. On Linux the
- * equivalent goes through sigaction + ucontext_t (Stage 2 / main.c). For
- * now the whole body is Windows-only so apu_emu links on Debian. */
+/* The MMIO hook is a Win32-VEH x86-64 instruction decoder. On Linux
+ * platform/veh_posix.c runs the same vectored handlers from SIGSEGV with a
+ * CONTEXT of the same field names (xbox_winnt.h), so it runs there too;
+ * elsewhere the body stays out so apu_emu links. */
+#if defined(_WIN32) || defined(__linux__)
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include "win32_compat.h"
+#endif
 
 /* APU MMIO base in Xbox VA space */
 #define APU_MMIO_BASE  0xFE800000u
@@ -78,10 +83,41 @@ static int decode_modrm_len(const uint8_t *ip, int has_rex_b)
  * Instruction decoder for APU MMIO access
  * ============================================================ */
 
+#if !defined(_WIN32)
+/* Linux: clang / gcc build the device code with forms the table below never
+ * met under MSVC (TEST r/m, imm with a SIB byte was the first), so the shared
+ * decoder (platform/mmio_decode.h, which knows them) services every access. */
+#include "mmio_decode.h"
+
+static uint64_t apu_rd(void *dev, uint32_t off, int size)
+{
+    return mcpx_apu_mmio_read((MCPXAPUState *)dev, off, (unsigned)size);
+}
+
+static void apu_wr(void *dev, uint32_t off, uint64_t val, int size)
+{
+    mcpx_apu_mmio_write((MCPXAPUState *)dev, off, val, (unsigned)size);
+}
+#endif
+
 static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
 {
     const uint8_t *ip = (const uint8_t *)ctx->Rip;
     if (!g_apu_state) return false;
+#if !defined(_WIN32)
+    if (mmio_emulate(ctx, mmio_offset, g_apu_state, apu_rd, apu_wr)) {
+        if (is_write) g_apu_mmio_write_count++;
+        else          g_apu_mmio_read_count++;
+        return true;
+    }
+    g_apu_mmio_decode_fail++;
+    if (g_apu_mmio_decode_fail <= 20) {
+        fprintf(stderr, "[APU] MMIO decode fail at RIP=%p offset=0x%X: %02X %02X %02X %02X %02X %02X\n",
+                (void*)ctx->Rip, mmio_offset, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
+        fflush(stderr);
+    }
+    return false;
+#endif
 
     int prefix_len = 0;
     int has_66 = 0;
@@ -284,4 +320,4 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
     return ok;
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 || __linux__ */

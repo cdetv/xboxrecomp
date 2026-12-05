@@ -1,0 +1,29 @@
+/* POSIX: what a program linking xbox_apu exports for libxemu_apu.so, which
+ * calls the program's Win32 layer (platform/win32_compat.c) rather than a
+ * copy of its own (CMakeLists.txt): one handle table, one SDL start lock, as
+ * xemu_apu.dll shares Windows' own. Every function the library imports from
+ * that layer (nm -u of the xbox_apu_emu objects against libplatform.a); a
+ * dlopen error ("undefined symbol: ...") names one missing here. */
+{
+  CloseHandle;
+  CreateThread;
+  EnterCriticalSection;
+  InitializeConditionVariable;
+  InitializeCriticalSection;
+  InterlockedCompareExchange;
+  InterlockedDecrement;
+  InterlockedExchange;
+  InterlockedIncrement;
+  LeaveCriticalSection;
+  QueryPerformanceCounter;
+  QueryPerformanceFrequency;
+  SetThreadPriority;
+  Sleep;
+  SleepConditionVariableCS;
+  SwitchToThread;
+  WaitForSingleObject;
+  WakeAllConditionVariable;
+  WakeConditionVariable;
+  xbox_SdlInitLock;
+  xbox_SdlInitUnlock;
+};

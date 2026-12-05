@@ -2,15 +2,27 @@
  * renames shows under its new name (and the title's pattern is matched
  * against that name), one it leaves alone shows under its own, and one it
  * answers with a negative value is left out of the listing altogether, also
- * when it is the first or the last entry found. Asset-free, Windows; the real
- * NtQueryDirectoryFile thunk (ordinal 207) through a synthetic guest stack, as
- * tests/kernel_directory does. */
+ * when it is the first or the last entry found. Asset-free, Windows and POSIX;
+ * the real NtQueryDirectoryFile thunk (ordinal 207) through a synthetic guest
+ * stack, as tests/kernel_directory does. */
 #include "../../src/kernel/kernel_file.c"
 #include "xbox_memory_layout.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+/* POSIX: the redirect takes UTF-8 names, folders list in readdir's order and
+ * the compat layer has no MSVC CRT _s calls. */
+#define strcpy_s(d, n, s) snprintf((d), (n), "%s", (s))
+#define strcat_s(d, n, s) strncat((d), (s), (n) - strlen(d) - 1)
+#ifndef FILE_LIST_DIRECTORY
+#define FILE_LIST_DIRECTORY 0x0001
+#endif
+#define SEP "/"
+#else
+#define SEP "\\"
+#endif
 typedef void (*guest_fn)(void);
 extern guest_fn recomp_lookup_kernel(uint32_t);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
@@ -20,6 +32,7 @@ void *recomp_lookup_manual(ULONG a) { (void)a; abort(); }
 static uint8_t *mem;
 
 /* Names with Hidden left out, Renamed shown as AAAA00000001, the rest as they are. */
+#ifdef _WIN32
 static int redirect(const WCHAR *dir, const WCHAR *name, char *guest, DWORD n)
 {
     (void)dir;
@@ -31,9 +44,49 @@ static int redirect(const WCHAR *dir, const WCHAR *name, char *guest, DWORD n)
     }
     return 0;
 }
+#else
+static int redirect(const char *dir, const char *name, char *guest, DWORD n)
+{
+    (void)dir;
+    if (strstr(name, "Hidden"))
+        return -1;
+    if (!strcmp(name, "Renamed")) {
+        strcpy_s(guest, n, "AAAA00000001");
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 /* One query (ordinal 207): handle, pattern (NULL = none), RestartScan. The
  * entry's name into out; the status. */
+#ifndef _WIN32
+/* POSIX: a host handle is a 64-bit pointer the guest stack can't carry (the
+ * bridge hands the title 32-bit tokens), so the call goes to the kernel
+ * function itself; the listing code under test is the same. */
+static uint32_t query(HANDLE h, const char *pattern, unsigned restart, char *out, size_t n)
+{
+    XBOX_IO_STATUS_BLOCK iosb;
+    XBOX_ANSI_STRING pat;
+    XBOX_FILE_DIRECTORY_INFORMATION *e = (void *)(mem + 0x31000);
+    NTSTATUS st;
+    if (pattern) {
+        pat.Buffer = (PCHAR)pattern;
+        pat.Length = (USHORT)strlen(pattern);
+        pat.MaximumLength = pat.Length + 1;
+    }
+    memset(mem + 0x31000, 0, 512);
+    st = xbox_NtQueryDirectoryFile(h, NULL, NULL, NULL, &iosb, e, 512,
+                                   XboxFileDirectoryInformation,
+                                   pattern ? &pat : NULL, (BOOLEAN)restart);
+    out[0] = 0;
+    if (!st && e->FileNameLength < n) {
+        memcpy(out, e->FileName, e->FileNameLength);
+        out[e->FileNameLength] = 0;
+    }
+    return (uint32_t)st;
+}
+#else
 static uint32_t query(HANDLE h, const char *pattern, unsigned restart, char *out, size_t n)
 {
     uint32_t *sp = (uint32_t *)(mem + 0x20000);
@@ -58,6 +111,7 @@ static uint32_t query(HANDLE h, const char *pattern, unsigned restart, char *out
     }
     return g_eax;
 }
+#endif
 
 /* Every name the title sees for pattern, joined by spaces in listing order. */
 static void list(HANDLE h, const char *pattern, char *all, size_t n)
@@ -88,16 +142,20 @@ int main(void)
     int ok = 1;
 
     GetTempPathA(MAX_PATH, root);
-    sprintf(path, "%sdir-hide-test-%lu", root, GetCurrentProcessId());
+    sprintf(path, "%sdir-hide-test-%lu", root, (unsigned long)GetCurrentProcessId());
     if (!CreateDirectoryA(path, NULL))
         return 10;
     for (int i = 0; i < 4; i++) {
-        sprintf(sub, "%s\\%s", path, dirs[i]);
+        sprintf(sub, "%s" SEP "%s", path, dirs[i]);
         CreateDirectoryA(sub, NULL);
     }
     h = CreateFileA(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE
                     | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+#ifdef _WIN32
     if (h == INVALID_HANDLE_VALUE || (uintptr_t)h > UINT32_MAX)
+#else
+    if (h == INVALID_HANDLE_VALUE)
+#endif
         return 11;
     mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!mem)
@@ -116,7 +174,12 @@ int main(void)
     }
     g_xbox_dir_entry_redirect = redirect;
     list(h, "*", all, sizeof all);
+#ifdef _WIN32
     if (strcmp(all, "Kept AAAA00000001")) {     /* (NTFS lists by name) */
+#else
+    if (strlen(all) != strlen("Kept AAAA00000001") || !has(all, "Kept")
+        || !has(all, "AAAA00000001")) {         /* (readdir's own order) */
+#endif
         fprintf(stderr, "FAIL with the redirect, *: \"%s\"\n", all);
         ok = 0;
     }
@@ -137,7 +200,7 @@ int main(void)
     }
     xbox_NtClose(h);
     for (int i = 0; i < 4; i++) {
-        sprintf(sub, "%s\\%s", path, dirs[i]);
+        sprintf(sub, "%s" SEP "%s", path, dirs[i]);
         RemoveDirectoryA(sub);
     }
     RemoveDirectoryA(path);

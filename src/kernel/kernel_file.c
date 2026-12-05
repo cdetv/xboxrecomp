@@ -23,6 +23,8 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -31,12 +33,13 @@
 #include <fnmatch.h>
 #endif
 
-/* File hooks for a title's own runtime code (Windows back end): told of each
- * file opened (host path, not directories), each successful read (the file
- * offset it started at and the bytes now in the buffer, which the hook may
- * change, e.g. to play an altered sound from a streamed bank) and each close.
- * NULL = none. They run on the thread doing the I/O. */
-void (*g_xbox_file_opened)(const wchar_t *host_path, HANDLE h);
+/* File hooks for a title's own runtime code (both back ends): told of each
+ * file opened (host path, not directories; wide on Windows, UTF-8 on POSIX),
+ * each successful read (the file offset it started at and the bytes now in
+ * the buffer, which the hook may change, e.g. to play an altered sound from a
+ * streamed bank) and each close. NULL = none. They run on the thread doing
+ * the I/O. */
+void (*g_xbox_file_opened)(const xbox_host_char *host_path, HANDLE h);
 void (*g_xbox_file_read)(HANDLE h, unsigned long long offset, void *buf,
                          unsigned long bytes);
 void (*g_xbox_file_closed)(HANDLE h);
@@ -981,7 +984,8 @@ static ULONG mode_to_xbox_attrs(mode_t m)
 }
 
 /* 1 when the directory holding host_path exists. After sp00nznet/xboxrecomp
- * v0.17 (MIT); static here, only NtQueryFullAttributesFile uses it. */
+ * v0.17 (MIT); static here: NtCreateFile and NtQueryFullAttributesFile tell a
+ * missing folder (PATH_NOT_FOUND) from a missing file (NAME_NOT_FOUND) by it. */
 static int xbox_host_parent_exists(const char *host_path)
 {
     char dir[MAX_PATH];
@@ -1011,6 +1015,50 @@ static NTSTATUS errno_to_status(int e)
     }
 }
 
+/* Handles on partition images and the partition's size, as on Windows: the
+ * image holds only what was written, the size queries answer the partition's
+ * size and a read past the image's end returns zeros. */
+#include <pthread.h>
+#define MAX_PART_HANDLES 16
+static struct { HANDLE h; ULONGLONG bytes; } s_part_handles[MAX_PART_HANDLES];
+static pthread_mutex_t s_part_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void part_handle_add(HANDLE h, ULONGLONG bytes)
+{
+    pthread_mutex_lock(&s_part_lock);
+    for (int i = 0; i < MAX_PART_HANDLES; i++)
+        if (!s_part_handles[i].h) {
+            s_part_handles[i].h = h;
+            s_part_handles[i].bytes = bytes;
+            break;
+        }
+    pthread_mutex_unlock(&s_part_lock);
+}
+
+static void part_handle_drop(HANDLE h)
+{
+    pthread_mutex_lock(&s_part_lock);
+    for (int i = 0; i < MAX_PART_HANDLES; i++)
+        if (s_part_handles[i].h == h)
+            s_part_handles[i].h = NULL;
+    pthread_mutex_unlock(&s_part_lock);
+}
+
+ULONGLONG xbox_PartitionHandleBytes(HANDLE h)
+{
+    ULONGLONG bytes = 0;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return 0;
+    pthread_mutex_lock(&s_part_lock);
+    for (int i = 0; i < MAX_PART_HANDLES; i++)
+        if (s_part_handles[i].h == h) {
+            bytes = s_part_handles[i].bytes;
+            break;
+        }
+    pthread_mutex_unlock(&s_part_lock);
+    return bytes;
+}
+
 NTSTATUS __stdcall xbox_NtCreateFile(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
@@ -1029,6 +1077,16 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
+    /* A partition device opened as a directory (a free-space query): its
+     * image's folder, as on Windows. */
+    if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
+        struct stat dst;
+        char *slash;
+        if (stat(host_path, &dst) == 0 && !S_ISDIR(dst.st_mode)
+                && (slash = strrchr(host_path, '/')) != NULL && slash != host_path)
+            *slash = '\0';
+    }
+
     int fd;
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
@@ -1041,14 +1099,35 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (fd < 0) {
         int e = errno;
         XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile FAILED: %s (errno=%d)", host_path, e);
+        /* The host side of a failed open (the bridge's [FILE] line follows with
+         * the status): which file on this disk, and why. Win32's codes for the
+         * two the bridge names, as the Windows backend leaves them. */
+        fprintf(stderr, "  [FILE] %s: %s\n", host_path, strerror(e));
+        /* A missing folder on the way is PATH_NOT_FOUND (error 3), a missing
+         * file in a folder that exists NAME_NOT_FOUND (error 2), as NT and the
+         * Windows backend tell them apart; POSIX says ENOENT for both. Titles
+         * act on the difference: Conker asks for a character's package
+         * (aid\zpackage\characters\<name>\...) first and, on error 3, for its
+         * loose model; on error 2 it halts (the Vampire Rat cheat's bat). */
+        NTSTATUS st = (e == ENOENT && !xbox_host_parent_exists(host_path))
+                    ? STATUS_OBJECT_PATH_NOT_FOUND : errno_to_status(e);
+        g_xbox_last_file_error = st == STATUS_OBJECT_PATH_NOT_FOUND ? 3u
+                               : e == ENOENT ? 2u : (uint32_t)(10000 + e);
         if (IoStatusBlock) {
-            IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;  /* as the Windows backend */
             IoStatusBlock->Information = 0;
         }
-        return errno_to_status(e);
+        return st;
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
+    if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE)) {
+        int part = xbox_partition_image_number(host_path);
+        if (part)
+            part_handle_add(*FileHandle, xbox_partition_image_bytes(part));
+        if (g_xbox_file_opened)
+            g_xbox_file_opened(host_path, *FileHandle);
+    }
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1075,6 +1154,8 @@ NTSTATUS __stdcall xbox_NtReadFile(
     if (ByteOffset && ByteOffset->QuadPart >= 0)
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
+    ULONGLONG part_bytes = xbox_PartitionHandleBytes(FileHandle);
+    off_t start = (part_bytes || g_xbox_file_read) ? lseek(fd, 0, SEEK_CUR) : 0;
     ssize_t n = read(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
@@ -1082,12 +1163,25 @@ NTSTATUS __stdcall xbox_NtReadFile(
         IoStatusBlock->Information = 0;
         return STATUS_UNSUCCESSFUL;
     }
+    /* A partition image: the rest of the partition reads as zeros. */
+    if (part_bytes && start >= 0 && (size_t)n < Length
+            && (ULONGLONG)start + (ULONGLONG)n < part_bytes) {
+        ULONGLONG room = part_bytes - ((ULONGLONG)start + (ULONGLONG)n);
+        size_t fill = Length - (size_t)n;
+        if (fill > room)
+            fill = (size_t)room;
+        memset((uint8_t *)Buffer + n, 0, fill);
+        n += (ssize_t)fill;
+        lseek(fd, start + n, SEEK_SET);
+    }
 
     IoStatusBlock->Information = (ULONG_PTR)n;
     if (n == 0 && Length > 0) {
         IoStatusBlock->Status = STATUS_END_OF_FILE;
         return STATUS_END_OF_FILE;
     }
+    if (g_xbox_file_read && n > 0 && start >= 0)
+        g_xbox_file_read(FileHandle, (unsigned long long)start, Buffer, (unsigned long)n);
     IoStatusBlock->Status = STATUS_SUCCESS;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
@@ -1111,6 +1205,13 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     if (ByteOffset && ByteOffset->QuadPart >= 0)
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
+    /* Before the write, as on Windows: the hook may change the bytes. */
+    if (g_xbox_file_write && Buffer && Length) {
+        off_t at = lseek(fd, 0, SEEK_CUR);
+        if (at >= 0)
+            g_xbox_file_write(FileHandle, (unsigned long long)at, Buffer, Length);
+    }
+
     ssize_t n = write(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
@@ -1129,6 +1230,9 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
+        if (g_xbox_file_closed)
+            g_xbox_file_closed(Handle);
+        part_handle_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1180,7 +1284,10 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         case XboxFileStandardInformation: {
             PXBOX_FILE_STANDARD_INFORMATION info = (PXBOX_FILE_STANDARD_INFORMATION)FileInformation;
             info->EndOfFile.QuadPart = st.st_size;
-            info->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
+            /* A partition image: the partition's size, not what is written. */
+            if (xbox_PartitionHandleBytes(FileHandle) > (ULONGLONG)info->EndOfFile.QuadPart)
+                info->EndOfFile.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(FileHandle);
+            info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
             info->NumberOfLinks = (ULONG)st.st_nlink;
             info->DeletePending = FALSE;
             info->Directory = S_ISDIR(st.st_mode) ? TRUE : FALSE;
@@ -1204,7 +1311,9 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
             unix_to_filetime(st.st_mtime, 0, &info->LastWriteTime);
             info->ChangeTime = info->LastWriteTime;
             info->EndOfFile.QuadPart = st.st_size;
-            info->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
+            if (xbox_PartitionHandleBytes(FileHandle) > (ULONGLONG)info->EndOfFile.QuadPart)
+                info->EndOfFile.QuadPart = (LONGLONG)xbox_PartitionHandleBytes(FileHandle);
+            info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
             info->FileAttributes = mode_to_xbox_attrs(st.st_mode);
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
@@ -1368,7 +1477,14 @@ typedef struct {
     HANDLE handle;
     DIR*   dir;
     char   pattern[64];
+    char   real[MAX_PATH];  /* the folder's realpath, for g_xbox_dir_entry_redirect */
 } DIR_CONTEXT;
+
+/* As on Windows (kernel.h): a project shows a host folder's entries to the
+ * title under other names; the title's pattern is then matched against
+ * those names. NULL by default. */
+int (*g_xbox_dir_entry_redirect)(const char *host_dir, const char *host_name,
+                                 char *guest_name, DWORD buf_size) = NULL;
 
 static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
 static CRITICAL_SECTION s_dir_cs;
@@ -1414,6 +1530,10 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             IoStatusBlock->Status = STATUS_NO_MORE_FILES;
             return STATUS_NO_MORE_FILES;
         }
+        {
+            char real[PATH_MAX];
+            snprintf(ctx->real, sizeof ctx->real, "%s", realpath(dpath, real) ? real : dpath);
+        }
         if (FileName && FileName->Buffer && FileName->Length > 0) {
             USHORT n = FileName->Length;
             if (n >= sizeof(ctx->pattern)) n = sizeof(ctx->pattern) - 1;
@@ -1424,10 +1544,12 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
     }
 
-    /* Advance to the next entry matching the search pattern. */
+    /* Advance to the next entry matching the search pattern (against the
+     * name the title sees, when the entry redirect gives one). */
     struct dirent* de;
     const char* dpath = w32_handle_path(FileHandle);
     struct stat st;
+    char shown[MAX_PATH];
     for (;;) {
         de = readdir(ctx->dir);
         if (!de) {
@@ -1440,7 +1562,16 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
-        if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
+        /* > 0: listed under the name written; 0: under its own name;
+         * < 0: hidden from the title (kernel.h), as on Windows. */
+        int listed = g_xbox_dir_entry_redirect
+            ? g_xbox_dir_entry_redirect(ctx->real, de->d_name, shown, sizeof shown)
+            : 0;
+        if (listed < 0)
+            continue;
+        if (listed == 0)
+            snprintf(shown, sizeof shown, "%s", de->d_name);
+        if (fnmatch(ctx->pattern, shown, FNM_CASEFOLD) == 0)
             break;
     }
 
@@ -1453,7 +1584,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     PXBOX_FILE_DIRECTORY_INFORMATION entry = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
     memset(entry, 0, Length);
 
-    int name_len = (int)strlen(de->d_name);
+    int name_len = (int)strlen(shown);
     entry->NextEntryOffset = 0;
     entry->FileIndex = 0;
     unix_to_filetime(st.st_ctime, 0, &entry->CreationTime);
@@ -1467,7 +1598,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
 
     ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
     if (name_len > 0 && (header_size + (ULONG)name_len) <= Length)
-        memcpy(entry->FileName, de->d_name, name_len);
+        memcpy(entry->FileName, shown, name_len);
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = header_size + name_len;
     return STATUS_SUCCESS;

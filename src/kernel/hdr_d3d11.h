@@ -7,10 +7,9 @@
 #ifndef HDR_D3D11_H
 #define HDR_D3D11_H
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
+#if defined(XBOX_D3D11)
 
 /* What the swap chain puts out. */
 enum { HDR_OUT_SDR, HDR_OUT_PQ, HDR_OUT_SCRGB };

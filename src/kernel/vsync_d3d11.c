@@ -36,10 +36,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
+#if defined(XBOX_D3D11)
+
 #include <dxgi1_5.h>
 #include "vsync_d3d11.h"
 #include "host_info.h"
@@ -47,6 +47,9 @@
 extern void xbox_VblankDisplayLock(int on);
 extern void xbox_VblankFromDisplay(void);
 extern int xbox_VblankRate(void);
+/* The window facade (fb_present.c / fb_present_sdl3.c). */
+extern void *xbox_FramebufferWindowMonitor(void *hwnd);
+extern int xbox_FramebufferMonitorHz(void *monitor);
 
 enum { VS_UNSET = -1, VS_OFF, VS_ON, VS_VRR, VS_MODES };
 static const char *const s_mode_names[VS_MODES] = { "off", "on", "vrr" };
@@ -133,6 +136,7 @@ static int cmp_double(const void *a, const void *b)
 static double mode_hz(IDXGIOutput *out)
 {
     DXGI_OUTPUT_DESC d;
+#if defined(_WIN32)
     DEVMODEW dm;
 
     memset(&dm, 0, sizeof dm);
@@ -142,6 +146,16 @@ static double mode_hz(IDXGIOutput *out)
             || dm.dmDisplayFrequency <= 1)
         return 0;
     return (double)dm.dmDisplayFrequency;
+#else
+    /* Linux (the watcher is off there by default, watcher_allowed): the
+     * output's monitor through the window facade. */
+    int hz;
+
+    if (FAILED(IDXGIOutput_GetDesc(out, &d))
+            || (hz = xbox_FramebufferMonitorHz((void *)d.Monitor)) <= 1)
+        return 0;
+    return (double)hz;
+#endif
 }
 
 /* A measured period (ms) is taken only near the mode's rate: a loading
@@ -295,13 +309,15 @@ UINT vsync_swap_flags(IDXGIFactory2 *factory)
  * panel's, so locking the vblank clock to it adds phase drift and, on a
  * Steam Deck at 40 Hz with 60 reported, the wrong rate (r-linux-proton.md
  * R3). There the kernel keeps its own clock and FIFO presents pace the
- * screen. RECOMP_VSYNC_WATCHER=1 / 0 forces it on / off. */
+ * screen. RECOMP_VSYNC_WATCHER=1 / 0 forces it on / off. Native Linux is
+ * the same DXVK: off there too. */
 static int watcher_allowed(void)
 {
     static int allowed = -1;
 
     if (allowed < 0) {
         const char *e = getenv("RECOMP_VSYNC_WATCHER");
+#if defined(_WIN32)
         if (e && *e)
             allowed = strcmp(e, "0") != 0;
         else
@@ -311,6 +327,14 @@ static int watcher_allowed(void)
                     "vblank clock paces the game\n",
                     e && *e ? "RECOMP_VSYNC_WATCHER=0"
                             : "Wine emulates WaitForVBlank");
+#else
+        allowed = e && *e && strcmp(e, "0") != 0;
+        if (!allowed)
+            fprintf(stderr, "[VSYNC] no refresh watcher (%s): the kernel's own "
+                    "vblank clock paces the game\n",
+                    e && *e ? "RECOMP_VSYNC_WATCHER=0"
+                            : "DXVK emulates WaitForVBlank");
+#endif
     }
     return allowed;
 }
@@ -328,7 +352,7 @@ static void follow_output(IDXGISwapChain1 *swap)
         return;
     if (FAILED(IDXGISwapChain1_GetHwnd(swap, &hwnd)) || !hwnd)
         return;
-    mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    mon = (HMONITOR)xbox_FramebufferWindowMonitor(hwnd);
     if (mon != s_out_mon) {
         if (FAILED(IDXGISwapChain1_GetContainingOutput(swap, &out)))
             out = NULL;
@@ -399,27 +423,22 @@ static void follow_mon_hz(IDXGISwapChain1 *swap)
 {
     HWND hwnd = NULL;
     HMONITOR mon;
-    MONITORINFOEXW mi;
-    DEVMODEW dm;
+    int mode;
     LONG hz = 0;
 
     if (FAILED(IDXGISwapChain1_GetHwnd(swap, &hwnd)) || !hwnd)
         return;
-    mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    mon = (HMONITOR)xbox_FramebufferWindowMonitor(hwnd);
     if (mon == s_hz_mon && s_mon_hz)
         return;
     s_hz_mon = mon;
-    memset(&mi, 0, sizeof mi);
-    mi.cbSize = sizeof mi;
-    memset(&dm, 0, sizeof dm);
-    dm.dmSize = sizeof dm;
-    if (GetMonitorInfoW(mon, (MONITORINFO *)&mi)
-            && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)
-            && dm.dmDisplayFrequency > VRR_MARGIN + 30)
-        hz = (LONG)dm.dmDisplayFrequency;
+    mode = xbox_FramebufferMonitorHz(mon);
+    if (mode > VRR_MARGIN + 30)
+        hz = (LONG)mode;
     if (InterlockedExchange(&s_mon_hz, hz) != hz)
         fprintf(stderr, "[VSYNC] monitor %ld Hz: frame rate cap %ld (on),"
-                " %ld (vrr)%c", hz, hz, hz ? hz - VRR_MARGIN : 0, 10);
+                " %ld (vrr)%c", (long)hz, (long)hz,
+                (long)(hz ? hz - VRR_MARGIN : 0), 10);
 }
 
 /* The highest frame rate worth running at: on = the monitor's refresh

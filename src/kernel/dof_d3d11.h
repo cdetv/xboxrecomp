@@ -6,11 +6,9 @@
 #ifndef DOF_D3D11_H
 #define DOF_D3D11_H
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
-#include <d3d11.h>
+#if defined(XBOX_D3D11)
 
 typedef struct {
     float focus;            /* depth (0..1) in focus */

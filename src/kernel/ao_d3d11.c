@@ -98,11 +98,10 @@ void xbox_GetAoTuning(float *span, float *luma, float *floor_)
     if (floor_) *floor_ = s_floor;
 }
 
-#if defined(_WIN32)
+#if defined(XBOX_D3D11)        /* ao_d3d11.h brings host_d3d11.h */
 
 #include "hostfx_view.h"
 #include "nv2a_pb_state.h"
-#include <d3dcompiler.h>
 
 static const char s_hlsl[] =
 HOSTFX_VIEW_HLSL

@@ -7,11 +7,9 @@
 #ifndef MBLUR_D3D11_H
 #define MBLUR_D3D11_H
 
-#if defined(_WIN32)
+#include "host_d3d11.h"     /* XBOX_D3D11: windows.h, d3d11_1.h, dxgi1_2.h, d3dcompiler.h */
 
-#define COBJMACROS
-#include <windows.h>
-#include <d3d11.h>
+#if defined(XBOX_D3D11)
 
 /* Camera space is hostfx_view.h's: x right, y up, z the distance in front
  * (a right-handed camera that looks down -z sends its matrices with z

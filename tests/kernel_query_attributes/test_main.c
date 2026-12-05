@@ -30,6 +30,33 @@ static void expect(const char *xbox, NTSTATUS want)
     }
 }
 
+/* Open `xbox` for reading through NtCreateFile and compare the status. */
+static void expect_open(const char *xbox, NTSTATUS want)
+{
+    XBOX_ANSI_STRING name;
+    XBOX_OBJECT_ATTRIBUTES oa;
+    XBOX_IO_STATUS_BLOCK iosb;
+    HANDLE h = NULL;
+    NTSTATUS got;
+
+    name.Buffer = (PCHAR)xbox;
+    name.Length = (USHORT)strlen(xbox);
+    name.MaximumLength = name.Length + 1;
+    oa.RootDirectory = NULL;
+    oa.ObjectName = &name;
+    oa.Attributes = 0;
+    got = xbox_NtCreateFile(&h, GENERIC_READ, &oa, &iosb, NULL, 0, FILE_SHARE_READ,
+                            XBOX_FILE_OPEN, XBOX_FILE_NON_DIRECTORY_FILE
+                            | XBOX_FILE_SYNCHRONOUS_IO_NONALERT);
+    if (got == STATUS_SUCCESS)
+        xbox_NtClose(h);
+    if (got != want) {
+        fprintf(stderr, "FAIL open %s: got %08lX, want %08lX\n", xbox,
+                (unsigned long)got, (unsigned long)want);
+        s_ok = 0;
+    }
+}
+
 int main(void)
 {
     static const char *images[] = {
@@ -62,6 +89,14 @@ int main(void)
     expect("D:\\nodir\\leaf.bin", STATUS_OBJECT_PATH_NOT_FOUND);
     expect("Z:\\texture\\frontend\\tips", STATUS_OBJECT_PATH_NOT_FOUND);
 
+    /* The same split for opening a file (NtCreateFile). Conker asks for a
+     * character's package first and only on error 3 for its loose model: the
+     * POSIX backend said NAME_NOT_FOUND for both and the title halted. */
+    expect_open("D:\\present.bin", STATUS_SUCCESS);
+    expect_open("D:\\missing.bin", STATUS_OBJECT_NAME_NOT_FOUND);
+    expect_open("D:\\nodir\\leaf.bin", STATUS_OBJECT_PATH_NOT_FOUND);
+    expect_open("D:\\zpackage\\characters\\ConkerBat\\default.rbm", STATUS_OBJECT_PATH_NOT_FOUND);
+
     DeleteFileA(p);
     RemoveDirectoryA(game);
     for (i = 0; i < (int)(sizeof(images) / sizeof(images[0])); i++) {
@@ -75,6 +110,6 @@ int main(void)
     RemoveDirectoryA(save);
 
     if (!s_ok) return 1;
-    puts("PASS: NtQueryFullAttributesFile keeps missing leaf (NAME) and missing parent (PATH) apart");
+    puts("PASS: NtQueryFullAttributesFile and NtCreateFile keep missing leaf (NAME) and missing parent (PATH) apart");
     return 0;
 }

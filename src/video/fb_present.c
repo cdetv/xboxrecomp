@@ -342,6 +342,60 @@ int xbox_FramebufferInFront(void)
     return !h || GetForegroundWindow() == h;
 }
 
+/* The window facade: what the GPU renderer (nv2a_draw_d3d11.c, vsync_d3d11.c,
+ * hdr_d3d11.c) asks about the window it presents into, so it makes no window
+ * calls of its own and runs on SDL3's window too (fb_present_sdl3.c, native
+ * Linux N3.9). Here each is the Win32 call the renderer made before, on the
+ * window it passes (xbox_FramebufferWindowHandle, or its swap chain's). */
+
+/* GetClientRect: the client area's size; 0 when the window has none. */
+int xbox_FramebufferWindowClientSize(void *hwnd, int *w, int *h)
+{
+    RECT r;
+    if (!GetClientRect((HWND)hwnd, &r))
+        return 0;
+    *w = r.right;
+    *h = r.bottom;
+    return 1;
+}
+
+/* 1 = hwnd is the window in front, 0 = another one is, -1 = none is. */
+int xbox_FramebufferWindowFocus(void *hwnd)
+{
+    HWND fg = GetForegroundWindow();
+    return fg == (HWND)hwnd ? 1 : fg ? 0 : -1;
+}
+
+/* IsIconic. */
+int xbox_FramebufferWindowMinimized(void *hwnd)
+{
+    return IsIconic((HWND)hwnd) != 0;
+}
+
+/* The monitor the window is on (most of it: MONITOR_DEFAULTTONEAREST); the
+ * same value while it stays there. */
+void *xbox_FramebufferWindowMonitor(void *hwnd)
+{
+    return (void *)MonitorFromWindow((HWND)hwnd, MONITOR_DEFAULTTONEAREST);
+}
+
+/* The monitor's refresh rate as its display mode says, in whole Hz (59 for
+ * 59.94); 0 when it does not say. */
+int xbox_FramebufferMonitorHz(void *monitor)
+{
+    MONITORINFOEXW mi;
+    DEVMODEW dm;
+
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    memset(&dm, 0, sizeof dm);
+    dm.dmSize = sizeof dm;
+    if (!GetMonitorInfoW((HMONITOR)monitor, (MONITORINFO *)&mi)
+            || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm))
+        return 0;
+    return (int)dm.dmDisplayFrequency;
+}
+
 /* Full screen: F11 or Alt+Enter, or RECOMP_DISPLAY_MODE / RECOMP_FULLSCREEN
  * at start. Two kinds, chosen with xbox_FramebufferWindowSetDisplayMode
  * (a settings menu); the keys go between the chosen kind and a window:
@@ -561,6 +615,59 @@ static void fb_place(HWND h)
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
                      SWP_NOZORDER | SWP_NOOWNERZORDER);
     }
+}
+
+/* Full screen (borderless) moved to another monitor (Win+Shift+arrow): the
+ * place it leaves full screen to, which is also the place a settings layer
+ * keeps for the next start (xbox_FramebufferWindowPlacement), goes along to
+ * that monitor, at the same spot of its work area (clamped to fit), so the
+ * next start opens where the game was last shown. Before, it stayed on the
+ * monitor the window was last windowed on, and every start opened there
+ * (Conker to-do 349). Window thread, on WM_MOVE. */
+static void fb_follow_monitor(HWND h)
+{
+    RECT wa, r;
+    HMONITOR now, was;
+    MONITORINFO mn, mw;
+    LONG w, ht, x, y;
+
+    if (!s_fullscreen || s_saved_place.length != sizeof(s_saved_place))
+        return;
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0))
+        SetRectEmpty(&wa);
+    r = s_saved_place.rcNormalPosition;
+    OffsetRect(&r, wa.left, wa.top);            /* workspace -> screen */
+    was = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    now = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+    if (!now || now == was)
+        return;
+    mn.cbSize = mw.cbSize = sizeof(MONITORINFO);
+    if (!GetMonitorInfoA(now, &mn) || !GetMonitorInfoA(was, &mw))
+        return;
+    w = r.right - r.left;
+    ht = r.bottom - r.top;
+    if (w > mn.rcWork.right - mn.rcWork.left)
+        w = mn.rcWork.right - mn.rcWork.left;
+    if (ht > mn.rcWork.bottom - mn.rcWork.top)
+        ht = mn.rcWork.bottom - mn.rcWork.top;
+    x = mn.rcWork.left + (r.left - mw.rcWork.left);
+    y = mn.rcWork.top + (r.top - mw.rcWork.top);
+    if (x + w > mn.rcWork.right)
+        x = mn.rcWork.right - w;
+    if (y + ht > mn.rcWork.bottom)
+        y = mn.rcWork.bottom - ht;
+    if (x < mn.rcWork.left)
+        x = mn.rcWork.left;
+    if (y < mn.rcWork.top)
+        y = mn.rcWork.top;
+    s_saved_place.rcNormalPosition.left = x - wa.left;    /* screen -> workspace */
+    s_saved_place.rcNormalPosition.top = y - wa.top;
+    s_saved_place.rcNormalPosition.right = x - wa.left + w;
+    s_saved_place.rcNormalPosition.bottom = y - wa.top + ht;
+    fprintf(stderr, "  [FBWIN] full screen moved to another monitor: its window place"
+            " goes along (%ld,%ld %ldx%ld)\n", (long)(x - wa.left), (long)(y - wa.top),
+            (long)w, (long)ht);
+    fflush(stderr);
 }
 
 static void fb_set_fullscreen(HWND h, int on)
@@ -807,6 +914,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_MOVE:
         if (s_mouse_held)
             kbm_clip(h);
+        fb_follow_monitor(h);           /* full screen onto another monitor */
         break;
 
     case FB_WM_KBM:
@@ -1217,35 +1325,4 @@ void xbox_FramebufferWindowStart(void)
         InterlockedExchange(&s_fb_running, 0);
 }
 
-#else
-#include <stddef.h>
-void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowStart(void) {}
-int xbox_FramebufferKeyDown(int vk) { (void)vk; return 0; }
-int xbox_FramebufferInFront(void) { return 1; }
-void xbox_FramebufferWindowSetTitle(const uint16_t *n, int m) { (void)n; (void)m; }
-void xbox_FramebufferWindowSetAppTitle(const wchar_t *t, int s) { (void)t; (void)s; }
-void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
-void *xbox_FramebufferWindowHandle(void) { return NULL; }
-void *xbox_FramebufferWindowGpuView(unsigned w, unsigned h) { (void)w; (void)h; return NULL; }
-void xbox_FramebufferWindowGpuOwned(int on) { (void)on; }
-int xbox_RenderRes(unsigned *w, unsigned *h) { (void)w; (void)h; return 0; }
-int xbox_SetRenderRes(unsigned w, unsigned h) { (void)w; (void)h; return 0; }
-void xbox_FramebufferWindowShapeChanged(unsigned w, unsigned h) { (void)w; (void)h; }
-int xbox_DisplayShape(unsigned *w, unsigned *h) { *w = 4; *h = 3; return 0; }
-void xbox_FramebufferWindowSetFullscreen(int on) { (void)on; }
-int xbox_FramebufferWindowIsFullscreen(void) { return 0; }
-int xbox_FramebufferWindowPlacement(int *x, int *y, int *w, int *h, int *m)
-{
-    (void)x; (void)y; (void)w; (void)h; (void)m;
-    return 0;
-}
-void xbox_FramebufferWindowSetDisplayMode(int mode) { (void)mode; }
-int xbox_FramebufferWindowExclusive(void) { return 0; }
-void xbox_FramebufferWindowOnFrame(int on) { (void)on; }
-void xbox_FramebufferWindowReplace(void) { }
-int xbox_FramebufferWindowGpuViewRect(int *x, int *y, int *w, int *h)
-{ (void)x; (void)y; (void)w; (void)h; return 0; }
-void xbox_SetWindowMessageHook(void *hook) { (void)hook; }
-#endif
+#endif /* _WIN32; elsewhere the window is SDL3's: fb_present_sdl3.c */
