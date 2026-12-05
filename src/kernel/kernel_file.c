@@ -123,13 +123,21 @@ static DWORD xbox_access_to_win32(ACCESS_MASK Access)
     return result;
 }
 
-/* Convert Xbox share access to Win32 */
-static DWORD xbox_share_to_win32(ULONG Share)
+/* Convert Xbox share access to Win32. A read-only open always lets other
+ * readers in: on the Xbox one title owns its disc, here a second copy of the
+ * game (two test copies, a host and a joiner on one PC) reads the same files,
+ * and the title's exclusive read of a file the other copy had open at that
+ * moment failed with a sharing violation and halted it ("missing data?",
+ * Conker's sound bank, 2026-12-05). */
+static DWORD xbox_share_to_win32(ULONG Share, DWORD win_access)
 {
     DWORD result = 0;
     if (Share & 0x01) result |= FILE_SHARE_READ;
     if (Share & 0x02) result |= FILE_SHARE_WRITE;
     if (Share & 0x04) result |= FILE_SHARE_DELETE;
+    if (!(win_access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA
+                        | FILE_WRITE_ATTRIBUTES | DELETE)))
+        result |= FILE_SHARE_READ;
     return result;
 }
 
@@ -251,7 +259,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             CreateDirectoryW(win_path, NULL);
         h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
-            xbox_share_to_win32(ShareAccess), NULL, OPEN_EXISTING,
+            xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)), NULL, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS, NULL);
     } else {
         if (CreateOptions & XBOX_FILE_NO_INTERMEDIATE_BUFFERING)
@@ -259,7 +267,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
             flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
         h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
-            xbox_share_to_win32(ShareAccess), NULL,
+            xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)), NULL,
             xbox_disposition_to_win32(CreateDisposition), flags_and_attrs, NULL);
     }
 
