@@ -558,6 +558,14 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
             s_wheel_since = t;
         s_wx += (float)dx / r;
         s_wy -= (float)dy / r;
+        /* The left stick's keys put the point at their direction, and it stays
+         * there when they are let go, as the mouse's does: a wheel that picks
+         * when its key is released then gets what the keys showed (Conker's
+         * grenade kinds, 2026-12-05: released keys left nothing picked). */
+        if (lx != 0.0f || ly != 0.0f) {
+            s_wx = lx;
+            s_wy = ly;
+        }
         len = sqrtf(s_wx * s_wx + s_wy * s_wy);
         if (len > 1.0f) {
             s_wx /= len;
