@@ -400,7 +400,8 @@ int nv2a_interp_n(void)
         e = getenv("RECOMP_INTERP_NEAR");
         s_near = !(e && *e == '0');
         e = getenv("RECOMP_INTERP_UNION");
-        s_union = !(e && *e == '0');
+        s_union = e ? atoi(e) : 1;      /* night 5: 1 = single-pass geometry
+                                         * only, 2 = every draw (before) */
         e = getenv("RECOMP_INTERP_AUTOCUT");
         if (e)
             s_autocut = atof(e);
@@ -980,6 +981,55 @@ static int mats_jumped_rows(const float (*a)[4], const float (*b)[4],
                             uint8_t *keep);
 
 static int32_t s_extra = -1;            /* partner draw whose indices go next */
+
+/* Night 5: draw j of the frame being replayed has a later draw on the same
+ * vertex array (another pass over the same geometry: the ground's lighting
+ * pass after its texture pass). The index union gives the partner's extra
+ * triangles to one pass only (the later ones are blended, or merged, and get
+ * none), so on such geometry they came out unlit: in a plain walk at Windy
+ * one in-between in every run showed the ground relit. RECOMP_INTERP_UNION=1
+ * (default) unions single-pass geometry only; 2 = every draw, as before. */
+static uint8_t *s_later_pass;
+static uint32_t s_later_cap;
+static const Frame *s_later_for;
+
+static void mark_later_passes(const Frame *f)
+{
+    enum { HB = 1 << 15 };
+    static uint32_t key[HB], stamp[HB], cur;
+    uint32_t j;
+
+    s_later_for = NULL;
+    if (f->ndraws > s_later_cap) {
+        uint8_t *v = realloc(s_later_pass, f->ndraws);
+        if (!v)
+            return;
+        s_later_pass = v;
+        s_later_cap = f->ndraws;
+    }
+    if (++cur == 0) {                   /* stamps wrapped: start clean */
+        memset(stamp, 0, sizeof stamp);
+        cur = 1;
+    }
+    for (j = f->ndraws; j-- > 0;) {
+        uint32_t a = f->part[j][1], h = (a * 2654435761u) >> 17, n;
+        s_later_pass[j] = 0;
+        if (!a)
+            continue;
+        for (n = 0; n < HB; n++, h = (h + 1) & (HB - 1)) {
+            if (stamp[h] != cur) {      /* empty: the first use from the end */
+                stamp[h] = cur;
+                key[h] = a;
+                break;
+            }
+            if (key[h] == a) {
+                s_later_pass[j] = 1;
+                break;
+            }
+        }
+    }
+    s_later_for = f;
+}
 static uint32_t s_extra_idx[NV_MAX_INDICES];
 static VertexAttr s_extra_attr[NV_VERTEX_ATTRS];
 
@@ -1517,6 +1567,7 @@ void nv2a_interp_draw(void)
              * is used, nv2a_interp_after_draw): requiring one type left the
              * field's cliff cracked white at 16:9. */
             if (s_union && !g_pb.blend_enable && !g_pb.merge_nparts
+                && (s_union >= 2 || (s_later_for == f && !s_later_pass[j]))
                 && !f->inl[j] && !s_rep_prev->inl[pj]
                 && f->part[j][0] == s_rep_prev->part[pj][0]
                 && f->part[j][1] && f->part[j][1] == s_rep_prev->part[pj][1]
@@ -2657,6 +2708,8 @@ static void replay(Frame *f, Frame *partner, const int32_t *map, float w,
 {
     put_seq(start_seq);
     s_rep_donor = donor;
+    if (s_union == 1)
+        mark_later_passes(f);           /* every replay: frames are reused */
     memcpy(&g_pb, f->start_pb, sizeof g_pb);
     nv2a_vsh_state_load(f->start_vsh);
     pb_transform_forget();
