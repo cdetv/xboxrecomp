@@ -4569,7 +4569,17 @@ static void carry_keep(int g)
          * and nothing put back. Its copies go after CARRY_RELEASE flips (66
          * such render targets, read every frame but drawn on once, took ~0.8
          * GB in three generations of 1024x1024 copies). */
-        age = carry_age(k);
+        /* OFF by default (RECOMP_INTERP_CARRY_STILL=1): wrong the moment the
+         * surface is drawn on again, since a replay of the older frame then
+         * needs its content from before, which was not kept (a walk at Windy
+         * cp 25 showed the ground relit for one picture). A single shared
+         * copy for the still generations would be right and save 2/3. */
+        static int still_on = -1;
+        if (still_on < 0) {
+            const char *e = getenv("RECOMP_INTERP_CARRY_STILL");
+            still_on = e && atoi(e) != 0;
+        }
+        age = still_on ? carry_age(k) : 0;
         if (age > CARRY_STILL) {
             if (age > CARRY_RELEASE) {
                 int gg;
