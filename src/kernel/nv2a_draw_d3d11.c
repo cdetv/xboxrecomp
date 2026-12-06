@@ -4528,6 +4528,31 @@ static ID3D11Texture2D *carry_tex(int k)
     return NULL;
 }
 
+/* Flips since carried entry k's surface or depth buffer was last drawn on
+ * (a replay's draws count too); 0 = this flip, or not found. */
+static uint32_t carry_age(int k)
+{
+    int i;
+    if (s_carry[k].zeta) {
+        for (i = 0; i < GPU_ZETAS; i++)
+            if (s_zeta[i].tex && s_zeta[i].offset == s_carry[k].addr
+                && (s_zeta[i].scaled | s_zeta[i].boost << 8) == s_carry[k].pitch
+                && s_zeta[i].tw == s_carry[k].tw && s_zeta[i].th == s_carry[k].th)
+                return g_pb.flips - s_zeta[i].draw_flip;
+        return 0;
+    }
+    for (i = 0; i < GPU_SURFACES; i++)
+        if (s_surf[i].tex && s_surf[i].addr == s_carry[k].addr
+            && s_surf[i].pitch == s_carry[k].pitch)
+            return g_pb.flips - s_surf[i].drawn_flip;
+    return 0;
+}
+
+#define CARRY_STILL   (CARRY_GENS + 2)  /* not drawn on for longer: no copy */
+#define CARRY_RELEASE 30                /* ... and its copies go after this */
+
+static int interp_mem_ok(const D3D11_TEXTURE2D_DESC *d);   /* below */
+
 static void carry_keep(int g)
 {
     int k;
@@ -4535,9 +4560,28 @@ static void carry_keep(int g)
     for (k = 0; k < s_ncarry; k++) {
         D3D11_TEXTURE2D_DESC d, h;
         ID3D11Texture2D *src;
+        uint32_t age;
         s_carry[k].from[g] = NULL;
         if (g_pb.flips - s_carry[k].seen > 300 || !(src = carry_tex(k)))
             continue;
+        /* Night 5: a surface nobody drew on in the generations kept is the
+         * same for every frame and replay, so they read it as it is: no copy
+         * and nothing put back. Its copies go after CARRY_RELEASE flips (66
+         * such render targets, read every frame but drawn on once, took ~0.8
+         * GB in three generations of 1024x1024 copies). */
+        age = carry_age(k);
+        if (age > CARRY_STILL) {
+            if (age > CARRY_RELEASE) {
+                int gg;
+                for (gg = 0; gg < CARRY_GENS; gg++) {
+                    if (s_carry[k].keep[gg])
+                        ID3D11Texture2D_Release(s_carry[k].keep[gg]);
+                    s_carry[k].keep[gg] = NULL;
+                    s_carry[k].from[gg] = NULL;
+                }
+            }
+            continue;
+        }
         ID3D11Texture2D_GetDesc(src, &d);
         if (s_carry[k].keep[g]) {
             ID3D11Texture2D_GetDesc(s_carry[k].keep[g], &h);
@@ -4551,8 +4595,8 @@ static void carry_keep(int g)
             /* Same bindings as the original: D3D copies a depth buffer
              * only into another depth buffer. */
             d.MiscFlags = 0;
-            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL,
-                                                    &s_carry[k].keep[g]))) {
+            if (!interp_mem_ok(&d) || FAILED(ID3D11Device_CreateTexture2D(
+                    s_dev, &d, NULL, &s_carry[k].keep[g]))) {
                 s_carry[k].keep[g] = NULL;
                 continue;
             }
@@ -10609,7 +10653,8 @@ static void pic_scene_keep(int slot)
         }
     }
     if (!s_pic[slot].scene) {
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL, &s_pic[slot].scene))) {
+        if (!interp_mem_ok(&d)
+            || FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL, &s_pic[slot].scene))) {
             s_pic[slot].scene = NULL;
             return;
         }
@@ -10747,8 +10792,9 @@ static int interp_both(int slot)
             s_both_tex = NULL;
         }
     }
-    if (!s_both_tex && FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL,
-                                                           &s_both_tex)))
+    if (!s_both_tex && (!interp_mem_ok(&d)
+                        || FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL,
+                                                               &s_both_tex))))
         return 0;
     if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
             (ID3D11Resource *)s_pic[slot].tex, NULL, &srv[0]))
@@ -10813,7 +10859,8 @@ static int interp_depth(void)
     }
     if (!s_zkeep) {
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL, &s_zkeep)))
+        if (!interp_mem_ok(&d)
+            || FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL, &s_zkeep)))
             return 0;
         ID3D11ShaderResourceView_GetDesc(s_zeta[s_main_zi].srv_z, &sv);
         if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
@@ -10828,8 +10875,109 @@ static int interp_depth(void)
     return 1;
 }
 
+/* NV_INTERP_FREE: every copy kept for interpolation released (it was turned
+ * off); the next time it is on they are made again as needed. */
+static void interp_free_all(void)
+{
+    int i, g, n = 0;
+
+    for (i = 0; i < INTERP_PICS; i++) {
+        if (s_pic[i].srv)
+            ID3D11ShaderResourceView_Release(s_pic[i].srv);
+        if (s_pic[i].tex) {
+            ID3D11Texture2D_Release(s_pic[i].tex);
+            n++;
+        }
+        if (s_pic[i].scene_srv)
+            ID3D11ShaderResourceView_Release(s_pic[i].scene_srv);
+        if (s_pic[i].scene) {
+            ID3D11Texture2D_Release(s_pic[i].scene);
+            n++;
+        }
+        memset(&s_pic[i], 0, sizeof s_pic[i]);
+    }
+    for (i = 0; i < s_ncarry; i++)
+        for (g = 0; g < CARRY_GENS; g++)
+            if (s_carry[i].keep[g]) {
+                ID3D11Texture2D_Release(s_carry[i].keep[g]);
+                n++;
+            }
+    memset(s_carry, 0, sizeof s_carry);
+    s_ncarry = 0;
+    if (s_zkeep_srv)
+        ID3D11ShaderResourceView_Release(s_zkeep_srv);
+    if (s_zkeep) {
+        ID3D11Texture2D_Release(s_zkeep);
+        n++;
+    }
+    s_zkeep = NULL;
+    s_zkeep_srv = NULL;
+    if (s_both_tex) {
+        ID3D11Texture2D_Release(s_both_tex);
+        n++;
+    }
+    s_both_tex = NULL;
+    s_under = s_under_for = NULL;       /* they pointed at pictures */
+    s_under_on = 0;
+    fprintf(stderr, "[INTERP] off: %d kept copies released%c", n, 10);
+}
+
+/* Video memory for interpolation's copies (night 5): a new copy is made only
+ * while the process stays under 90 % of the budget Windows gives it (at 4K
+ * the copies took ~2.3 GB); else interpolation is turned off from the next
+ * flip (nv2a_interp_mem_off), its copies released, and the title's menu says
+ * why. Unknown budget (no IDXGIAdapter3): no check, as before. */
+static int gpu_mem(uint64_t *used, uint64_t *budget);   /* below */
+
+static int interp_mem_ok(const D3D11_TEXTURE2D_DESC *d)
+{
+    uint64_t used, budget, more;
+    unsigned bpp;
+
+    static int test_mb = -1;
+
+    if (nv2a_interp_mem_is_off())
+        return 0;
+    if (!gpu_mem(&used, &budget) || !budget)
+        return 1;
+    if (test_mb < 0) {                  /* RECOMP_INTERP_MEM_BUDGET_MB (tests):
+                                         * a smaller budget, to see the cap */
+        const char *e = getenv("RECOMP_INTERP_MEM_BUDGET_MB");
+        test_mb = e ? atoi(e) : 0;
+    }
+    if (test_mb > 0)
+        budget = (uint64_t)test_mb << 20;
+    switch (d->Format) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        bpp = 8;
+        break;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        bpp = 16;
+        break;
+    default:
+        bpp = 4;
+        break;
+    }
+    more = (uint64_t)d->Width * d->Height * bpp * (d->SampleDesc.Count ? d->SampleDesc.Count : 1);
+    if (used + more <= budget / 10 * 9)
+        return 1;
+    fprintf(stderr, "[INTERP] video memory: %u MB used of a %u MB budget, a"
+            " %ux%u copy needs %u MB more: interpolation off (a lower render"
+            " resolution or scale leaves room for it)%c", (unsigned)(used >> 20),
+            (unsigned)(budget >> 20), d->Width, d->Height,
+            (unsigned)(more >> 20), 10);
+    nv2a_interp_mem_off();
+    return 0;
+}
+
 static int d3d_interp(int op, int slot)
 {
+    if (op == NV_INTERP_FREE) {
+        interp_free_all();
+        return 1;
+    }
     if (op == NV_INTERP_DEPTH)
         return !s_shadow && interp_depth();
     if (op == NV_INTERP_BOTH)
@@ -10930,8 +11078,8 @@ static int d3d_interp(int op, int slot)
             d.Usage = D3D11_USAGE_DEFAULT;
             d.CPUAccessFlags = 0;
             d.MiscFlags = 0;
-            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL,
-                                                    &s_pic[slot].tex))) {
+            if (!interp_mem_ok(&d) || FAILED(ID3D11Device_CreateTexture2D(
+                    s_dev, &d, NULL, &s_pic[slot].tex))) {
                 s_pic[slot].tex = NULL;
                 return 0;
             }

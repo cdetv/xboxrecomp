@@ -408,6 +408,17 @@ typedef struct {
  * the replays, each replay and the next frame read what the real frame did. */
 #define NV_INTERP_KEEP 6
 #define NV_INTERP_PUT  7
+/* NV_INTERP_FREE: every copy kept for interpolation (pictures, carried
+ * surfaces, kept depth) released; taken when it is turned off, so a title
+ * that tried it and went back pays nothing for it. */
+#define NV_INTERP_FREE 8
+
+/* Frame interpolation's video memory (nv2a_interp.c): the back end calls
+ * nv2a_interp_mem_off when a copy would take the process past its video
+ * memory budget; interpolation is then off from the next flip until the
+ * title asks again (xbox_FrameInterpMemRetry). */
+void nv2a_interp_mem_off(void);
+int nv2a_interp_mem_is_off(void);
 
 /* Host methods: commands a game's own code (not the title's) puts in the
  * pushbuffer for the runtime, so that something the host draws lands at

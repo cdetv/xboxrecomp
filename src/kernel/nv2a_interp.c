@@ -427,6 +427,36 @@ void nv2a_interp_note_cut(void)
         s_cut = 1;
 }
 
+/* Video memory (night 5): set by the back end when a copy would take the
+ * process past its budget (nv2a_interp_mem_off); interpolation is then off
+ * from the next flip, its copies released, until the title asks again. */
+static volatile LONG s_mem_off;
+
+void nv2a_interp_mem_off(void)
+{
+    if (InterlockedExchange(&s_mem_off, 1))
+        return;
+    InterlockedExchange(&s_n_req, 1);
+}
+
+int nv2a_interp_mem_is_off(void)
+{
+    return s_mem_off != 0;
+}
+
+/* For a title's menu: 1 = interpolation was turned off for video memory
+ * (its note says why); xbox_FrameInterpMemRetry lets it try again (the
+ * title calls it when the player picks the method or a frame rate anew). */
+int xbox_FrameInterpMemOff(void)
+{
+    return s_mem_off != 0;
+}
+
+void xbox_FrameInterpMemRetry(void)
+{
+    InterlockedExchange(&s_mem_off, 0);
+}
+
 /* The title's settings (a menu): n pictures per title frame from the next
  * flip on, 1 = off. RECOMP_FRAME_INTERP, when given, wins (tests). */
 void xbox_SetFrameInterp(int n)
@@ -470,8 +500,13 @@ void nv2a_interp_flip_apply(void)
     s_last_flip = 0;
     s_period = s_freq.QuadPart / 30;
     s_n = want;
-    fprintf(stderr, "[INTERP] %d picture%s per title frame (set by the title)%c",
-            want, want == 1 ? " (off)" : "s", 10);
+    fprintf(stderr, "[INTERP] %d picture%s per title frame (%s)%c",
+            want, want == 1 ? " (off)" : "s",
+            s_mem_off && want == 1 ? "video memory" : "set by the title", 10);
+    /* Off: the copies kept for it go (night 5: 1080p kept ~0.6 GB, 4K
+     * ~2.3 GB of video memory after it was turned off). */
+    if (want == 1 && was > 1 && s_be)
+        s_be->interp(NV_INTERP_FREE, 0);
 }
 
 static int grow_words(Frame *f, size_t more)
@@ -1777,6 +1812,11 @@ static const uint64_t *copy_reads(const Frame *f, uint32_t j,
             s_copy_mask[r] &= s_prog[f->prog[j]].reads[r];
     return s_copy_mask;
 }
+
+/* Below (with mats_jumped); declared before its first use here (night 5:
+ * MSVC only warned, GCC refuses an undeclared function). */
+static int mats_jumped_in(const float (*a)[4], const float (*b)[4],
+                          const uint64_t *reads);
 
 static uint32_t pair_nearest(Frame *f, const Frame *prev, uint32_t a0,
                              uint32_t a1, uint32_t b0, uint32_t b1, int kk)
