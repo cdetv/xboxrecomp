@@ -617,6 +617,59 @@ static void fb_place(HWND h)
     }
 }
 
+/* Full screen (borderless) moved to another monitor (Win+Shift+arrow): the
+ * place it leaves full screen to, which is also the place a settings layer
+ * keeps for the next start (xbox_FramebufferWindowPlacement), goes along to
+ * that monitor, at the same spot of its work area (clamped to fit), so the
+ * next start opens where the game was last shown. Before, it stayed on the
+ * monitor the window was last windowed on, and every start opened there
+ * (Conker to-do 349). Window thread, on WM_MOVE. */
+static void fb_follow_monitor(HWND h)
+{
+    RECT wa, r;
+    HMONITOR now, was;
+    MONITORINFO mn, mw;
+    LONG w, ht, x, y;
+
+    if (!s_fullscreen || s_saved_place.length != sizeof(s_saved_place))
+        return;
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0))
+        SetRectEmpty(&wa);
+    r = s_saved_place.rcNormalPosition;
+    OffsetRect(&r, wa.left, wa.top);            /* workspace -> screen */
+    was = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    now = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+    if (!now || now == was)
+        return;
+    mn.cbSize = mw.cbSize = sizeof(MONITORINFO);
+    if (!GetMonitorInfoA(now, &mn) || !GetMonitorInfoA(was, &mw))
+        return;
+    w = r.right - r.left;
+    ht = r.bottom - r.top;
+    if (w > mn.rcWork.right - mn.rcWork.left)
+        w = mn.rcWork.right - mn.rcWork.left;
+    if (ht > mn.rcWork.bottom - mn.rcWork.top)
+        ht = mn.rcWork.bottom - mn.rcWork.top;
+    x = mn.rcWork.left + (r.left - mw.rcWork.left);
+    y = mn.rcWork.top + (r.top - mw.rcWork.top);
+    if (x + w > mn.rcWork.right)
+        x = mn.rcWork.right - w;
+    if (y + ht > mn.rcWork.bottom)
+        y = mn.rcWork.bottom - ht;
+    if (x < mn.rcWork.left)
+        x = mn.rcWork.left;
+    if (y < mn.rcWork.top)
+        y = mn.rcWork.top;
+    s_saved_place.rcNormalPosition.left = x - wa.left;    /* screen -> workspace */
+    s_saved_place.rcNormalPosition.top = y - wa.top;
+    s_saved_place.rcNormalPosition.right = x - wa.left + w;
+    s_saved_place.rcNormalPosition.bottom = y - wa.top + ht;
+    fprintf(stderr, "  [FBWIN] full screen moved to another monitor: its window place"
+            " goes along (%ld,%ld %ldx%ld)\n", (long)(x - wa.left), (long)(y - wa.top),
+            (long)w, (long)ht);
+    fflush(stderr);
+}
+
 static void fb_set_fullscreen(HWND h, int on)
 {
     int excl;
@@ -861,6 +914,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_MOVE:
         if (s_mouse_held)
             kbm_clip(h);
+        fb_follow_monitor(h);           /* full screen onto another monitor */
         break;
 
     case FB_WM_KBM:
