@@ -295,7 +295,7 @@ static volatile unsigned char s_key_down[256];
 /* Title bar, the way ps3recomp's window shows it. Written by the flip,
  * read once a second by the window thread; a torn read shows one stale
  * number for a second, which nobody can tell apart from a real one. */
-static wchar_t       s_title[48] = L"Xbox Recomp";
+static wchar_t       s_title[96] = L"Xbox Recomp";  /* 48 cut a game's 48-letter title */
 static volatile LONG s_flips;
 static volatile LONG s_frame_draws;
 static int           s_app_title;      /* the game set its own title */
@@ -306,7 +306,7 @@ void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
     int i;
     if (s_app_title)
         return;
-    for (i = 0; i < max_chars && i < 47 && name[i]; i++)
+    for (i = 0; i < max_chars && i < (int)_countof(s_title) - 1 && name[i]; i++)
         s_title[i] = (wchar_t)name[i];
     if (i)
         s_title[i] = 0;
@@ -314,7 +314,7 @@ void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
 
 void xbox_FramebufferWindowSetAppTitle(const wchar_t *title, int stats)
 {
-    wcsncpy_s(s_title, 48, title, _TRUNCATE);
+    wcsncpy_s(s_title, _countof(s_title), title, _TRUNCATE);
     s_title_stats = stats;
     s_app_title = 1;
     if (s_fb_running && s_hwnd)
