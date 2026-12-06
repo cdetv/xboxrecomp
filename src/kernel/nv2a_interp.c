@@ -70,6 +70,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+/* Night 5 (native Linux): LONG, LARGE_INTEGER, QueryPerformanceCounter,
+ * InterlockedExchange, FindFirstFileA from the toolkit's POSIX layer, as the
+ * other kernel files get them. */
+#include "platform/xbox_winnt.h"
 #endif
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
@@ -169,7 +174,10 @@ static float s_spos_max = 0.3f;         /* RECOMP_INTERP_SPOS_MAX (0 = off) */
 static uint64_t s_spos_refused;
 static int s_quad_rule = 1;             /* RECOMP_INTERP_QUAD=0: CPU-written
                                          * single quads as before (night 5:
-                                         * quad_pair, inline_blend) */
+                                         * inline_blend) */
+static int s_quad_pair;                 /* RECOMP_INTERP_QUAD_PAIR=1: and they
+                                         * skip the screen-move refusal (night
+                                         * 5: off, see quad_pair) */
 static float s_nearcam = 4.0f;          /* RECOMP_INTERP_NEARCAM (near_cam) */
 static uint64_t s_nearcam_refused;
 static int s_copy_jump = 1;             /* RECOMP_INTERP_COPY_JUMP=0: off */
@@ -351,6 +359,9 @@ int nv2a_interp_n(void)
         e = getenv("RECOMP_INTERP_QUAD");
         if (e)
             s_quad_rule = atoi(e) != 0;
+        e = getenv("RECOMP_INTERP_QUAD_PAIR");
+        if (e)
+            s_quad_pair = atoi(e) != 0;
         e = getenv("RECOMP_INTERP_NEARCAM");
         if (e)
             s_nearcam = (float)atof(e);
@@ -1790,11 +1801,14 @@ static float spos_limit(void)
  * of the picture a frame as it opens, over a still world (median ~0), and
  * unpaired they stayed at their frame's place while the text beside them
  * moved. Their own blend (inline_blend's quad rule) still checks the move
- * against their size. */
+ * against their size. OFF by default (RECOMP_INTERP_QUAD_PAIR=1): in a
+ * conversation, as a reply bubble went away, the Queen Bee's bubble paired
+ * with it and slid away from her text in the in-between (cutscene Windmill 2;
+ * the pairing takes the first of identical quads, not the nearest). */
 static int quad_pair(const Frame *f, const Frame *prev, uint32_t ia,
                      uint32_t ib)
 {
-    return s_quad_rule && !f->part[ia][1] && !prev->part[ib][1]
+    return s_quad_rule && s_quad_pair && !f->part[ia][1] && !prev->part[ib][1]
         && f->part[ia][2] == 4 && prev->part[ib][2] == 4;
 }
 
