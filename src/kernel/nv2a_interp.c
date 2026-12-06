@@ -167,6 +167,9 @@ static int s_pivot = 1;                 /* RECOMP_INTERP_PIVOT=0: translation
                                          * blended straight */
 static float s_spos_max = 0.3f;         /* RECOMP_INTERP_SPOS_MAX (0 = off) */
 static uint64_t s_spos_refused;
+static int s_quad_rule = 1;             /* RECOMP_INTERP_QUAD=0: CPU-written
+                                         * single quads as before (night 5:
+                                         * quad_pair, inline_blend) */
 static float s_nearcam = 4.0f;          /* RECOMP_INTERP_NEARCAM (near_cam) */
 static uint64_t s_nearcam_refused;
 static int s_copy_jump = 1;             /* RECOMP_INTERP_COPY_JUMP=0: off */
@@ -345,6 +348,9 @@ int nv2a_interp_n(void)
         e = getenv("RECOMP_INTERP_SPOS_MAX");
         if (e)
             s_spos_max = (float)atof(e);
+        e = getenv("RECOMP_INTERP_QUAD");
+        if (e)
+            s_quad_rule = atoi(e) != 0;
         e = getenv("RECOMP_INTERP_NEARCAM");
         if (e)
             s_nearcam = (float)atof(e);
@@ -1193,17 +1199,34 @@ static void inline_note(Frame *f, uint32_t j)
  * (test). */
 static int ib_logged(uint32_t prog)
 {
-    static int logp = -1;
+    static int logp = -1, all, said;
     static uint32_t lp[4];
     int i;
     if (logp < 0) {
         const char *e = getenv("RECOMP_INTERP_INLINE_LOG");
         char *x;
         logp = 0;
-        while (e && *e && logp < 4) {
+        all = e && !strcmp(e, "all");   /* night 5: every program, the first
+                                         * 20,000 decisions */
+        while (e && *e && !all && logp < 4) {
             lp[logp++] = (uint32_t)strtoul(e, &x, 16);
             e = *x == ',' ? x + 1 : NULL;
         }
+    }
+    if (all) {                          /* only while frames are dumped
+                                         * (the RECOMP_FB_DUMP_FLIPS file is
+                                         * there), looked at once a flip */
+        static uint32_t at = ~0u;
+        static int on;
+        if (at != g_pb.flips) {
+            const char *fl = getenv("RECOMP_FB_DUMP_FLIPS");
+            FILE *t = fl ? fopen(fl, "rb") : NULL;
+            at = g_pb.flips;
+            on = t != NULL;
+            if (t)
+                fclose(t);
+        }
+        return on && said++ < 20000;
     }
     for (i = 0; i < logp; i++)
         if (lp[i] == prog)
@@ -1348,16 +1371,54 @@ static void inline_blend(const Frame *f, uint32_t j, const Frame *p,
                     b[0][0][0], b[0][0][1], b[0][0][2], b[0][0][3],
                     a[0][1][0], a[0][1][1], b[0][1][0], b[0][1][1], 10);
     }
-    if (sqrtf(dev) > s_inline_dev * size) {
-        /* Vertex i is not the same point in both (a particle list in
-         * another order, a flame reshaped): the centre's move only. */
-        s_ib_shape++;
-        inline_shift(f, j, p, pj, w, "SHAPE");
-        return;
+    /* Night 5: one quad whose four corners keep their texture coordinates is
+     * the same sprite, corner by corner, whatever it did: the pause board's
+     * prompts and icons zoom, tilt and slide 2-5 of their own sizes a frame
+     * as it swings in, and left as drawn (FAR) or moved by their centre
+     * (SHAPE) they parted from the text beside them in the in-betweens.
+     * Up to 6 sizes; RECOMP_INTERP_QUAD=0: as before. */
+    const int quad_rule = s_quad_rule;
+    /* ... or the same size of texture area in both frames (a button's
+     * picture animated across its atlas: the pause board's B) */
+    int same_quad = same_uv;
+    if (quad_rule && n == 4 && !same_uv) {
+        float ua[2][2], ub[2][2];       /* [u|v][lo|hi] */
+        int k2;
+        for (c = 0; c < 2; c++) {
+            ua[c][0] = ua[c][1] = a[0][1][c];
+            ub[c][0] = ub[c][1] = b[0][1][c];
+        }
+        for (k2 = 1; k2 < 4; k2++)
+            for (c = 0; c < 2; c++) {
+                if (a[k2][1][c] < ua[c][0]) ua[c][0] = a[k2][1][c];
+                if (a[k2][1][c] > ua[c][1]) ua[c][1] = a[k2][1][c];
+                if (b[k2][1][c] < ub[c][0]) ub[c][0] = b[k2][1][c];
+                if (b[k2][1][c] > ub[c][1]) ub[c][1] = b[k2][1][c];
+            }
+        same_quad = 1;
+        for (c = 0; c < 2; c++) {
+            float ea = ua[c][1] - ua[c][0], eb = ub[c][1] - ub[c][0];
+            if (!(ea > 0.0f) || fabsf(ea - eb) > 0.01f * ea)
+                same_quad = 0;
+        }
     }
-    if (mv > (same_uv ? 2.0f : 1.0f) * size) {
-        s_ib_far++;
-        return;
+    if (quad_rule && n == 4 && same_quad) {
+        if (mv > 6.0f * size) {
+            s_ib_far++;
+            return;
+        }
+    } else {
+        if (sqrtf(dev) > s_inline_dev * size) {
+            /* Vertex i is not the same point in both (a particle list in
+             * another order, a flame reshaped): the centre's move only. */
+            s_ib_shape++;
+            inline_shift(f, j, p, pj, w, "SHAPE");
+            return;
+        }
+        if (mv > (same_uv ? 2.0f : 1.0f) * size) {
+            s_ib_far++;
+            return;
+        }
     }
     ncomp = pa->size < 4 ? pa->size : 4;
     for (i = 0; i < n; i++) {
@@ -1724,6 +1785,19 @@ static float spos_limit(void)
     return 4.0f * s_sd_med > s_spos_max ? 4.0f * s_sd_med : s_spos_max;
 }
 
+/* Night 5: a CPU-written single quad on both sides (a menu's sprite) skips
+ * the screen-move refusal: the pause board's prompts and icons swing 40-80 %
+ * of the picture a frame as it opens, over a still world (median ~0), and
+ * unpaired they stayed at their frame's place while the text beside them
+ * moved. Their own blend (inline_blend's quad rule) still checks the move
+ * against their size. */
+static int quad_pair(const Frame *f, const Frame *prev, uint32_t ia,
+                     uint32_t ib)
+{
+    return s_quad_rule && !f->part[ia][1] && !prev->part[ib][1]
+        && f->part[ia][2] == 4 && prev->part[ib][2] == 4;
+}
+
 /* N's draw ia paired with N-1's ib by key k (0 strict, 1-2 loose): 1, or 0
  * when a loose pair is too unlike (pair_limit, spos_limit). Strict pairs
  * are all made, and refused afterwards with the frame's medians
@@ -1750,7 +1824,8 @@ static int pair_set(Frame *f, const Frame *prev, uint32_t ia, uint32_t ib,
         int counts_off = s_loose_count && !f->part[ia][1] && !prev->part[ib][1]
                          && na && nb && (na > 8 * nb || nb > 8 * na);
         int refuse = d > pair_limit(f, ia, s_loose_max)
-                     || (s_spos_max > 0.0f && sd > spos_limit()) || counts_off
+                     || (s_spos_max > 0.0f && sd > spos_limit()
+                         && !quad_pair(f, prev, ia, ib)) || counts_off
                      || near_cam(f, prev, ia, ib);
         if (s_log)
             s_dhist[1][d < 0.01f ? 0 : d < 0.05f ? 1 : d < 0.1f ? 2
@@ -2381,7 +2456,8 @@ static uint32_t pair_refuse(Frame *f, const Frame *prev)
             continue;
         sd = spos_dist(f, prev, j, (uint32_t)pj);
         why = dd[j] > pair_limit(f, j, s_pair_max) ? 1
-            : s_spos_max > 0.0f && sd > spos_limit() ? 2
+            : s_spos_max > 0.0f && sd > spos_limit()
+              && !quad_pair(f, prev, j, (uint32_t)pj) ? 2
             : coh_off(f, prev, j) ? 3
             : near_cam(f, prev, j, (uint32_t)pj) ? 4 : 0;
         if (!why)
