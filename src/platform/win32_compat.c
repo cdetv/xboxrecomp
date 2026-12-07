@@ -1437,6 +1437,20 @@ VOID GetSystemTimeAsFileTime(LPFILETIME ft)
     ft->dwHighDateTime = (DWORD)(t >> 32);
 }
 
+/* Windows' coarse clock moves in ~15.6 ms steps, its precise one does not;
+ * CLOCK_REALTIME above already has the precise one's resolution. */
+VOID GetSystemTimePreciseAsFileTime(LPFILETIME ft)
+{
+    GetSystemTimeAsFileTime(ft);
+}
+
+LONG CompareFileTime(const FILETIME *a, const FILETIME *b)
+{
+    ULONGLONG x = ((ULONGLONG)a->dwHighDateTime << 32) | a->dwLowDateTime;
+    ULONGLONG y = ((ULONGLONG)b->dwHighDateTime << 32) | b->dwLowDateTime;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
 static void fill_systemtime(LPSYSTEMTIME st, const struct tm *tm, long nsec)
 {
     st->wYear         = (WORD)(tm->tm_year + 1900);
