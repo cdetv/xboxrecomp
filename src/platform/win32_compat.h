@@ -312,6 +312,8 @@ BOOL   VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldP
 
 /* ---- Time ------------------------------------------------------------- */
 VOID  GetSystemTimeAsFileTime(LPFILETIME ft);
+VOID  GetSystemTimePreciseAsFileTime(LPFILETIME ft);   /* the same here: clock_gettime is precise */
+LONG  CompareFileTime(const FILETIME *a, const FILETIME *b);   /* -1, 0, 1 */
 VOID  GetSystemTime(LPSYSTEMTIME st);
 VOID  GetLocalTime(LPSYSTEMTIME st);
 DWORD GetTickCount(void);
