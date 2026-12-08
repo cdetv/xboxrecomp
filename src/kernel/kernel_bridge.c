@@ -1129,8 +1129,11 @@ static void bridge_NtQueryVirtualMemory(void)
     BRIDGE_MEM32(info_va + 0x14) = 0x04;               /* Protect */
     BRIDGE_MEM32(info_va + 0x18) = 0x20000;            /* MEM_PRIVATE */
 
-    if (page_base >= g_xbox_code_lo && page_base < XBOX_TOTAL_RAM) {
-        BRIDGE_MEM32(info_va + 0x0C) = XBOX_TOTAL_RAM - page_base; /* RegionSize */
+    /* g_xbox_total_ram, not the 64 MB constant: with a devkit's 128 MB
+     * (xbox_SetTotalRam) the upper 64 MB was answered "free, one page" and a
+     * title walking its address space never finished. */
+    if (page_base >= g_xbox_code_lo && page_base < (uint32_t)g_xbox_total_ram) {
+        BRIDGE_MEM32(info_va + 0x0C) = (uint32_t)g_xbox_total_ram - page_base; /* RegionSize */
         BRIDGE_MEM32(info_va + 0x10) = 0x1000;         /* MEM_COMMIT */
     } else {
         /* Free to the next boundary, not one page. A caller enumerating free

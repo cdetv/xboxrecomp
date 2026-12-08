@@ -69,6 +69,15 @@ static HANDLE g_mapping_handle = NULL;
 /* Mirror view pointers for cleanup */
 static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
 
+/* How many mirror views this run maps: XBOX_NUM_MIRRORS at 64 MB, fewer with more RAM, so the views
+ * cover the same 1.75 GB of guest space (a devkit's 128 MB with 28 views reached 0xE8000000: the
+ * extended-VMA tracker had nothing left above them and a title's address-space walk never ended). */
+static int mirror_views(size_t ram)
+{
+    uint64_t n = ram ? (uint64_t)XBOX_NUM_MIRRORS * (64u * 1024u * 1024u) / ram : XBOX_NUM_MIRRORS;
+    return n > XBOX_NUM_MIRRORS ? XBOX_NUM_MIRRORS : n < 1 ? 1 : (int)n;
+}
+
 /* The base view and its 28 mirrors occupy one contiguous span. Reserving that
  * span up front is what makes the mirrors placeable at all: each one sits at
  * base + N * 64 MB, and on a host that chose the base for us, those addresses
@@ -2870,7 +2879,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                                   : "not free: trying the higher bases");
         }
 #ifndef _WIN32
-        g_span_size = g_memory_size * (size_t)(1 + XBOX_NUM_MIRRORS);
+        g_span_size = g_memory_size * (size_t)(1 + mirror_views(g_memory_size));
         /* RECOMP_EXT_VMA: hold the whole 4 GB guest window, not just RAM and
          * the mirrors (idea from upstream sp00nznet/xboxrecomp, Txukie's patch
          * 0001). Linux maps top-down, so the host range right above the span
@@ -3678,7 +3687,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         uint64_t tiled_lo = XBOX_TILED_BASE;
         uint64_t tiled_hi = tiled_lo + xbox_TiledApertureSize();
 
-        for (int m = 0; m < XBOX_NUM_MIRRORS; m++) {
+        for (int m = 0; m < mirror_views(g_memory_size); m++) {
             uintptr_t mirror_base = (uintptr_t)g_memory_base +
                                     (uintptr_t)(m + 1) * g_memory_size;
             uint64_t guest_lo = (uint64_t)(m + 1) * g_memory_size;
@@ -3711,7 +3720,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             }
         }
         fprintf(stderr, "  RAM mirror: %d/%d views mapped (covers %d MB)\n",
-                mirrors_ok, XBOX_NUM_MIRRORS,
+                mirrors_ok, mirror_views(g_memory_size),
                 (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
     }
 
@@ -3719,7 +3728,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * high address. RECOMP_EXT_VMA; a no-op without it. Straight after the
      * mirrors, while a fixed host address is still likely to be free. */
     guest_vmem_init(g_memory_offset, g_memory_size,
-                    (uint64_t)g_memory_size * (1u + XBOX_NUM_MIRRORS));
+                    (uint64_t)g_memory_size * (1u + (unsigned)mirror_views(g_memory_size)));
 
     /*
      * Tiled / write-combined aperture at 0xF0000000.
@@ -4304,6 +4313,11 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     if (alignment < 4096) alignment = 4096;
     if (high == 0 || high < low)       /* no usable range given: anywhere */
         low = 0, high = 0xFFFFFFFFu;
+    /* A retail title's "below 64 MB" means all of the console's RAM. On a guest given a devkit's RAM
+     * (xbox_SetTotalRam) it gets all of that: Conker's package loads ask for physical memory up to
+     * 0x03FFFFFF and halted with no memory although the upper 64 MB was free. */
+    if (g_xbox_total_ram > XBOX_TOTAL_RAM && (high == XBOX_TOTAL_RAM - 1u || high == XBOX_TOTAL_RAM))
+        high = (uint32_t)g_xbox_total_ram - 1u;
     size = (size + 4095u) & ~4095u;
     if (size == 0) size = 4096;
     AcquireSRWLockExclusive(&g_contig_lock);
