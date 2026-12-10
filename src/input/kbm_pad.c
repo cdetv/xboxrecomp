@@ -403,6 +403,21 @@ static void mouse_turn(ULONGLONG t, float add_x, float add_y, float *tx,
 static float s_wx, s_wy;
 static float s_wkx, s_wky;      /* the left stick's keys as they were last frame (wheel open) */
 static ULONGLONG s_wheel_since, s_wheel_until;
+/* Apart (xbox_KbmWheelApart): the point handed over by xbox_KbmWheelPoint instead, the left stick the keys'.
+ * The point as 1/10000ths, the wheel's key held, both for the title's thread. */
+static volatile LONG s_wheel_apart, s_wp_on, s_wp_x, s_wp_y;
+
+void xbox_KbmWheelApart(int on)
+{
+    InterlockedExchange(&s_wheel_apart, on ? 1 : 0);
+}
+
+int xbox_KbmWheelPoint(float *x, float *y)
+{
+    *x = (float)s_wp_x / 10000.0f;
+    *y = (float)s_wp_y / 10000.0f;
+    return s_wp_on != 0;
+}
 
 /* The spinning left stick: its angle (turns, 0 = up) and when it was last
  * moved; 0 while no spin output is held, so each spin starts at the top. */
@@ -418,14 +433,17 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
     ULONGLONG t = now_ms();
     long dx, dy;
     float lx, ly, rx, ry, vx, vy;
-    int i, sel, wheel_mode, wheel_show;
+    int i, sel, wheel_mode, wheel_show, apart;
     WORD b = 0;
 
     memset(pState, 0, sizeof(*pState));
     pState->dwPacketNumber = ++packet;
-    if (!s_configured || !s_enabled)
+    if (!s_configured || !s_enabled) {
+        InterlockedExchange(&s_wp_on, 0);
         return 0;
+    }
     if (!s_active) {
+        InterlockedExchange(&s_wp_on, 0);
         InterlockedExchange(&s_mdx, 0);
         InterlockedExchange(&s_mdy, 0);
         s_wx = s_wy = 0.0f;
@@ -447,6 +465,7 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
     AcquireSRWLockExclusive(&s_lock);
     if (!s_prof[sel].set) {
         ReleaseSRWLockExclusive(&s_lock);
+        InterlockedExchange(&s_wp_on, 0);
         return 1;
     }
     if (InterlockedExchange(&s_unlatch, 0))
@@ -552,6 +571,7 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
          ? InterlockedExchange(&s_mdy, 0) : 0;
 
     /* Weapon-wheel mode: the mouse moves a point round the left stick. */
+    apart = s_wheel_apart != 0;
     if (wheel_mode) {
         float r = WHEEL_RADIUS / (m.sens_x > 0.05f ? m.sens_x : 0.05f);
         float len;
@@ -570,8 +590,9 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
          * (W while walking) set the point every frame and the mouse could not
          * move it (Conker's to-do 415, 2026-12-10: the wheel ignored the mouse
          * "if you are holding any other key with it (such as W/A/S/D while
-         * moving"). */
-        if ((lx != s_wkx || ly != s_wky) && (lx != 0.0f || ly != 0.0f)) {
+         * moving"). Apart: the keys walk, the mouse alone points (Conker's to-do 415, 2026-12-10: "Can you make
+         * it so you can still walk while using the weapon wheel?"). */
+        if (!apart && (lx != s_wkx || ly != s_wky) && (lx != 0.0f || ly != 0.0f)) {
             s_wx = lx;
             s_wy = ly;
         }
@@ -590,10 +611,13 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
     }
     wheel_show = s_wheel_since && t - s_wheel_since >= WHEEL_LSTICK_MS
                  && (s_wx != 0.0f || s_wy != 0.0f);
-    if (wheel_show) {
+    if (wheel_show && !apart) {
         pState->Gamepad.sThumbLX = axis(s_wx, &m.left);
         pState->Gamepad.sThumbLY = axis(s_wy, &m.left);
     }
+    InterlockedExchange(&s_wp_x, wheel_show ? (LONG)(s_wx * 10000.0f) : 0);
+    InterlockedExchange(&s_wp_y, wheel_show ? (LONG)(s_wy * 10000.0f) : 0);
+    InterlockedExchange(&s_wp_on, wheel_mode);
 
     /* Right stick: look keys at full tilt, else the turn the mouse owes. */
     mouse_turn(t, (float)dx * mouse_ms() * m.sens_x,
