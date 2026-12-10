@@ -66,6 +66,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <wchar.h>
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -1615,11 +1616,71 @@ int xbox_FramebufferWindowSetClipboard(const char *utf8)
     return 1;
 }
 
+/* Reading it (a game's menus paste a code): SDL's clipboard is the window
+ * thread's too, so another thread asks and waits for the loop's next pass
+ * (16 ms at most), giving up after 500 ms. The text as UTF-8, cut to n - 1
+ * bytes; 1 = text got, 0 = no window, an empty clipboard or no answer. */
+static pthread_cond_t s_clipget_cond = PTHREAD_COND_INITIALIZER;
+static int s_clipget_want;          /* a reader waits (under s_cliptext_lock) */
+static unsigned s_clipget_done;     /* answers given */
+static char *s_clipget_text;        /* the last answer; NULL = empty */
+
+static void fb_clip_copy_out(char *buf, size_t n, const char *t)
+{
+    size_t k = t ? strlen(t) : 0;
+    if (k >= n)
+        k = n - 1;
+    if (k)
+        memcpy(buf, t, k);
+    buf[k] = 0;
+}
+
+int xbox_FramebufferWindowGetClipboard(char *buf, size_t n)
+{
+    struct timespec until;
+    unsigned want;
+    int got = 0;
+
+    if (!buf || !n)
+        return 0;
+    buf[0] = 0;
+    if (!atomic_load(&s_win))
+        return 0;
+    if (fb_on_window_thread()) {
+        char *t = SDL_GetClipboardText();
+        fb_clip_copy_out(buf, n, t);
+        SDL_free(t);
+        return buf[0] != 0;
+    }
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 500L * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&s_cliptext_lock);
+    want = s_clipget_done + 1;
+    s_clipget_want = 1;
+    pthread_mutex_unlock(&s_cliptext_lock);
+    fb_wake();
+    pthread_mutex_lock(&s_cliptext_lock);
+    while ((int)(s_clipget_done - want) < 0)
+        if (pthread_cond_timedwait(&s_clipget_cond, &s_cliptext_lock, &until))
+            break;
+    if ((int)(s_clipget_done - want) >= 0) {
+        fb_clip_copy_out(buf, n, s_clipget_text);
+        got = buf[0] != 0;
+    }
+    pthread_mutex_unlock(&s_cliptext_lock);
+    return got;
+}
+
 /* Window thread: the pointer requests (fb_requests), the folder dialog and
  * the clipboard. */
 static void fb_pointer_requests(SDL_Window *w)
 {
     char *ctext;
+    int clipget;
     int idc = atomic_exchange(&s_cursor_req, -1);
     int clip = 0, on = 0, r[4] = { 0, 0, 0, 0 }, warp = 0, wx = 0, wy = 0;
     float d = (float)atomic_load(&s_density_x1000) / 1000.0f;
@@ -1659,6 +1720,22 @@ static void fb_pointer_requests(SDL_Window *w)
         if (!SDL_SetClipboardText(ctext))
             fprintf(stderr, "  [FBWIN] clipboard not set: %s\n", SDL_GetError());
         free(ctext);
+    }
+    /* A reader waits (xbox_FramebufferWindowGetClipboard): after the set
+     * above, so a copy and a paste in one pass read the new text. */
+    pthread_mutex_lock(&s_cliptext_lock);
+    clipget = s_clipget_want;
+    s_clipget_want = 0;
+    pthread_mutex_unlock(&s_cliptext_lock);
+    if (clipget) {
+        char *t = SDL_GetClipboardText();       /* "" when empty */
+        pthread_mutex_lock(&s_cliptext_lock);
+        free(s_clipget_text);
+        s_clipget_text = t && *t ? strdup(t) : NULL;
+        s_clipget_done++;
+        pthread_cond_broadcast(&s_clipget_cond);
+        pthread_mutex_unlock(&s_cliptext_lock);
+        SDL_free(t);
     }
 }
 

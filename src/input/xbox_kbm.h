@@ -126,6 +126,14 @@ void xbox_KbmReleaseAll(void);
 void xbox_KbmMouseDirect(int axes);
 int  xbox_KbmTakeMouse(long *dx, long *dy);
 
+/* The mouse-steered wheel (XBOX_KBM_MOUSE_LSTICK held) apart from the left stick, for a title whose wheel reads a
+ * copy of the stick of its own: while apart is on the left stick stays the keys' (walking with the wheel open) and
+ * the keys don't move the wheel's point; the title takes the point with xbox_KbmWheelPoint and writes it where its
+ * wheel looks. Off (the default): the point is the left stick, as before. */
+void xbox_KbmWheelApart(int on);
+/* 1 while the wheel's key is held (apart or not); *x / *y = the point (-1..1, y up), 0 / 0 until the mouse moved it. */
+int  xbox_KbmWheelPoint(float *x, float *y);
+
 /* Controls that depend on the game's state (a button pressed only while the
  * player stands somewhere, a weapon drawn while a key is held): the game
  * leaves those keys out of the profile, asks whether they are held, and

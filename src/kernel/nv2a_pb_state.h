@@ -312,6 +312,9 @@ int pb_rc_input_stage(int st);
  * pb_note_stage_modes: one [TEXMODE] line per stage setup a draw uses with a
  * mode 8 or above (the dot-product and dependent-read modes), once each. */
 int pb_dot_modes_on(void);
+/* pb_depth_write: 1 when the batch writes depth (the mask, and the test on;
+ * RECOMP_ZWRITE_NO_TEST=1 = the mask alone, the old way). */
+int pb_depth_write(void);
 void pb_dot_map(int st, const float in[4], float v[3]);
 void pb_note_stage_modes(void);
 /* pb_point_quad: the square a POINTS vertex p (screen space, as
@@ -561,6 +564,18 @@ typedef struct {
  *                     the sparkle), bits 24-31 the sparkle on crests
  *                     (percent), p15 every ring's dip scaled by it (1 = as
  *                     WATER_RINGS says). Floats: p0-p13, p15.
+ *   NV_HOST_FX_OFFSCREEN from p0 = 1 until p0 = 0 the title's draws go to a
+ *                     picture and a depth buffer of the back end's own,
+ *                     made like the current colour surface and its depth
+ *                     buffer and cleared at the start (colour 0, depth
+ *                     far), not to the surface: nothing in the world
+ *                     hides them and the frame is untouched. At p0 = 0
+ *                     the picture is kept with alpha 1 where something
+ *                     was drawn (its depth nearer than far), for the host
+ *                     overlay of the frame's present
+ *                     (xbox_GpuOffscreenImage, lined up with the frame).
+ *                     One picture a frame (a second window draws over the
+ *                     first's). No other params.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -594,6 +609,7 @@ typedef struct {
 #define NV_HOST_FX_WATER_RIPPLES 14u
 #define NV_HOST_RIPPLES_CHECKER 0x100u  /* NV_HOST_FX_WATER_RIPPLES p14 bits */
 #define NV_HOST_FX_WATER_RINGS 15u
+#define NV_HOST_FX_OFFSCREEN 16u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

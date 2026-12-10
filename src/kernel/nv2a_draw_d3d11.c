@@ -126,6 +126,27 @@ static int      s_scene_valid;
 static float s_map_src[4], s_map_dst[4];
 static int   s_map_ok;
 
+/* NV_HOST_FX_OFFSCREEN's picture (d3d_host_offscreen, below). */
+typedef struct {
+    int on;                             /* inside the window */
+    int si, zi;                         /* the slots swapped */
+    int state;                          /* 0 untried, 1 ready, -1 no shader */
+    uint32_t w, h;                      /* the textures, host pixels */
+    uint32_t addr;                      /* the surface it stood in for */
+    int ready, show;                    /* resolved since the last present; shown now */
+    ID3D11PixelShader *ps;
+    ID3D11Texture2D *tex, *ztex, *out;
+    ID3D11RenderTargetView *rtv, *out_rtv;
+    ID3D11ShaderResourceView *srv, *zsrv, *out_srv;
+    ID3D11DepthStencilView *dsv;
+    /* The surface's and zeta's own, while swapped out. */
+    ID3D11Texture2D *keep_tex, *keep_ztex;
+    ID3D11RenderTargetView *keep_rtv;
+    ID3D11ShaderResourceView *keep_srv, *keep_zsrv, *keep_ssrv;
+    ID3D11DepthStencilView *keep_dsv;
+} Offscreen;
+static Offscreen s_off;
+
 
 /* The title's frame. The swap chain is the render resolution (this size
  * when none is set); DXGI scales it to the window's aspect-keeping view. */
@@ -526,6 +547,7 @@ static struct {
     uint32_t cutout_draws;              /* RECOMP_CUTOUT_DEPTH second draws */
     uint32_t cutout_tiny;               /*   left out: stage 0 under CUT_MIN_SIDE */
     uint32_t dof_drawn, dof_skipped;    /* host depth of field (dof_d3d11.c) */
+    uint32_t off_drawn, off_skipped;    /* NV_HOST_FX_OFFSCREEN windows */
     uint32_t ao_drawn, ao_skipped;      /* host ambient occlusion (ao_d3d11.c) */
     uint32_t mblur_drawn, mblur_skipped; /* host motion blur (mblur_d3d11.c) */
     uint32_t water_copies, water_skipped;   /* NV_HOST_FX_WATER_COPY */
@@ -3472,12 +3494,16 @@ static int s_dss_next;
 static ID3D11DepthStencilState *ds_state(void)
 {
     D3D11_DEPTH_STENCIL_DESC d;
-    uint32_t key[8], zon = g_pb.depth_test || g_pb.depth_mask;
+    /* Depth written only with the test on (pb_depth_write; Conker to-do 309:
+     * the overhead icons' boxes). With the old way (RECOMP_ZWRITE_NO_TEST=1) a
+     * write with the test off is a test of ALWAYS. */
+    uint32_t zwrite = (uint32_t)pb_depth_write();
+    uint32_t key[8], zon = g_pb.depth_test || zwrite;
     uint32_t son = g_pb.stencil_test != 0;
     int i;
 
     memset(key, 0, sizeof key);
-    key[0] = zon | son << 1 | (g_pb.depth_mask ? 4u : 0u);
+    key[0] = zon | son << 1 | (zwrite ? 4u : 0u);
     key[1] = g_pb.depth_test ? g_pb.depth_func : 0x207;
     if (son) {
         key[2] = g_pb.stencil_func;
@@ -3493,8 +3519,8 @@ static ID3D11DepthStencilState *ds_state(void)
 
     memset(&d, 0, sizeof d);
     d.DepthEnable = zon ? TRUE : FALSE;
-    d.DepthWriteMask = g_pb.depth_mask ? D3D11_DEPTH_WRITE_MASK_ALL
-                                       : D3D11_DEPTH_WRITE_MASK_ZERO;
+    d.DepthWriteMask = zwrite ? D3D11_DEPTH_WRITE_MASK_ALL
+                              : D3D11_DEPTH_WRITE_MASK_ZERO;
     d.DepthFunc = cmp_func(key[1]);
     d.StencilEnable = son ? TRUE : FALSE;
     d.StencilReadMask = (UINT8)key[3];
@@ -10532,6 +10558,11 @@ static void d3d_present(void)
     }
     if (!s_shadow && ensure_swap_chain()) {
         int hold;
+        /* An offscreen picture resolved since the last present is the
+         * one this frame drew (xbox_GpuOffscreenImage), also for a held
+         * frame's presents; none, none shown. */
+        s_off.show = s_off.ready;
+        s_off.ready = 0;
         do {
             xbox_GpuOverlayFn overlay = s_overlay;
             res_file_poll();
@@ -10732,6 +10763,10 @@ static void d3d_report(void)
         fprintf(stderr, "[GPU] d3d11: host depth of field: %u drawn, %u not"
                 " (no surface, depth buffer or shaders)%c", s_stat.dof_drawn,
                 s_stat.dof_skipped, 10);
+    if (s_stat.off_drawn || s_stat.off_skipped)
+        fprintf(stderr, "[GPU] d3d11: host offscreen pictures: %u drawn, %u"
+                " not (no surface, depth buffer or shader)%c", s_stat.off_drawn,
+                s_stat.off_skipped, 10);
     if (s_stat.ao_drawn || s_stat.ao_skipped)
         fprintf(stderr, "[GPU] d3d11: host ambient occlusion: %u drawn, %u"
                 " not (not the frame, no depth buffer, or no shaders)%c",
@@ -11119,11 +11154,314 @@ static void d3d_host_water_pass(const uint32_t *p)
     s_rip_view = -1;                    /* the next view marks its own */
 }
 
+/* NV_HOST_FX_OFFSCREEN (nv2a_pb_state.h): from p0 = 1 to p0 = 0 the title's
+ * draws go to a picture and a depth buffer of ours instead of the current
+ * colour surface and its zeta, both made like those (size, format, scale)
+ * and cleared at the start (colour 0, depth far). Done by swapping our
+ * textures and views into the surface's and the zeta's slots for the
+ * window, so every path that draws, copies or dumps there takes ours, and
+ * back at the end. Then the resolve: our picture with alpha 1 where
+ * something was drawn (its depth nearer than far: the back end never
+ * writes a surface's alpha) and 0 elsewhere, kept for the host overlay
+ * (xbox_GpuOffscreenImage) until the next present but one. Use: a host's
+ * picture of 3D things drawn by the title's own code (a menu's models)
+ * that nothing in the world hides and no after-effect touches. */
+static const char s_hlsl_off[] =
+"/* The offscreen picture's resolve, on zvs: the colour where the depth\n"
+"   was written, else transparent. */\n"
+"Texture2D oc : register(t6); Texture2D<float> oz : register(t4);\n"
+"float4 ops(float4 p : SV_Position) : SV_Target {\n"
+"  int3 c = int3(p.xy, 0);\n"
+"  return oz.Load(c) < 1.0 ? float4(oc.Load(c).rgb, 1.0)\n"
+"                          : float4(0.0, 0.0, 0.0, 0.0);\n"
+"}\n";
+
+
+static void off_free_textures(void)
+{
+#define OFF_REL(x, T) if (s_off.x) { T##_Release(s_off.x); s_off.x = NULL; }
+    OFF_REL(rtv, ID3D11RenderTargetView)
+    OFF_REL(out_rtv, ID3D11RenderTargetView)
+    OFF_REL(srv, ID3D11ShaderResourceView)
+    OFF_REL(zsrv, ID3D11ShaderResourceView)
+    OFF_REL(out_srv, ID3D11ShaderResourceView)
+    OFF_REL(dsv, ID3D11DepthStencilView)
+    OFF_REL(tex, ID3D11Texture2D)
+    OFF_REL(ztex, ID3D11Texture2D)
+    OFF_REL(out, ID3D11Texture2D)
+#undef OFF_REL
+    s_off.w = s_off.h = 0;
+}
+
+/* Our three textures made like surface si's and zeta zi's: 1 when ready. */
+static int off_fit(int si, int zi)
+{
+    D3D11_TEXTURE2D_DESC cd, zd;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dvd;
+    D3D11_SHADER_RESOURCE_VIEW_DESC zvd;
+
+    if (s_off.state == 0) {
+        ID3DBlob *b = compile_src(s_hlsl_off, "ops", "ps_4_0", 0, NULL);
+        s_off.state = -1;
+        if (b && s_zvs && SUCCEEDED(ID3D11Device_CreatePixelShader(s_dev,
+                ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b),
+                NULL, &s_off.ps)))
+            s_off.state = 1;
+        if (b)
+            ID3D10Blob_Release(b);
+        if (s_off.state < 0)
+            fprintf(stderr, "[GPU] d3d11: no offscreen pictures (its resolve"
+                    " shader failed)%c", 10);
+    }
+    if (s_off.state < 0 || !s_surf[si].tex || !s_zeta[zi].tex
+        || !s_zeta[zi].dsv || !s_zeta[zi].srv_z)
+        return 0;
+    ID3D11Texture2D_GetDesc(s_surf[si].tex, &cd);
+    ID3D11Texture2D_GetDesc(s_zeta[zi].tex, &zd);
+    if (s_off.tex && s_off.w == cd.Width && s_off.h == cd.Height) {
+        D3D11_TEXTURE2D_DESC have;
+        ID3D11Texture2D_GetDesc(s_off.ztex, &have);
+        if (have.Width == zd.Width && have.Height == zd.Height
+            && have.Format == zd.Format)
+            return 1;
+    }
+    off_free_textures();
+    ID3D11DepthStencilView_GetDesc(s_zeta[zi].dsv, &dvd);
+    ID3D11ShaderResourceView_GetDesc(s_zeta[zi].srv_z, &zvd);
+    cd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    cd.MiscFlags = 0;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &cd, NULL, &s_off.tex))
+        || FAILED(ID3D11Device_CreateRenderTargetView(s_dev,
+                (ID3D11Resource *)s_off.tex, NULL, &s_off.rtv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                (ID3D11Resource *)s_off.tex, NULL, &s_off.srv))
+        || FAILED(ID3D11Device_CreateTexture2D(s_dev, &cd, NULL, &s_off.out))
+        || FAILED(ID3D11Device_CreateRenderTargetView(s_dev,
+                (ID3D11Resource *)s_off.out, NULL, &s_off.out_rtv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                (ID3D11Resource *)s_off.out, NULL, &s_off.out_srv))
+        || FAILED(ID3D11Device_CreateTexture2D(s_dev, &zd, NULL, &s_off.ztex))
+        || FAILED(ID3D11Device_CreateDepthStencilView(s_dev,
+                (ID3D11Resource *)s_off.ztex, &dvd, &s_off.dsv))
+        || FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                (ID3D11Resource *)s_off.ztex, &zvd, &s_off.zsrv))) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[GPU] d3d11: an offscreen picture %ux%u could"
+                    " not be made%c", cd.Width, cd.Height, 10);
+        off_free_textures();
+        return 0;
+    }
+    s_off.w = cd.Width;
+    s_off.h = cd.Height;
+    return 1;
+}
+
+/* Ours into surface si's and zeta zi's slots, or theirs back. */
+static void off_swap(int in)
+{
+    GpuSurface *s = &s_surf[s_off.si];
+    GpuZeta *z = &s_zeta[s_off.zi];
+
+    if (in) {
+        s_off.keep_tex = s->tex;   s->tex = s_off.tex;
+        s_off.keep_rtv = s->rtv;   s->rtv = s_off.rtv;
+        s_off.keep_srv = s->srv;   s->srv = NULL;
+        s_off.keep_ztex = z->tex;  z->tex = s_off.ztex;
+        s_off.keep_dsv = z->dsv;   z->dsv = s_off.dsv;
+        s_off.keep_zsrv = z->srv_z; z->srv_z = s_off.zsrv;
+        s_off.keep_ssrv = z->srv_s; z->srv_s = NULL;
+    } else {
+        s->tex = s_off.keep_tex;
+        s->rtv = s_off.keep_rtv;
+        if (s->srv && s->srv != s_off.keep_srv)    /* made in the window, on ours */
+            ID3D11ShaderResourceView_Release(s->srv);
+        s->srv = s_off.keep_srv;
+        z->tex = s_off.keep_ztex;
+        z->dsv = s_off.keep_dsv;
+        z->srv_z = s_off.keep_zsrv;
+        z->srv_s = s_off.keep_ssrv;
+    }
+}
+
+static void off_resolve(void)
+{
+    ID3D11ShaderResourceView *none[3] = { NULL, NULL, NULL };
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+
+    vp.TopLeftX = vp.TopLeftY = 0.0f;
+    vp.Width = (float)s_off.w;
+    vp.Height = (float)s_off.h;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    sc.left = sc.top = 0;
+    sc.right = (LONG)s_off.w;
+    sc.bottom = (LONG)s_off.h;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_off.out_rtv, NULL);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_zvs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_off.ps, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 4, 1, &s_off.zsrv);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 6, 1, &s_off.srv);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 4, 3, none);
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+}
+
+/* xbox_GpuOffscreenDump: the next resolved picture written to a file (a debug
+ * aid for a host's layout): "OFF1", width, height (u32), the frame's clip on
+ * it (4 floats: left, top, width, height in its pixels), then BGRA rows, top
+ * first. */
+static char s_off_dump_path[512];
+static volatile LONG s_off_dump_want;
+
+void xbox_GpuOffscreenDump(const char *path)
+{
+    if (!path || !path[0] || strlen(path) >= sizeof s_off_dump_path)
+        return;
+    memcpy(s_off_dump_path, path, strlen(path) + 1);
+    InterlockedExchange(&s_off_dump_want, 1);
+}
+
+static void off_dump(void)
+{
+    D3D11_TEXTURE2D_DESC d;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *st = NULL;
+    const int si = s_off.si;
+    float clip[4];
+    FILE *f;
+
+    if (!InterlockedExchange(&s_off_dump_want, 0))
+        return;
+    ID3D11Texture2D_GetDesc(s_off.out, &d);
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    d.MiscFlags = 0;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL, &st)))
+        return;
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)s_off.out);
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+        ID3D11Texture2D_Release(st);
+        return;
+    }
+    clip[0] = (float)to_host(g_pb.clip_x, surf_sx(si));
+    clip[1] = (float)to_host(g_pb.clip_y, surf_sy(si));
+    clip[2] = (float)to_host(g_pb.clip_x + g_pb.clip_w, surf_sx(si)) - clip[0];
+    clip[3] = (float)to_host(g_pb.clip_y + g_pb.clip_h, surf_sy(si)) - clip[1];
+    f = fopen(s_off_dump_path, "wb");
+    if (f) {
+        fwrite("OFF1", 1, 4, f);
+        fwrite(&d.Width, 4, 1, f);
+        fwrite(&d.Height, 4, 1, f);
+        fwrite(clip, 4, 4, f);
+        for (uint32_t r = 0; r < d.Height; r++)
+            fwrite((const uint8_t *)m.pData + (size_t)r * m.RowPitch, 4, d.Width, f);
+        fclose(f);
+        fprintf(stderr, "[GPU] d3d11: offscreen picture written to %s (%ux%u)%c", s_off_dump_path,
+                d.Width, d.Height, 10);
+    }
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+    ID3D11Texture2D_Release(st);
+}
+
+static void d3d_host_offscreen(const uint32_t *p)
+{
+    static const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    if (p[0]) {
+        int si, zi;
+        if (s_off.on)
+            return;
+        si = surface_current();
+        zi = si >= 0 ? zeta_current(0, s_surf[si].scaled, s_surf[si].boost,
+                                    s_surf[si].tw, s_surf[si].th) : -1;
+        if (zi < 0 || !off_fit(si, zi)) {
+            s_stat.off_skipped++;
+            return;
+        }
+        s_off.si = si;
+        s_off.zi = zi;
+        s_off.addr = s_surf[si].addr;
+        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_off.rtv, clear);
+        ID3D11DeviceContext_ClearDepthStencilView(s_ctx, s_off.dsv,
+                D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        off_swap(1);
+        s_off.on = 1;
+        if (g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     host offscreen picture on, for %08X%c",
+                    s_off.addr, 10);
+        return;
+    }
+    if (!s_off.on)
+        return;
+    /* (Merged batches are flushed by the executor before any host method.) */
+    off_swap(0);
+    s_off.on = 0;
+    off_resolve();
+    off_dump();
+    s_off.ready = 1;
+    s_stat.off_drawn++;
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host offscreen picture off%c", 10);
+}
+
+/* For the host overlay, during its hook: the offscreen picture the frame
+ * being shown drew (NV_HOST_FX_OFFSCREEN), with alpha, and where to lay it
+ * so it lines up with that frame: uv the part of it (0..1: left, top,
+ * right, bottom), dst the rectangle on the overlay's target (pixels, the
+ * same order). 0 when this frame drew none. */
+int xbox_GpuOffscreenImage(void **srv, float uv[4], float dst[4])
+{
+    if (!s_off.show || !s_off.out_srv || !s_map_ok || s_shown < 0
+        || s_surf[s_shown].addr != s_off.addr || !s_off.w || !s_off.h)
+        return 0;
+    *srv = s_off.out_srv;
+    uv[0] = s_map_src[0] / (float)s_off.w;
+    uv[1] = s_map_src[1] / (float)s_off.h;
+    uv[2] = (s_map_src[0] + s_map_src[2]) / (float)s_off.w;
+    uv[3] = (s_map_src[1] + s_map_src[3]) / (float)s_off.h;
+    dst[0] = s_map_dst[0];
+    dst[1] = s_map_dst[1];
+    dst[2] = s_map_dst[0] + s_map_dst[2];
+    dst[3] = s_map_dst[1] + s_map_dst[3];
+    return 1;
+}
+
+/* For the host overlay, during its hook: where the frame being shown lies
+ * on the overlay's target (pixels: left, top, right, bottom); 0 when none
+ * is. A spot there is a guest frame spot: (x - left) / (right - left) of
+ * the frame's width. */
+int xbox_GpuShownRect(float dst[4])
+{
+    if (!s_map_ok || s_shown < 0)
+        return 0;
+    dst[0] = s_map_dst[0];
+    dst[1] = s_map_dst[1];
+    dst[2] = s_map_dst[0] + s_map_dst[2];
+    dst[3] = s_map_dst[1] + s_map_dst[3];
+    return 1;
+}
+
 static void d3d_host_effect(uint32_t id, const uint32_t *p)
 {
     DofParams dp;
     int si, zi;
 
+    if (id == NV_HOST_FX_OFFSCREEN) {
+        d3d_host_offscreen(p);
+        return;
+    }
     if (id == NV_HOST_FX_WATER_COPY) {
         d3d_host_water_copy(p);
         return;
@@ -11466,6 +11804,23 @@ int xbox_RenderScaleSize(unsigned *w, unsigned *h)
 void *xbox_GpuOverlayTarget(void)
 {
     return NULL;
+}
+
+int xbox_GpuOffscreenImage(void **srv, float uv[4], float dst[4])
+{
+    (void)srv; (void)uv; (void)dst;
+    return 0;
+}
+
+int xbox_GpuShownRect(float dst[4])
+{
+    (void)dst;
+    return 0;
+}
+
+void xbox_GpuOffscreenDump(const char *path)
+{
+    (void)path;
 }
 
 int xbox_HdrStepOn(void)
