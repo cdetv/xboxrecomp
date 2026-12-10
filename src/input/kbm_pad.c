@@ -401,6 +401,7 @@ static void mouse_turn(ULONGLONG t, float add_x, float add_y, float *tx,
 
 /* The weapon-wheel mode: the mouse as a position on the left stick. */
 static float s_wx, s_wy;
+static float s_wkx, s_wky;      /* the left stick's keys as they were last frame (wheel open) */
 static ULONGLONG s_wheel_since, s_wheel_until;
 
 /* The spinning left stick: its angle (turns, 0 = up) and when it was last
@@ -554,18 +555,28 @@ int xbox_KbmState(XBOX_INPUT_STATE *pState)
     if (wheel_mode) {
         float r = WHEEL_RADIUS / (m.sens_x > 0.05f ? m.sens_x : 0.05f);
         float len;
-        if (!s_wheel_since)
+        if (!s_wheel_since) {
             s_wheel_since = t;
+            s_wkx = lx;                 /* keys held when it opened (walking): not a pick */
+            s_wky = ly;
+        }
         s_wx += (float)dx / r;
         s_wy -= (float)dy / r;
-        /* The left stick's keys put the point at their direction, and it stays
-         * there when they are let go, as the mouse's does: a wheel that picks
-         * when its key is released then gets what the keys showed (Conker's
-         * grenade kinds, 2026-12-05: released keys left nothing picked). */
-        if (lx != 0.0f || ly != 0.0f) {
+        /* The left stick's keys put the point at their direction when that
+         * direction changes, and it stays there when they are let go, as the
+         * mouse's does: a wheel that picks when its key is released then gets
+         * what the keys showed (Conker's grenade kinds, 2026-12-05: released
+         * keys left nothing picked). Only on a change: keys held all along
+         * (W while walking) set the point every frame and the mouse could not
+         * move it (Conker's to-do 415, 2026-12-10: the wheel ignored the mouse
+         * "if you are holding any other key with it (such as W/A/S/D while
+         * moving"). */
+        if ((lx != s_wkx || ly != s_wky) && (lx != 0.0f || ly != 0.0f)) {
             s_wx = lx;
             s_wy = ly;
         }
+        s_wkx = lx;
+        s_wky = ly;
         len = sqrtf(s_wx * s_wx + s_wy * s_wy);
         if (len > 1.0f) {
             s_wx /= len;
