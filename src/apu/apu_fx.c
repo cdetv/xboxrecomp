@@ -37,6 +37,8 @@
  *                                effect's state words at the load
  *   RECOMP_APU_FX_OFF=<kind>[,..] gain, mixer, filter, reverb: not run;
  *                                crosstalk: run without its cross term
+ *   RECOMP_APU_SUBWOOFER=<gain>  the subwoofer mix until the first
+ *                                xbox_ApuSetSubwoofer (default 0: off)
  *
  * Based on yacineolivier-maker/ConkerLR-Recomp sdk/runtime/xdk/dsp_image.cpp
  * (commit 2013160), ported to C. Left out: the image cipher (DirectSound has
@@ -112,6 +114,7 @@ static float limit(float x) { return x > 1.0f ? 1.0f : x < -1.0f ? -1.0f : x; }
 /* ── Switches ───────────────────────────────────────────────────────────── */
 
 static int s_cfg, s_full, s_log, s_off, s_hrtf_norm, s_out_start, s_surround;
+static float s_sub_start;          /* RECOMP_APU_SUBWOOFER: the subwoofer mix's gain */
 static const char *const k_out[4] = {
     "stereo", "headphones (no speaker crosstalk)", "5.1 surround",
     "mono (both sides the same, no speaker crosstalk)"
@@ -140,6 +143,10 @@ static void cfg(void)
     s_surround = s_out_start == APU_OUTPUT_SURROUND;
     s_hrtf_norm = n && atoi(n) != 0;
     s_log = (l && *l) ? atoi(l) : 0;
+    n = getenv("RECOMP_APU_SUBWOOFER");
+    s_sub_start = (n && *n) ? (float)atof(n) : 0.0f;
+    if (!(s_sub_start > 0.0f))
+        s_sub_start = 0.0f;
     if (o && *o)
         for (int k = 1; k < FX_KINDS; k++)
             if (strstr(o, k_kind[k]))
@@ -792,6 +799,7 @@ void xbox_ApuSetAudioMode(int processing, int output)
 }
 
 static void take_room(void);
+static void take_sub(uint32_t frame);
 
 void apu_fx_frame_begin(void)
 {
@@ -800,6 +808,7 @@ void apu_fx_frame_begin(void)
     cfg();
     take_output(frame);
     take_room();
+    take_sub(frame);
     want = (s_surround || (s_req >= 0 ? s_req : s_full)) && s_fx_count > 0;
     s_w0 = s_w1;
     if (want != s_on) {
@@ -818,10 +827,13 @@ void apu_fx_frame_begin(void)
     s_w1 = s_on ? 1.0f - (float)s_xf / XF_FRAMES : (float)s_xf / XF_FRAMES;
 }
 
+static float s_sub_to, s_sub_g0, s_sub_g1;   /* frame thread: the subwoofer mix's target, gain at this frame's start, end */
+
 int apu_fx_wanted(void)
 {
     cfg();
-    return s_fx_count > 0 && (s_on || s_w0 > 0.0f || s_w1 > 0.0f || s_log || s_room);
+    return s_fx_count > 0 && (s_on || s_w0 > 0.0f || s_w1 > 0.0f || s_log || s_room ||
+                              s_sub_to > 0.0f || s_sub_g1 > 0.0f);
 }
 
 int apu_fx_full(void)
@@ -911,6 +923,114 @@ static void take_room(void)
     s_room = on;
     s_wet_to = on ? strength : 1.0f;
     s_room_new = 1;
+}
+
+/* The subwoofer mix (xbox_ApuSetSubwoofer, apu.h; Conker to-do 446): the
+ * effects image's LFE speaker (bin 3: the 3D voices' LFE sends plus mixers
+ * 6-8's fold of their HRTF ears; full range, as on the console, whose Dolby
+ * Digital encoder band-limits it) cut to bass by a 4th-order Butterworth low
+ * pass at 120 Hz, for a two-channel output to add to both sides (apu_dsp.c).
+ * The console's stereo leaves the LFE out, so 0 (off) is the default. 2.1
+ * speakers hand the bass of both sides to their subwoofer: at 0.5 a side it
+ * gets the LFE at unity, at 1.58 +10 dB (Dolby Digital's LFE level). A change
+ * glides over XF_FRAMES frames. RECOMP_APU_FX_LOG adds the low-passed LFE's
+ * level every 5 s. */
+static volatile float s_sub_req = -1.0f;   /* asked: the gain a side, -1 = not yet */
+static double s_sub_z[2][2];               /* the two sections' state (transposed direct form II) */
+static double s_sub_b[2][3], s_sub_a[2][2];
+static int s_sub_ready;
+
+void apu_fx_set_subwoofer(float gain)
+{
+    s_sub_req = gain > 0.0f ? (gain > 4.0f ? 4.0f : gain) : 0.0f;
+}
+
+/* xbox_ApuSetSubwoofer (apu.h): the DLL's side. */
+void xbox_ApuSetSubwoofer(float gain)
+{
+    apu_fx_set_subwoofer(gain);
+}
+
+/* Frame thread, a frame's start: the gain asked, and the glide towards it. */
+static void take_sub(uint32_t frame)
+{
+    float to = s_sub_req, step, d;
+    if (to < 0.0f)
+        to = s_sub_start;
+    if (to != s_sub_to) {
+        if (to > 0.0f)
+            fprintf(stderr, "[APUFX] subwoofer mix -> gain %.2f (%+.1f dB) a side: the LFE below"
+                    " 120 Hz on both sides of a two-channel output (fade %d ms) at APU frame %u\n",
+                    to, 20.0f * log10f(to), XF_FRAMES * APU_FX_FRAME / 48, frame);
+        else
+            fprintf(stderr, "[APUFX] subwoofer mix -> off (fade %d ms) at APU frame %u\n",
+                    XF_FRAMES * APU_FX_FRAME / 48, frame);
+        s_sub_to = to;
+    }
+    s_sub_g0 = s_sub_g1;
+    step = (s_sub_to > s_sub_g0 ? s_sub_to : s_sub_g0) / XF_FRAMES;
+    d = s_sub_to - s_sub_g0;
+    s_sub_g1 = fabsf(d) <= step ? s_sub_to : s_sub_g0 + (d > 0.0f ? step : -step);
+}
+
+/* RBJ low passes at 120 Hz (48 kHz) with the Q of a 4th-order Butterworth's
+ * two sections: -3 dB at 120 Hz, -24 dB an octave above. */
+static void sub_coeffs(void)
+{
+    static const double q[2] = { 0.54119610014619698, 1.3065629648763766 };
+    const double w = 2.0 * 3.14159265358979323846 * 120.0 / 48000.0;
+    const double c = cos(w), s = sin(w);
+    for (int k = 0; k < 2; k++) {
+        double al = s / (2.0 * q[k]), a0 = 1.0 + al;
+        s_sub_b[k][0] = (1.0 - c) / 2.0 / a0;
+        s_sub_b[k][1] = (1.0 - c) / a0;
+        s_sub_b[k][2] = (1.0 - c) / 2.0 / a0;
+        s_sub_a[k][0] = -2.0 * c / a0;
+        s_sub_a[k][1] = (1.0 - al) / a0;
+    }
+    s_sub_ready = 1;
+}
+
+int apu_fx_sub(const float lfe[APU_FX_FRAME], float out[APU_FX_FRAME])
+{
+    if (s_sub_g0 <= 0.0f && s_sub_g1 <= 0.0f) {
+        memset(s_sub_z, 0, sizeof s_sub_z);   /* off: from silence next time */
+        return 0;
+    }
+    if (!s_sub_ready)
+        sub_coeffs();
+    for (int i = 0; i < APU_FX_FRAME; i++) {
+        double x = lfe[i];
+        for (int k = 0; k < 2; k++) {
+            double y = s_sub_b[k][0] * x + s_sub_z[k][0];
+            s_sub_z[k][0] = s_sub_b[k][1] * x - s_sub_a[k][0] * y + s_sub_z[k][1];
+            s_sub_z[k][1] = s_sub_b[k][2] * x - s_sub_a[k][1] * y;
+            x = y;
+        }
+        out[i] = (float)x * (s_sub_g0 + (s_sub_g1 - s_sub_g0) * (float)(i + 1) / APU_FX_FRAME);
+        if (s_log) {                            /* RECOMP_APU_FX_LOG: what it carries, every 5 s */
+            static double e_lp, e_in;
+            static float pk;
+            static int n;
+            e_lp += x * x;
+            e_in += (double)lfe[i] * lfe[i];
+            if (fabs(x) > pk)
+                pk = (float)fabs(x);
+            if (++n >= 48000 * 5) {
+                fprintf(stderr, "[APUFX] subwoofer mix 5 s: the LFE below 120 Hz rms %.1f dBFS, peak %.3f"
+                        " (the LFE whole: rms %.1f dBFS), before the gain\n",
+                        10.0 * log10(e_lp / n + 1e-20), pk, 10.0 * log10(e_in / n + 1e-20));
+                e_lp = e_in = 0.0;
+                pk = 0.0f;
+                n = 0;
+            }
+        }
+    }
+    for (int k = 0; k < 2; k++)                 /* silence: no denormals in the state */
+        for (int j = 0; j < 2; j++)
+            if (fabs(s_sub_z[k][j]) < 1e-30)
+                s_sub_z[k][j] = 0.0;
+    return 1;
 }
 
 /* The game's listener as the reverb's (always taken, played only while no

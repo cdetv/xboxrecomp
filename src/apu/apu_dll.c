@@ -95,5 +95,6 @@ int xemu_apu_connect(const ApuHost *host, ApuApi *api)
     api->speaker_test       = xbox_ApuSpeakerTest;
     api->output_channels    = xbox_ApuOutputChannels;
     api->set_room_reverb    = xbox_ApuSetRoomReverb;
+    api->set_subwoofer      = xbox_ApuSetSubwoofer;
     return 1;
 }
