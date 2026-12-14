@@ -87,6 +87,11 @@ void apu_fx_set_subwoofer(float gain);
  * filter's history stays whole. */
 int apu_fx_sub(const float lfe[APU_FX_FRAME], float out[APU_FX_FRAME]);
 
+/* Frame thread, six-channel output: lfe (the chain's LFE speaker) cut to
+ * below 120 Hz in place, as the console's Dolby Digital encoder did.
+ * Called every 5.1 frame, so the filter's history stays whole. */
+void apu_fx_lfe_cut(float lfe[APU_FX_FRAME]);
+
 #ifdef __cplusplus
 }
 #endif

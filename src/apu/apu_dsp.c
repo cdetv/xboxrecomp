@@ -518,6 +518,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
         apu_fx_run(mixbins, spk);
         if (apu_out_channels() != 6)
             sub = apu_fx_sub(spk[3], sub_s);
+        else
+            apu_fx_lfe_cut(spk[3]);   /* to-do 448: the console's 120 Hz LFE */
         if (apu_fx_room_wet(wet)) {
             const float h = 0.70710678f;
             if (room_gain < 0.0f) {

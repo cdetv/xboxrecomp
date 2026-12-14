@@ -1033,6 +1033,42 @@ int apu_fx_sub(const float lfe[APU_FX_FRAME], float out[APU_FX_FRAME])
     return 1;
 }
 
+/* 5.1's LFE channel band-limited as the console's Dolby Digital encoder did
+ * (Conker to-do 448): the chain's LFE speaker is a full-range copy of every
+ * 3D voice's LFE send (69 % of It's War's beach above 120 Hz), so six
+ * channels get the subwoofer mix's 120 Hz low pass, with a history of its
+ * own. RECOMP_APU_LFE_FULL=1 keeps the full range (A/B tests). */
+static double s_lfe_z[2][2];
+
+void apu_fx_lfe_cut(float lfe[APU_FX_FRAME])
+{
+    static int full = -1;
+    if (full < 0) {
+        const char *e = getenv("RECOMP_APU_LFE_FULL");
+        full = (e && *e == '1') ? 1 : 0;
+        fprintf(stderr, "[APUFX] 5.1 LFE: %s\n",
+                full ? "full range (RECOMP_APU_LFE_FULL=1)" : "low pass at 120 Hz, as the console's encoder");
+    }
+    if (full)
+        return;
+    if (!s_sub_ready)
+        sub_coeffs();
+    for (int i = 0; i < APU_FX_FRAME; i++) {
+        double x = lfe[i];
+        for (int k = 0; k < 2; k++) {
+            double y = s_sub_b[k][0] * x + s_lfe_z[k][0];
+            s_lfe_z[k][0] = s_sub_b[k][1] * x - s_sub_a[k][0] * y + s_lfe_z[k][1];
+            s_lfe_z[k][1] = s_sub_b[k][2] * x - s_sub_a[k][1] * y;
+            x = y;
+        }
+        lfe[i] = (float)x;
+    }
+    for (int k = 0; k < 2; k++)
+        for (int j = 0; j < 2; j++)
+            if (fabs(s_lfe_z[k][j]) < 1e-30)
+                s_lfe_z[k][j] = 0.0;
+}
+
 /* The game's listener as the reverb's (always taken, played only while no
  * room reverb is set), then a new room reverb. */
 static void take_listener(void)
