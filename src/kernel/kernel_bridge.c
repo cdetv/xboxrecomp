@@ -3314,6 +3314,28 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
     int i, free_slot = -1;
     uint32_t was_set = 0;
 
+    /* A positive DueTime is an absolute time on the clock KeQuerySystemTime
+     * gives the title (100 ns since 1601), not "now": a timer re-armed each
+     * time for "the last due time + 20 ms" (Conker's voice engine, XHV) fired
+     * at once over and over. RECOMP_TIMER_ABSOLUTE=0: as before (no delay). */
+    if (due_100ns > 0) {
+        static int abs_on = -1, said;
+        if (abs_on < 0) {
+            const char *e = getenv("RECOMP_TIMER_ABSOLUTE");
+            abs_on = !(e && *e == '0');
+        }
+        if (abs_on) {
+            LARGE_INTEGER now;
+            xbox_KeQuerySystemTime(&now);
+            delay_ms = due_100ns > now.QuadPart ? (due_100ns - now.QuadPart) / 10000 : 0;
+        }
+        if (said < 4) {
+            said++;
+            fprintf(stderr, "[KTIMER] absolute due time: timer 0x%08X fires in %lld ms (dpc 0x%08X)%s\n",
+                    timer_va, delay_ms, dpc_va, abs_on ? "" : " (RECOMP_TIMER_ABSOLUTE=0: at once)");
+        }
+    }
+
     if (!g_timer_started) {
         InitializeCriticalSection(&g_timer_lock);
         g_timer_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
