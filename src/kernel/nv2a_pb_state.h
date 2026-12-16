@@ -17,6 +17,7 @@
 #ifndef NV2A_PB_STATE_H
 #define NV2A_PB_STATE_H
 
+#include <math.h>
 #include <stdint.h>
 #include "nv2a_combiner.h"
 #include "nv2a_vsh_interp.h"
@@ -225,6 +226,16 @@ extern int g_pb_ftrace;
 static inline int tex_size_from_format(uint32_t fmt)
 {
     return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+}
+
+/* A vertex's clip-space w to multiply back into its position. The Xbox D3D epilogue divides by it with the program's
+ * rcc, whose result stops at 1.884467e19: for a w of 0 (a corner exactly level with the eye: Conker's mist box seen at
+ * 45 degrees) the position is clip * 1.884467e19, and times 0 it was the origin, which takes the whole triangle with
+ * it. Times the least w the rcc can have meant it is the clip position again. The sign is the rcc's. */
+static inline float pb_w_away0(float w)
+{
+    const float least = 1.0f / 1.884467e19f;
+    return fabsf(w) >= least || w != w ? w : copysignf(least, w);
 }
 
 /* Bytes per pixel of the current colour surface. */
