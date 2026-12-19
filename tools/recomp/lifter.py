@@ -1046,6 +1046,14 @@ def _make_cmovcc_cond(cmov_mnemonic, flag_setter, flag_ops):
     return None
 
 
+# FCMOVcc reads the same EFLAGS conditions as CMOVcc, under names of its own.
+_FCMOV_AS_CMOV = {
+    "fcmovb": "cmovb", "fcmove": "cmove", "fcmovbe": "cmovbe",
+    "fcmovu": "cmovp", "fcmovnb": "cmovae", "fcmovne": "cmovne",
+    "fcmovnbe": "cmova", "fcmovnu": "cmovnp",
+}
+
+
 # ── Pattern matching for flag-setter + jcc ────────────────────
 
 def _emit_cond_goto(cond_expr, jcc, desc, target, lifter):
@@ -3607,6 +3615,22 @@ class Lifter:
                         f"({int_type})recomp_fist(fp_top(), g_fp_control_word, {size * 8});{pop} /* {m} */"]
             return [f"/* {m} {insn.op_str} */"]
 
+        if m == "fisttp" and ops and ops[0].type == "mem":
+            # SSE3's FISTTP: FISTP that always rounds toward zero (RC = 3).
+            size = ops[0].mem_size
+            int_type = {2: "int16_t", 4: "int32_t", 8: "int64_t"}.get(
+                size, "int32_t")
+            return [f"{_smem_accessor(size)}({_fmt_mem(ops[0])}) = "
+                    f"({int_type})recomp_fist(fp_top(), 0x0F7F, {size * 8});"
+                    " fp_pop(); /* fisttp */"]
+        if m in ("ficom", "ficomp") and ops and ops[0].type == "mem":
+            rhs = (f"(double){_smem_accessor(ops[0].mem_size)}"
+                   f"({_fmt_mem(ops[0])})")
+            pops = " fp_pop();" if m == "ficomp" else ""
+            return [f"g_fp_cmp = RECOMP_FCMP(fp_top(), {rhs});"
+                    " g_fp_cc = RECOMP_FCMP_CC(g_fp_cmp);"
+                    f"{pops} /* {m} {insn.op_str} */"]
+
         if m in ("fadd", "faddp", "fsub", "fsubp", "fsubr", "fsubrp",
                  "fmul", "fmulp", "fdiv", "fdivp", "fdivr", "fdivrp",
                  "fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr"):
@@ -3858,7 +3882,21 @@ class Lifter:
             step = "1u" if m == "fincstp" else "7u"
             return [f"g_fp_top = (g_fp_top + {step}) & 7u; /* {m} */"]
 
-        return [f"/* FPU: {m} {insn.op_str} */"]
+        if m == "fxtract":
+            # st0 becomes its exponent, then the significand (signed, 1 to 2)
+            # is pushed. Dropped, the pop that follows took a value too many
+            # (Conker's voice codec: its log2 came out as garbage).
+            return ["{ double _m, _e = recomp_fxtract(fp_top(), &_m);"
+                    " fp_top() = _e; fp_push(_m); } /* fxtract */"]
+        if m == "ffree":
+            return [f"/* ffree {insn.op_str}: tags are not modelled */"]
+        if m in ("fnclex", "fclex"):
+            return [f"/* {m}: exception flags are not modelled */"]
+
+        # Anything else is logged when it is reached. Until 15 Dec 2026 this
+        # was a bare comment: the instruction vanished without a trace, which
+        # is what RECOMP_UNIMPL exists to prevent everywhere else.
+        return self._unimplemented(insn, m)
 
 
 def _is_rep_compare(insn):
@@ -4006,6 +4044,21 @@ def lift_basic_block(lifter, bb, flag_state=None):
                     f"if ({cond}) "
                     + _fmt_operand_write(curr.operands[0], src)
                     + f" /* {curr.mnemonic} */")
+                i += 1
+                continue
+
+        # fcmovcc st(0), st(i): the x87 move on the same conditions. It fell to
+        # the "FPU:" comment at the end of _lift_fpu and never moved (Conker's
+        # voice codec keeps a running maximum with `fcomi; fcmovnbe`).
+        if (curr.mnemonic in _FCMOV_AS_CMOV and last_flag_setter
+                and curr.operands and curr.operands[-1].type == "reg"):
+            cond = _make_cmovcc_cond(
+                _FCMOV_AS_CMOV[curr.mnemonic], last_flag_setter, last_flag_ops)
+            if cond:
+                src = lifter._st_expr(
+                    lifter._st_index(curr.operands[-1].reg))
+                stmts.append(f"if ({cond}) fp_top() = {src};"
+                             f" /* {curr.mnemonic} {curr.op_str} */")
                 i += 1
                 continue
 

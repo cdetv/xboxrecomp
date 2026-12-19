@@ -607,9 +607,11 @@ static const char s_hlsl_fill[] =
  * epilogue leaves them), so a triangle loses what the CPU path cut off
  * whether or not the depth clip is on. A vertex that is not finite goes to
  * NaN everywhere, which the rasteriser drops with its triangles, as
- * mark_unclipped drops them. The position is precise: two programs that
- * compute it the same way must give the same depth (layered passes test
- * LEQUAL against the base pass), so no fusing or reordering. */
+ * mark_unclipped drops them. A w of 0 (a corner level with the eye) counts as
+ * the least the program's own rcc can have divided by (pb_w_away0): times 0
+ * the position was gone and its triangles with it. The position is precise:
+ * two programs that compute it the same way must give the same depth (layered
+ * passes test LEQUAL against the base pass), so no fusing or reordering. */
 static const char s_hlsl_vsh_head[] = NV2A_D3D11_HLSL_COMMON;
 /* The vertex both drawing entries hand on (the bytes of s_hlsl_vsh_draw are
  * the disk cache's key: change them and every shader compiles again). */
@@ -632,6 +634,8 @@ NV2A_D3D11_HLSL_VG
 "  r = vsh_prog(v);\n"
 "  {\n"
 "    precise float w = r.pos.w;\n"
+"    if (vsh_abs(w) < 5.30654e-20)        /* pb_w_away0 */\n"
+"      w = (asuint(w) & 0x80000000u) ? -5.30654e-20 : 5.30654e-20;\n"
 "    precise float4 p = float4((r.pos.x * rt.x + rt.z) * w,\n"
 "                              (r.pos.y * rt.y + rt.w) * w,\n"
 "                              r.pos.z * zsc.x * w, w);\n"
@@ -670,6 +674,8 @@ NV2A_D3D11_HLSL_VG
 "  {\n"
 "    float s = (fl & 1u) ? r.pts : zsc.y;\n"
 "    precise float w = r.pos.w;\n"
+"    if (vsh_abs(w) < 5.30654e-20)        /* pb_w_away0 */\n"
+"      w = (asuint(w) & 0x80000000u) ? -5.30654e-20 : 5.30654e-20;\n"
 "    precise float x, y;\n"
 "    if (!(s >= 1.0)) s = 1.0;\n"
 "    s = min(s, 2047.0);\n"
@@ -815,6 +821,8 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "  r = vsh_prog(v);\n"
 "  {\n"
 "    precise float w = r.pos.w;\n"
+"    if (vsh_abs(w) < 5.30654e-20)        /* pb_w_away0 */\n"
+"      w = (asuint(w) & 0x80000000u) ? -5.30654e-20 : 5.30654e-20;\n"
 "    precise float4 p = float4((r.pos.x * rt.x + rt.z) * w,\n"
 "                              (r.pos.y * rt.y + rt.w) * w,\n"
 "                              r.pos.z * zsc.x * w, w);\n"

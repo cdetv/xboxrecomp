@@ -499,8 +499,14 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      * Standard's slice is the monitor mix the VP left there (or the table's
      * mix). With only RECOMP_APU_FX_LOG it runs for its log and plays
      * nothing. */
-    int full = 0, room = 0;
+    int full = 0, room = 0, sub = 0;
     float full_l[NUM_SAMPLES_PER_FRAME], full_r[NUM_SAMPLES_PER_FRAME];
+    /* The subwoofer mix (xbox_ApuSetSubwoofer, Conker to-do 446): the
+     * chain's LFE speaker below 120 Hz, added to both sides of a
+     * two-channel output at the end (whatever the processing, so a switch
+     * or its crossfade carries it unchanged), at Full DSP's output gain like
+     * the speakers it sits under. 5.1 on six channels plays its own LFE. */
+    float sub_s[NUM_SAMPLES_PER_FRAME];
     /* Room reverb in Standard (xbox_ApuSetRoomReverb, Conker to-do 232): the
      * reverb's wet output folded as Full DSP folds its speakers, at Full
      * DSP's output gain (Standard's level in play), added to Standard's
@@ -510,6 +516,10 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
         static float gain = -1.0f, lfe, room_gain = -1.0f;
         float spk[APU_FX_SPEAKERS][APU_FX_FRAME], wet[4][APU_FX_FRAME];
         apu_fx_run(mixbins, spk);
+        if (apu_out_channels() != 6)
+            sub = apu_fx_sub(spk[3], sub_s);
+        else
+            apu_fx_lfe_cut(spk[3]);   /* to-do 448: the console's 120 Hz LFE */
         if (apu_fx_room_wet(wet)) {
             const float h = 0.70710678f;
             if (room_gain < 0.0f) {
@@ -673,6 +683,21 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             for (int c = 0; c < 2; c++) {
                 float x = d->monitor.frame_buf[off + i][c]
                         + (c ? room_r[i] : room_l[i]) * 32767.0f;
+                x = x > 32767.0f ? 32767.0f : x < -32768.0f ? -32768.0f : x;
+                d->monitor.frame_buf[off + i][c] = (int16_t)lrintf(x);
+            }
+        }
+    }
+    if (sub) {
+        static float sub_gain = -1.0f;   /* RECOMP_APU_DSP_GAIN_DB, as the fold's */
+        if (sub_gain < 0.0f) {
+            const char *e = getenv("RECOMP_APU_DSP_GAIN_DB");
+            sub_gain = powf(10.0f, ((e && *e) ? (float)atof(e) : -8.5f) / 20.0f) * 32767.0f;
+        }
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            float s = sub_s[i] * sub_gain;
+            for (int c = 0; c < 2; c++) {
+                float x = d->monitor.frame_buf[off + i][c] + s;
                 x = x > 32767.0f ? 32767.0f : x < -32768.0f ? -32768.0f : x;
                 d->monitor.frame_buf[off + i][c] = (int16_t)lrintf(x);
             }

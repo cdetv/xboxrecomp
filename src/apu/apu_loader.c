@@ -244,3 +244,8 @@ void xbox_ApuSetRoomReverb(const void *listener48, float strength)
 {
     if (apu()) s_apu->set_room_reverb(listener48, strength);
 }
+
+void xbox_ApuSetSubwoofer(float gain)
+{
+    if (apu()) s_apu->set_subwoofer(gain);
+}

@@ -36,8 +36,8 @@ extern "C" {
 
 /* Raised whenever either table changes shape; a DLL built for another
  * version refuses to connect rather than call through a wrong table. */
-#define APU_HOST_VERSION 5   /* 2: set_i3dl2_listener (Full DSP); 3: set_audio_mode; 4: speaker test;
-                                5: set_room_reverb */
+#define APU_HOST_VERSION 6   /* 2: set_i3dl2_listener (Full DSP); 3: set_audio_mode; 4: speaker test;
+                                5: set_room_reverb; 6: set_subwoofer */
 
 /* One delivery of the APU interrupt to the guest's service routine:
  * isr_prepare fills it, isr_call runs it, isr_release gives back what
@@ -103,6 +103,7 @@ typedef struct ApuApi {
     int      (*speaker_test)(int speaker);
     int      (*output_channels)(void);
     void     (*set_room_reverb)(const void *listener48, float strength);
+    void     (*set_subwoofer)(float gain);
 } ApuApi;
 
 /* The DLL's one export. Keeps host (it must outlive the APU) and fills api.
