@@ -330,6 +330,17 @@ static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits)
     return (int64_t)rounded;
 }
 
+/* FXTRACT: the operand's exponent as a value (returned) and its significand,
+ * signed, 1 <= |m| < 2. Zero gives -infinity and the zero; an infinity
+ * +infinity and itself; a NaN itself twice, as the hardware (masked). */
+static inline double recomp_fxtract(double value, double *significand) {
+    int exponent = 0;
+    if (value == 0.0) { *significand = value; return -INFINITY; }
+    if (!isfinite(value)) { *significand = value; return isnan(value) ? value : INFINITY; }
+    *significand = 2.0 * frexp(value, &exponent);
+    return (double)(exponent - 1);
+}
+
 /* ================================================================
  * ICALL trace ring buffer (for debugging indirect calls)
  * ================================================================ */

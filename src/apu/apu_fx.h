@@ -30,7 +30,8 @@ void apu_fx_set_mode(int processing, int output);
 void apu_fx_frame_begin(void);
 
 /* 1 when the frame thread should run the chain: an image is loaded and
- * Full DSP is heard (or fading) or RECOMP_APU_FX_LOG is set. */
+ * Full DSP is heard (or fading), RECOMP_APU_FX_LOG is set, or a room reverb
+ * or the subwoofer mix plays. */
 int apu_fx_wanted(void);
 
 /* 1 when Full DSP's output is heard in this frame (on, or crossfading). */
@@ -73,6 +74,23 @@ void apu_fx_set_room_reverb(const void *listener48, float strength);
 /* Standard's room reverb (frame thread, after apu_fx_run): the reverb's wet
  * output this frame (FL, FR, BL, BR); 0 when no room reverb plays. */
 int apu_fx_room_wet(float out[4][APU_FX_FRAME]);
+
+/* The subwoofer mix (xbox_ApuSetSubwoofer, apu.h; any thread): the gain a
+ * side of the low-passed LFE on a two-channel output, 0 = off. While on the
+ * chain runs in Standard too. */
+void apu_fx_set_subwoofer(float gain);
+
+/* Frame thread, after apu_fx_run: lfe (the chain's LFE speaker) below
+ * 120 Hz at the subwoofer mix's gain (gliding) into out, for both sides of
+ * a two-channel output before Full DSP's output gain; 0 = off (out
+ * untouched). Called every frame that has a two-channel output, so the
+ * filter's history stays whole. */
+int apu_fx_sub(const float lfe[APU_FX_FRAME], float out[APU_FX_FRAME]);
+
+/* Frame thread, six-channel output: lfe (the chain's LFE speaker) cut to
+ * below 120 Hz in place, as the console's Dolby Digital encoder did.
+ * Called every 5.1 frame, so the filter's history stays whole. */
+void apu_fx_lfe_cut(float lfe[APU_FX_FRAME]);
 
 #ifdef __cplusplus
 }

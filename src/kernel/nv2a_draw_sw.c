@@ -2664,7 +2664,7 @@ static void xf_to_clip(const Nv2aVshOutput *v, const float k[3],
 {
     int i;
     for (i = 0; i < 3; i++)
-        c[i] = k[i] != 0.0f ? (v->pos[i] - o[i]) / k[i] * v->pos[3] : 0.0f;
+        c[i] = k[i] != 0.0f ? (v->pos[i] - o[i]) / k[i] * pb_w_away0(v->pos[3]) : 0.0f;
 }
 
 static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float t,

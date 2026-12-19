@@ -58,6 +58,19 @@ void xbox_ApuSetI3dl2Listener(const void *listener48);
  * Any thread. */
 void xbox_ApuSetRoomReverb(const void *listener48, float strength);
 
+/* Subwoofer mix (Conker to-do 446, for 2.1 speakers): the game's LFE (the
+ * effects image's bin 3, which the console's stereo leaves out) cut to bass
+ * below 120 Hz (4th-order Butterworth) and added to both sides of a
+ * two-channel output (Stereo, Headphones, Mono, or 5.1 folded for a stereo
+ * device) at gain a side, before Full DSP's output gain: 0 = off (default),
+ * 0.5 (-6 dB) = a subwoofer that sums both sides gets it at unity (a PCM 5.1
+ * LFE channel's level), 1.58 (+4 dB) = +10 dB (Dolby Digital's LFE level);
+ * at most 4. Plays in both processings (the effects image's chain runs in
+ * Standard too while it is on); 5.1 on six speakers has its own LFE channel
+ * and gets nothing. Changes glide over ~21 ms. Until the first call
+ * RECOMP_APU_SUBWOOFER=<gain> decides. Any thread. */
+void xbox_ApuSetSubwoofer(float gain);
+
 /* How the APU's output is made (any thread; applies at the frame thread's
  * next frame, crossfaded over ~21 ms, so a switch never clicks):
  *   processing: APU_PROCESSING_STANDARD = the VP monitor mix (xemu with

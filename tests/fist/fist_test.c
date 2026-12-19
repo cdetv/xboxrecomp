@@ -19,6 +19,15 @@ int main(void) {
     uint32_t packed=0;
     for(unsigned c=0;c<4;++c) packed=(packed<<8)|(uint32_t)recomp_fist(255.5,0xf7f,64);
     CHECK(packed==0xffffffff);
+    {   /* FXTRACT: 5 = 1.25 x 2^2; the log2 idiom e + m - 1 of a fast encoder */
+        double m, e = recomp_fxtract(5.0, &m);
+        CHECK(e == 2.0 && m == 1.25);
+        e = recomp_fxtract(-0.375, &m); CHECK(e == -2.0 && m == -1.5);
+        e = recomp_fxtract(1.0, &m);    CHECK(e == 0.0 && m == 1.0);
+        e = recomp_fxtract(0.0, &m);    CHECK(e == -INFINITY && m == 0.0);
+        e = recomp_fxtract(-INFINITY, &m); CHECK(e == INFINITY && m == -INFINITY);
+        e = recomp_fxtract(NAN, &m);    CHECK(isnan(e) && isnan(m));
+    }
     puts("PASS: 16/32/64-bit stores, four guest rounding modes, ties-to-even, invalid boundaries and XML1 white color packing");
     return 0;
 }

@@ -531,6 +531,7 @@ static struct {
     uint32_t rtt_filled;                /* RTT_FILL stage binds */
     uint32_t tex_smooth;                /* stages read smoothly */
     uint32_t movie_43;                  /* movie batches drawn in 4:3 */
+    uint32_t movie_fill;                /* movie batches zoomed to the window's width */
     uint32_t movie_part;                /* movie batches in part of the frame,
                                          * left as the title draws them */
     uint32_t movie_made, movie_reused;  /* upscaled movie frames (movie_stage) */
@@ -5210,6 +5211,7 @@ static int movie_rows_paired(const Texture *t, const uint8_t *p)
 }
 
 static int movie_stretch(void);
+static int movie_fill(void);
 
 /* Whether this movie batch fills its clip (a full-screen movie): its
  * vertices' screen box covers at least 90 % of the clip both ways. Only
@@ -5272,7 +5274,7 @@ static ID3D11ShaderResourceView *movie_stage(int st, const Texture *t,
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     int si = s_rtt_target, i, paired;
-    float sx, sy, xs;
+    float sx, sy, xs, ys;
     uint32_t ow, oh;
     uint64_t hash;
     MovieTex *m = NULL;
@@ -5283,10 +5285,12 @@ static ID3D11ShaderResourceView *movie_stage(int st, const Texture *t,
         return NULL;
     sx = surf_sx(si);
     sy = surf_sy(si);
-    xs = sy < sx * 0.999f && !movie_stretch() && movie_fills_clip() ? sy
-                                                                    : sx;
+    xs = sy < sx * 0.999f && !movie_stretch() && !movie_fill()
+         && movie_fills_clip() ? sy : sx;
+    ys = sy < sx * 0.999f && !movie_stretch() && movie_fill()
+         && movie_fills_clip() ? sx : sy;   /* zoomed: as tall as it is wide */
     ow = (uint32_t)((float)t->width * xs + 0.5f);
-    oh = (uint32_t)((float)t->height * sy + 0.5f);
+    oh = (uint32_t)((float)t->height * ys + 0.5f);
     if (ow < t->width)
         ow = t->width;
     if (oh < t->height)
@@ -5870,6 +5874,25 @@ static int movie_stretch(void)
         s_movie_stretch = e && *e == '1';
     }
     return s_movie_stretch;
+}
+
+/* A movie that fills the clip zoomed instead of squeezed (xbox_SetMovieFill):
+ * scaled up to the window's width about the clip's middle, keeping its shape,
+ * its top and bottom cut by the scissor; no bars. For a screen the title builds
+ * on a movie (a menu's or a results screen's moving backdrop), where bars at the
+ * sides would show while everything over it fills the window. The title sets it
+ * while such a screen is up; "Stretch FMV" (xbox_SetMovieStretch) wins.
+ * Executor thread reads it; a change applies at the next movie batch. */
+static volatile int s_movie_fill;
+
+void xbox_SetMovieFill(int on)
+{
+    s_movie_fill = on != 0;
+}
+
+static int movie_fill(void)
+{
+    return s_movie_fill;
 }
 
 /* NV_HOST_FX_LAYOUT (nv2a_pb_state.h): while on, draws on a surface drawn
@@ -7244,7 +7267,7 @@ static void xf_to_clip(const Nv2aVshOutput *v, const float k[3],
 {
     int i;
     for (i = 0; i < 3; i++)
-        c[i] = k[i] != 0.0f ? (v->pos[i] - o[i]) / k[i] * v->pos[3] : 0.0f;
+        c[i] = k[i] != 0.0f ? (v->pos[i] - o[i]) / k[i] * pb_w_away0(v->pos[3]) : 0.0f;
 }
 
 static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float t,
@@ -8475,7 +8498,7 @@ static void d3d_draw(void)
     uint32_t n, i, nidx, bpp, bound = 0, stride = sizeof(Nv2aVshOutput);
     uint32_t offset = 0, ib_offset = 0, path, rtt;
     int strip = 0;
-    int si, st, combiners, program, zi, cut, movie43, layout;
+    int si, st, combiners, program, zi, cut, movie43, layout, moviefill = 0;
     float lay_a = 0.0f, lay_s = 1.0f, lay_gl = 0.0f, lay_gr = 0.0f;
     ID3D11BlendState *bs;
     ID3D11DepthStencilState *ds;
@@ -9029,6 +9052,10 @@ static void d3d_draw(void)
             movie43 = 0;                /* in a menu's panel: as the menu */
             s_stat.movie_part++;
         }
+        if (movie43 && movie_fill()) {
+            movie43 = 0;
+            moviefill = 1;              /* zoomed to the width (xbox_SetMovieFill) */
+        }
         layout = !movie43 && s_layout_on && wide;
     }
     if (layout) {
@@ -9207,7 +9234,17 @@ static void d3d_draw(void)
     sc.top = (LONG)to_host(g_pb.clip_y, surf_sy(si));
     sc.right = (LONG)to_host(g_pb.clip_x + g_pb.clip_w, surf_sx(si));
     sc.bottom = (LONG)to_host(g_pb.clip_y + g_pb.clip_h, surf_sy(si));
-    if (movie43) {
+    if (moviefill) {
+        /* Zoomed to the window's width (xbox_SetMovieFill): every y to
+         * cy + (y - cy) * s through the viewport, s the x scale over the y
+         * scale; the scissor stays the clip, so the top and bottom are cut. */
+        const float s = surf_sx(si) / surf_sy(si);
+        const float cy = 0.5f * (float)(sc.top + sc.bottom);
+
+        vp.TopLeftY = cy * (1.0f - s);
+        vp.Height = (float)s_surf[si].th * s;
+        s_stat.movie_fill++;
+    } else if (movie43) {
         /* Squeezed to the guest frame's shape (xbox_SetMovieStretch): every
          * x to cx + (x - cx) * s through the viewport, the scissor with it,
          * and black where the stretched picture would have been. */
@@ -10714,6 +10751,9 @@ static void d3d_report(void)
     if (s_stat.movie_43)
         fprintf(stderr, "[GPU] d3d11: %u movie batches drawn in 4:3"
                 " (xbox_SetMovieStretch)%c", s_stat.movie_43, 10);
+    if (s_stat.movie_fill)
+        fprintf(stderr, "[GPU] d3d11: %u movie batches zoomed to the window's width"
+                " (xbox_SetMovieFill)%c", s_stat.movie_fill, 10);
     if (s_stat.movie_part)
         fprintf(stderr, "[GPU] d3d11: %u movie batches in part of the frame,"
                 " not squeezed (movie_fills_clip)%c", s_stat.movie_part, 10);
