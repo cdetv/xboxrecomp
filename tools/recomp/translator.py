@@ -19,6 +19,11 @@ import re
 import struct
 import sys
 
+# Upstream 8aadd8e publishes EBP across every call and return of any function
+# that uses it or calls out. RECOMP_GEN_EBP_PUBLISH=frame (read at generation
+# time) keeps the older rule, frame owners only: an opt-in speed experiment.
+_GENERAL_EBP_PUBLISH = os.environ.get("RECOMP_GEN_EBP_PUBLISH", "all") != "frame"
+
 # Import the functions, not the VA constants: configure_from_xbe() rebinds those
 # at startup, so a by-value import would freeze the fallback layout.
 from .config import va_to_file_offset, is_code_address
@@ -3009,7 +3014,8 @@ class FunctionTranslator:
             for insn in instructions
         )
         if (has_tail_jump or fallthrough_target is not None
-                or any(insn.mnemonic == "call" for insn in instructions)):
+                or (_GENERAL_EBP_PUBLISH
+                    and any(insn.mnemonic == "call" for insn in instructions))):
             used_regs.add("ebp")
 
 
@@ -3219,7 +3225,11 @@ class FunctionTranslator:
         self.lifter.needs_cf = has_carry
         # EBP is also a general register in frame-pointer-omitted code, so any
         # function that uses it or calls out publishes it, not only frame owners.
-        self.lifter.publishes_ebp = "ebp" in used_regs
+        # RECOMP_GEN_EBP_PUBLISH=frame: only frame owners, as before upstream's
+        # 8aadd8e (a speed experiment: the general publish is two thread-local
+        # stores at every call and return).
+        self.lifter.publishes_ebp = ("ebp" in used_regs if _GENERAL_EBP_PUBLISH
+                                     else self._func_owns_a_frame(instructions))
 
         # SSE and MMX are architectural state, declared globally by the
         # runtime exactly like the GPRs and the x87 stack. Declaring either
