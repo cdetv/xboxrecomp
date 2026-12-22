@@ -193,6 +193,9 @@ int  xbox_InputGyroTake(DWORD dwPort, float *yaw, float *pitch);
 /* The light bar of the pad that plays dwPort (to-do 499; a DualSense / DualShock 4 through SDL): on with 0xRRGGBB, or
  * off = the pad's own player colour back. Any thread; sent by SDL's thread on a change. */
 void xbox_InputSetLight(DWORD dwPort, int on, unsigned rgb);
+/* The adaptive right trigger of the pad that plays dwPort (to-do 500; a DualSense): Sony's 11 effect bytes, 0x05 =
+ * off; sent by SDL's thread on a change. */
+void xbox_InputSetTrigger(DWORD dwPort, const unsigned char effect[11]);
 /** Its turn speed now (degrees a second) and XBOX_GYRO_* flags (0: none),
  *  for a host menu's meter. */
 int  xbox_InputGyroRate(DWORD dwPort, float *yaw, float *pitch);

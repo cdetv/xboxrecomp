@@ -37,6 +37,8 @@ void     xbox_SdlPadRumble(int n, WORD low, WORD high);
 /** Pad n's light bar (a DualSense or DualShock 4): on with 0xRRGGBB, or off = the pad's own player colour back;
  *  handed to SDL's thread, sent on a change. Pads without a light bar ignore it. */
 void     xbox_SdlPadLight(int n, int on, unsigned rgb);
+/** Pad n's adaptive right trigger (a DualSense): Sony's 11 effect bytes (0x05 = off), sent on a change; NULL = none. */
+void     xbox_SdlPadTrigger(int n, const unsigned char effect[11]);
 /** Every pad's motors off now, from any thread (the process is ending). */
 void     xbox_SdlPadsStopRumble(void);
 /** Gyro (xinput_xbox.h's xbox_InputGyro* by port): degrees turned since

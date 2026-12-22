@@ -49,6 +49,7 @@ typedef struct {
     char          name[96];
     LONG          rumble_sent;  /* SDL thread only: last speeds given SDL */
     LONG          light_sent;   /* SDL thread only: the light last given SDL (LIGHT_ON | rgb), 0 = SDL's own */
+    unsigned char trig_sent[11];  /* SDL thread only: the right trigger's effect last given SDL (all 0 = none sent) */
     ULONGLONG     rumble_at;    /* SDL thread only: when */
     /* Gyro (SDL thread only): the library's object (calibration, gravity),
      * the last accelerometer sample (g), the last gyro sample's sensor time
@@ -98,6 +99,29 @@ static volatile LONG g_rumble[SDL_PADS_MAX];
  * nothing resets a pad's light when the game closes. Sent by the SDL thread on a change only (each is a report). */
 static volatile LONG g_light[SDL_PADS_MAX];
 #define LIGHT_ON 0x01000000
+
+/* A DualSense's adaptive right trigger (the title's to-do 500): the 11 effect bytes the title wants on pad n (Sony's
+ * modes: 0x05 off, 0x21 feedback, 0x25 weapon, 0x26 vibration), handed over under g_lock and sent by SDL's thread on
+ * a change only, through SDL_SendGamepadEffect as the effects report (enable bit 0x04 = the right trigger, bytes
+ * 10-20 its effect; the left trigger left alone). Only to PS5 pads; the way out sends "off" (nothing resets it). */
+static unsigned char g_trig[SDL_PADS_MAX][11];
+
+static void trig_send(int n)
+{
+    unsigned char want[11], e[32];
+    AcquireSRWLockShared(&g_lock);
+    memcpy(want, g_trig[n], sizeof want);
+    ReleaseSRWLockShared(&g_lock);
+    if (!memcmp(want, g_pads[n].trig_sent, sizeof want))
+        return;
+    memcpy(g_pads[n].trig_sent, want, sizeof want);
+    if (SDL_GetGamepadType(g_pads[n].pad) != SDL_GAMEPAD_TYPE_PS5)
+        return;
+    memset(e, 0, sizeof e);
+    e[0] = 0x04;                        /* the right trigger's effect */
+    memcpy(e + 10, want[0] ? want : (const unsigned char *)"\x05", want[0] ? 11 : 1);
+    SDL_SendGamepadEffect(g_pads[n].pad, e, (int)sizeof e);
+}
 
 static void light_send(int n)
 {
@@ -220,6 +244,7 @@ static void pad_added(SDL_JoystickID id)
     g_pads[n].connected = TRUE;
     g_pads[n].rumble_sent = 0;
     g_pads[n].light_sent = 0;
+    memset(g_pads[n].trig_sent, 0, sizeof(g_pads[n].trig_sent));
     memset(&g_pads[n].state, 0, sizeof(g_pads[n].state));
     snprintf(g_pads[n].name, sizeof(g_pads[n].name), "%s",
              SDL_GetGamepadName(gp) ? SDL_GetGamepadName(gp) : "");
@@ -514,6 +539,7 @@ static DWORD WINAPI sdl_thread(LPVOID arg)
                 g_pads[n].rumble_at = GetTickCount64();
             }
             light_send(n);
+            trig_send(n);
             read_pad(g_pads[n].pad, &g);
             if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
                 AcquireSRWLockExclusive(&g_lock);
@@ -588,6 +614,7 @@ static void pads_tick(void)
             g_pads[n].rumble_at = GetTickCount64();
         }
         light_send(n);
+        trig_send(n);
         read_pad(g_pads[n].pad, &g);
         if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
             AcquireSRWLockExclusive(&g_lock);
@@ -723,6 +750,20 @@ void xbox_SdlPadLight(int n, int on, unsigned rgb)
     InterlockedExchange(&g_light[n], on ? (LONG)(LIGHT_ON | (rgb & 0xFFFFFFu)) : 0);
 }
 
+void xbox_SdlPadTrigger(int n, const unsigned char effect[11])
+{
+    if (n < 0 || n >= SDL_PADS_MAX)
+        return;
+    AcquireSRWLockExclusive(&g_lock);
+    if (effect)
+        memcpy(g_trig[n], effect, 11);
+    else
+        memset(g_trig[n], 0, 11);
+    if (effect && !g_trig[n][0])
+        g_trig[n][0] = 0x05;            /* "off" is 0x05, never 0 (0 = nothing sent yet) */
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 /* Called on the way out, from whichever thread ends the process; SDL's
  * gamepad calls take SDL's joystick lock, so this is safe beside its
  * thread. ExitProcess does not wait for that thread to get there. */
@@ -736,6 +777,11 @@ void xbox_SdlPadsStopRumble(void)
         InterlockedExchange(&g_light[n], 0);    /* the pad's own player colour back (to-do 499) */
         if (g_pads[n].pad && g_pads[n].light_sent)
             light_send(n);
+        if (g_pads[n].pad && g_pads[n].trig_sent[0] && g_pads[n].trig_sent[0] != 0x05) {   /* to-do 500 */
+            static const unsigned char off[11] = { 0x05 };
+            xbox_SdlPadTrigger(n, off);
+            trig_send(n);
+        }
     }
 }
 
@@ -811,6 +857,10 @@ void xbox_SdlPadRumble(int n, WORD low, WORD high)
 void xbox_SdlPadLight(int n, int on, unsigned rgb)
 {
     (void)n; (void)on; (void)rgb;
+}
+void xbox_SdlPadTrigger(int n, const unsigned char effect[11])
+{
+    (void)n; (void)effect;
 }
 void xbox_SdlPadsStopRumble(void) {}
 int xbox_SdlPadGyroTake(int n, float *yaw, float *pitch)

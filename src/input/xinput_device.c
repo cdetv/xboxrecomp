@@ -412,6 +412,14 @@ int xbox_InputGyroRate(DWORD port, float *yaw, float *pitch)
     return xbox_SdlPadGyroRate(n, yaw, pitch);
 }
 
+/* The adaptive right trigger of the pad that plays port (a DualSense; the title's to-do 500). */
+void xbox_InputSetTrigger(DWORD port, const unsigned char effect[11])
+{
+    const int n = gyro_pad(port);
+    if (n >= 0)
+        xbox_SdlPadTrigger(n, effect);
+}
+
 /* The light bar of the pad that plays port (a PlayStation pad through SDL; others have none). */
 void xbox_InputSetLight(DWORD port, int on, unsigned rgb)
 {
