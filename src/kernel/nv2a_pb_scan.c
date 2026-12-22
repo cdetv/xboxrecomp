@@ -325,11 +325,31 @@ static uint32_t pb_check_jumped(const uint8_t *mem, uint32_t va, uint32_t last,
  * nv2a_pb_exec for RECOMP_VSH_SOURCE_LOG (which buffer a program came in). */
 uint32_t g_nv2a_pb_word_va, g_nv2a_pb_buf_va;
 
+/* How the last walk of the ring itself (not a buffer it jumped to) ended, for
+ * the wrap report: a wrap whose start was not found says why its walk
+ * stopped short of the ring's jump back (Conker to-do 485). */
+#define PB_END_LIMIT  0   /* ran to its end address */
+#define PB_END_WORDS  1   /* the word budget ran out */
+#define PB_END_JUMP   2   /* left on a jump into the ring */
+#define PB_END_LOST   3   /* a recorded buffer's return was not ahead */
+static uint32_t s_ring_walk_from, s_ring_walk_at, s_ring_walk_words;
+static int s_ring_walk_end;
+
+/* The word budget (1M) stops a walk that has run off into data. It counts a
+ * walk's own words: the recorded buffers it jumps to and calls have budgets
+ * of their own. Counting theirs too let a segment holding several frames --
+ * an executor that fell behind (CPU busy) -- spend the ring walk's budget on
+ * the frames' recorded buffers and stop short of the ring's jump back, and a
+ * wrap whose start was not found was walked from a guess (Conker to-do 485).
+ * RECOMP_PB_BUDGET_ALL=1: as before, every word walked counts. */
+static int s_budget_all = -1;
+
 static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
                         uint32_t *jumps, uint32_t *unknown, uint32_t *exit_va)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    uint32_t words = 0;
+    uint32_t words = 0, nested = 0, from = va;
+    int ended = PB_END_LIMIT;
     uint32_t nop_param = 0, nop_end = 0;  /* last NO_OPERATION, and where it ended */
     /* A buffer with no jump back -- one being recorded again, say -- reads on
      * through whatever follows it; past the end of RAM that is a host fault. */
@@ -339,7 +359,12 @@ static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
         return 0;
     if (end_va > ram_end)
         end_va = ram_end;
-    while (va < end_va && words < 0x100000u) {
+    if (s_budget_all < 0) {
+        const char *e = getenv("RECOMP_PB_BUDGET_ALL");
+        s_budget_all = e && *e && *e != '0';
+    }
+    while (va < end_va
+           && words - (s_budget_all ? 0u : nested) < 0x100000u) {
         uint32_t w;
         /* DMA_GET follows the walk through the ring, as the GPU's does.
          * Moving it only after the whole segment left it far behind while
@@ -377,6 +402,7 @@ static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
                     }
                     if (exit_va)              /* the ring wrapping: where to */
                         *exit_va = tva;
+                    ended = PB_END_JUMP;
                     break;
                 }
                 if (nop_end == site) {
@@ -421,8 +447,10 @@ static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
                 } else {
                     uint32_t buf = g_nv2a_pb_buf_va;
                     g_nv2a_pb_buf_va = tva;
-                    words += pb_walk(tva, tva + 0x400000u, PB_JUMPED,
-                                     jumps, unknown, &back);
+                    uint32_t n = pb_walk(tva, tva + 0x400000u, PB_JUMPED,
+                                         jumps, unknown, &back);
+                    words += n;
+                    nested += n;
                     g_nv2a_pb_buf_va = buf;
                 }
                 if (!back) {
@@ -447,6 +475,7 @@ static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
                     fprintf(stderr, "[PB] jump at %08X to %08X: return %08X"
                             " not in this segment (segment ends %08X)\n",
                             site, tva, want, end_va);
+                ended = PB_END_LOST;
                 break;
             }
             if (mode == PB_JUMPED && pb_in_ring(tva)) {
@@ -472,8 +501,10 @@ static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
                 uint32_t buf = g_nv2a_pb_buf_va;
                 s_tot_calls++;
                 g_nv2a_pb_buf_va = sub;
-                words += pb_walk(sub, sub + 0x400000u, PB_CALL,
-                                 jumps, unknown, NULL);
+                uint32_t n = pb_walk(sub, sub + 0x400000u, PB_CALL,
+                                     jumps, unknown, NULL);
+                words += n;
+                nested += n;
                 g_nv2a_pb_buf_va = buf;
             }
             continue;
@@ -546,6 +577,14 @@ static uint32_t pb_walk(uint32_t va, uint32_t end_va, int mode,
         }
         (*unknown)++;
     }
+    if (mode == PB_RING) {
+        if (ended == PB_END_LIMIT && va < end_va)
+            ended = PB_END_WORDS;
+        s_ring_walk_from = from;
+        s_ring_walk_at = va;
+        s_ring_walk_words = words;
+        s_ring_walk_end = ended;
+    }
     return words;
 }
 
@@ -599,6 +638,7 @@ void nv2a_pb_peek_ahead(uint32_t va)
 static uint32_t pb_scan_segment(uint32_t start_va, uint32_t end_va)
 {
     uint32_t words, jumps = 0, unknown = 0, wrap_to = 0;
+    int long_seg = 0;
 
     if (s_exec_enabled < 0)
         s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
@@ -606,10 +646,24 @@ static uint32_t pb_scan_segment(uint32_t start_va, uint32_t end_va)
         s_scan = getenv("RECOMP_PB_SCAN") != NULL;
     if (!(s_scan || s_exec_enabled) || end_va <= start_va)
         return 0;
-    if (end_va - start_va > 0x400000u)        /* a sane single-frame bound */
+    if (end_va - start_va > 0x400000u) {      /* a sane single-frame bound */
+        /* D3D moving from its boot pushbuffer to the ring looks like this
+         * (Conker: 0x80003000 -> 0x80A03000), not a frame's work. */
+        static unsigned shown;
+        if (shown++ < 4)
+            fprintf(stderr, "[PB] segment %08X..%08X is over 4 MB: walked"
+                    " the first 4 MB\n", start_va, end_va);
         end_va = start_va + 0x400000u;
+        long_seg = 1;
+    }
 
     words = pb_walk(start_va, end_va, PB_RING, &jumps, &unknown, &wrap_to);
+    if (wrap_to && long_seg) {
+        static unsigned shown_exit;
+        if (shown_exit++ < 4)
+            fprintf(stderr, "[PB] walk from %08X left on a jump to %08X\n",
+                    start_va, wrap_to);
+    }
     /* Batches held for merging draw now: the executor is about to report
      * this segment done (nv2a_pb_exec.c, draw merging). */
     if (s_exec_enabled)
@@ -634,5 +688,19 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
  * PUT is not good enough. */
 uint32_t nv2a_pb_scan_wrap(uint32_t from_va)
 {
-    return pb_scan_segment(from_va, from_va + 0x400000u);
+    static const char *const why[] = {
+        "ran to the end of its window", "used up its word budget",
+        "left on a jump into the ring", "lost a recorded buffer's return"
+    };
+    uint32_t to = pb_scan_segment(from_va, from_va + 0x400000u);
+
+    if (!to && s_ring_walk_from == from_va) {
+        static unsigned shown;
+        if (shown++ < 16)
+            fprintf(stderr, "[PB] wrap walk from %08X stopped at %08X without"
+                    " the ring's jump back: %s (%u words)\n", from_va,
+                    s_ring_walk_at, why[s_ring_walk_end & 3],
+                    s_ring_walk_words);
+    }
+    return to;
 }
