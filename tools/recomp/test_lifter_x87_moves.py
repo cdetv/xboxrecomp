@@ -33,7 +33,8 @@ class X87MovesTest(unittest.TestCase):
     def test_fisttp_truncates_and_pops(self):
         for size in (2, 4, 8):
             c = self.one('fisttp', '[esp]', [mem(size)])
-            self.assertIn(f'recomp_fist(fp_top(), 0x0F7F, {size * 8})', c)
+            # upstream v0.17.0's fist/fistp/fisttp handler: RC forced to 3
+            self.assertIn(f'recomp_fist(fp_top(), 0x0C00u, {size * 8})', c)
             self.assertIn('fp_pop()', c)
 
     def test_ficom_compares_with_the_integer(self):
@@ -45,14 +46,16 @@ class X87MovesTest(unittest.TestCase):
     def test_fcmov_moves_on_the_last_compare(self):
         bb = BasicBlock(0)
         bb.instructions = [
-            ins('fcomi', 'st(0), st(2)', [st(0), st(2)], 0),
+            ins('fcomi', 'st(2)', [st(2)], 0),  # Capstone: one operand
             ins('fxch', 'st(2)', [st(2)], 2),
             ins('fcmovnbe', 'st(0), st(2)', [st(0), st(2)], 4),
         ]
         out = lift_basic_block(Lifter(), bb)
         c = '\n'.join(out[0] if isinstance(out, tuple) else out)
-        self.assertRegex(c, r'if \(\(g_fp_cmp == 1\).*\) fp_top\(\) = '
-                            r'g_fp_stack\[\(g_fp_top \+ 2\) & 7\];')
+        # Since upstream v0.17.0 fcomi leaves an EFLAGS snapshot in _fa
+        # (CF bit 0, ZF bit 6); nbe = CF and ZF both clear.
+        self.assertRegex(c, r'if \(\(!\(_fa & 1u\) && !\(_fa & 0x40u\)\).*\) '
+                            r'fp_top\(\) = g_fp_stack\[\(g_fp_top \+ 2\) & 7\];')
 
     def test_the_rest_is_reported_when_reached(self):
         self.assertIn('RECOMP_UNIMPL(', self.one('fbld', 'tbyte ptr [esp]', [mem(10)]))
