@@ -92,6 +92,17 @@ static const char *const s_up_name[UP_MODES] = { "bilinear", "fsr" };
 enum { CRT_OFF, CRT_SCANLINES, CRT_CRT, CRT_MODES };
 static const char *const s_crt_name[CRT_MODES] = { "off", "scanlines",
                                                     "crt" };
+
+/* A colour-blind filter (xbox_SetColourBlind; RECOMP_COLOUR_BLIND by these
+ * names): the picture stage's colours shifted so the pairs a protan, deutan or
+ * tritan eye mixes up tell apart (Daltonize: the colours that eye loses are
+ * moved into the ones it sees). In the picture stage, after gamma and the rest;
+ * our menus are drawn after the chain and keep their colours. */
+enum { CVD_OFF, CVD_PROTAN, CVD_DEUTAN, CVD_TRITAN, CVD_MODES };
+static const char *const s_cvd_name[CVD_MODES] = { "off", "protanopia",
+                                                   "deuteranopia",
+                                                   "tritanopia" };
+static volatile LONG s_cvd;           /* CVD_* */
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 
 static LONG fbits(float f)
@@ -174,8 +185,11 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     int crt = env_choice("RECOMP_CRT", s_crt_name, CRT_MODES,
                          "off, scanlines or crt");
     float cs = env_float("RECOMP_CRT_STRENGTH", 0.0f, CRT_HI, CRT_DEF);
+    int cvd = env_choice("RECOMP_COLOUR_BLIND", s_cvd_name, CVD_MODES,
+                         "off, protanopia, deuteranopia or tritanopia");
 
     (void)once; (void)p; (void)ctx;
+    InterlockedExchange(&s_cvd, cvd);
     InterlockedExchange(&s_gamma, fbits(g));
     InterlockedExchange(&s_contrast, fbits(c));
     InterlockedExchange(&s_saturation, fbits(s));
@@ -199,6 +213,9 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     if (crt != CRT_OFF)
         fprintf(stderr, "[GPU] postfx: %s %.0f %%%c", s_crt_name[crt], cs,
                 10);
+    if (cvd != CVD_OFF)
+        fprintf(stderr, "[GPU] postfx: colour-blind filter %s%c",
+                s_cvd_name[cvd], 10);
     if (s_force)
         fprintf(stderr, "[GPU] postfx: RECOMP_POSTFX_FORCE: the chain runs"
                 " even when every filter is off%c", 10);
@@ -320,10 +337,22 @@ int xbox_SetCrt(int mode, float strength)
     return ok;
 }
 
+/* For a settings menu: 0 = off, 1 = protanopia, 2 = deuteranopia,
+ * 3 = tritanopia. Applies from the next present. 1 = taken. */
+int xbox_SetColourBlind(int mode)
+{
+    params();
+    if (mode < 0 || mode >= CVD_MODES)
+        return 0;
+    InterlockedExchange(&s_cvd, mode);
+    return 1;
+}
+
 static int picture_on(void)
 {
     return fval(&s_gamma) != 1.0f || fval(&s_contrast) != 1.0f
-        || fval(&s_saturation) != 1.0f || fval(&s_black) != 0.0f;
+        || fval(&s_saturation) != 1.0f || fval(&s_black) != 0.0f
+        || s_cvd != CVD_OFF;
 }
 
 /* The crt stage's mode, CRT_OFF at strength 0. */
@@ -399,6 +428,22 @@ static const char s_hlsl[] =
 "  float2 p = float2((id << 1) & 2, id & 2);\n"
 "  return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);\n"
 "}\n"
+"static const float3x3 CVD_RGB2LMS = {\n"
+"  17.8824, 43.5161, 4.11935, 3.45565, 27.1554, 3.86714,\n"
+"  0.0299566, 0.184309, 1.46709 };\n"
+"static const float3x3 CVD_LMS2RGB = {\n"
+"  0.0809444479, -0.130504409, 0.116721066,\n"
+"  -0.0102485335, 0.0540193266, -0.113614708,\n"
+"  -0.000365296938, -0.00412161469, 0.693511405 };\n"
+"static const float3x3 CVD_P = { 0, 2.02344, -2.52581, 0, 1, 0, 0, 0, 1 };\n"
+"static const float3x3 CVD_D = { 1, 0, 0, 0.494207, 0, 1.24827, 0, 0, 1 };\n"
+"static const float3x3 CVD_T = { 1, 0, 0, 0, 1, 0, -0.395913, 0.801109, 0 };\n"
+"static const float3x3 CVD_ERR = { 0, 0, 0, 0.7, 1, 0, 0.7, 0, 1 };\n"
+"float3 cvd_fix(float3 v, float m) {\n"
+"  float3x3 s = m < 1.5 ? CVD_P : m < 2.5 ? CVD_D : CVD_T;\n"
+"  float3 sim = mul(CVD_LMS2RGB, mul(s, mul(CVD_RGB2LMS, v)));\n"
+"  return saturate(v + mul(CVD_ERR, v - sim));\n"
+"}\n"
 "float3 pic_adjust(float3 v) {\n"
 "  [branch] if (pa.w != 0.0)\n"
 "    v = pa.w > 0.0 ? saturate(v) * (1.0 - pa.w) + pa.w\n"
@@ -408,6 +453,7 @@ static const char s_hlsl[] =
 "  [branch] if (pa.z != 1.0)\n"
 "    v = saturate(lerp(dot(v, float3(0.2126, 0.7152, 0.0722)).xxx, v,\n"
 "                      pa.z));\n"
+"  [branch] if (po.w != 0.0) v = cvd_fix(v, po.w);\n"
 "  return v;\n"
 "}\n"
 "float4 pps(float4 p : SV_Position) : SV_Target {\n"
@@ -1469,6 +1515,7 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
             k[13] = fval(&s_contrast);
             k[14] = fval(&s_saturation);
             k[15] = fval(&s_black) / 100.0f;
+            k[7] = (float)s_cvd;        /* po.w: the colour-blind filter */
             ok = run_pass(ctx, s_ps, in, rtv, ox, oy, vw, vh, k);
             break;
         }
@@ -1751,6 +1798,12 @@ void xbox_PrepareUpscaler(void)
 int xbox_SetCrt(int mode, float strength)
 {
     (void)mode; (void)strength;
+    return 0;
+}
+
+int xbox_SetColourBlind(int mode)
+{
+    (void)mode;
     return 0;
 }
 
