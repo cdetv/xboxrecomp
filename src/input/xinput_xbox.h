@@ -190,6 +190,9 @@ int  xbox_InputHostPadName(DWORD slot, char *out, int size);
  *  and zeros. Call once a frame whether used or not: a turn left for more
  *  than 1/4 s is thrown away, never applied late. */
 int  xbox_InputGyroTake(DWORD dwPort, float *yaw, float *pitch);
+/* The light bar of the pad that plays dwPort (to-do 499; a DualSense / DualShock 4 through SDL): on with 0xRRGGBB, or
+ * off = the pad's own player colour back. Any thread; sent by SDL's thread on a change. */
+void xbox_InputSetLight(DWORD dwPort, int on, unsigned rgb);
 /** Its turn speed now (degrees a second) and XBOX_GYRO_* flags (0: none),
  *  for a host menu's meter. */
 int  xbox_InputGyroRate(DWORD dwPort, float *yaw, float *pitch);

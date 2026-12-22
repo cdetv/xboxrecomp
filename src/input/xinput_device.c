@@ -412,6 +412,14 @@ int xbox_InputGyroRate(DWORD port, float *yaw, float *pitch)
     return xbox_SdlPadGyroRate(n, yaw, pitch);
 }
 
+/* The light bar of the pad that plays port (a PlayStation pad through SDL; others have none). */
+void xbox_InputSetLight(DWORD port, int on, unsigned rgb)
+{
+    const int n = gyro_pad(port);
+    if (n >= 0)
+        xbox_SdlPadLight(n, on, rgb);
+}
+
 void xbox_InputGyroCalibrate(DWORD port)
 {
     int n = gyro_pad(port);

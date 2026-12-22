@@ -48,6 +48,7 @@ typedef struct {
     XINPUT_STATE  state;
     char          name[96];
     LONG          rumble_sent;  /* SDL thread only: last speeds given SDL */
+    LONG          light_sent;   /* SDL thread only: the light last given SDL (LIGHT_ON | rgb), 0 = SDL's own */
     ULONGLONG     rumble_at;    /* SDL thread only: when */
     /* Gyro (SDL thread only): the library's object (calibration, gravity),
      * the last accelerometer sample (g), the last gyro sample's sensor time
@@ -90,6 +91,37 @@ static volatile LONG g_gyro_auto = 1;
 static volatile LONG g_rumble[SDL_PADS_MAX];
 #define RUMBLE_MS   2000
 #define RUMBLE_KEEP 1000
+
+/* The light bar the title wants on pad n (a DualSense's or a DualShock 4's): LIGHT_ON | 0xRRGGBB, or 0 for the pad's
+ * own player colour. SDL keeps no colour of its own once one is set (its PS4 / PS5 drivers stop applying the player
+ * colour), so "off" sends SDL's player colour back (light_player), and so does the way out (xbox_SdlPadsStopRumble):
+ * nothing resets a pad's light when the game closes. Sent by the SDL thread on a change only (each is a report). */
+static volatile LONG g_light[SDL_PADS_MAX];
+#define LIGHT_ON 0x01000000
+
+static void light_send(int n)
+{
+    static const unsigned char player[4][3] = {     /* SDL_hidapi_ps5.c's player colours (dim, as SDL sends them) */
+        { 0x00, 0x00, 0x40 }, { 0x40, 0x00, 0x00 }, { 0x00, 0x40, 0x00 }, { 0x20, 0x00, 0x20 },
+    };
+    const LONG want = InterlockedCompareExchange(&g_light[n], 0, 0);
+    SDL_PropertiesID props;
+    if (want == g_pads[n].light_sent)
+        return;
+    props = SDL_GetGamepadProperties(g_pads[n].pad);
+    if (!props || !SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false)) {
+        g_pads[n].light_sent = want;    /* no light bar: nothing to do */
+        return;
+    }
+    if (want & LIGHT_ON)
+        SDL_SetGamepadLED(g_pads[n].pad, (Uint8)(want >> 16), (Uint8)(want >> 8), (Uint8)want);
+    else {
+        int p = SDL_GetGamepadPlayerIndex(g_pads[n].pad);
+        p = p < 0 ? 0 : p & 3;
+        SDL_SetGamepadLED(g_pads[n].pad, player[p][0], player[p][1], player[p][2]);
+    }
+    g_pads[n].light_sent = want;
+}
 
 /* Only PlayStation and Nintendo Switch pads (a Switch Pro Controller, or a
  * pair of Joy-Cons, which SDL joins into one by default): an Xbox pad is
@@ -187,6 +219,7 @@ static void pad_added(SDL_JoystickID id)
     g_pads[n].id = id;
     g_pads[n].connected = TRUE;
     g_pads[n].rumble_sent = 0;
+    g_pads[n].light_sent = 0;
     memset(&g_pads[n].state, 0, sizeof(g_pads[n].state));
     snprintf(g_pads[n].name, sizeof(g_pads[n].name), "%s",
              SDL_GetGamepadName(gp) ? SDL_GetGamepadName(gp) : "");
@@ -480,6 +513,7 @@ static DWORD WINAPI sdl_thread(LPVOID arg)
                 g_pads[n].rumble_sent = want;
                 g_pads[n].rumble_at = GetTickCount64();
             }
+            light_send(n);
             read_pad(g_pads[n].pad, &g);
             if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
                 AcquireSRWLockExclusive(&g_lock);
@@ -553,6 +587,7 @@ static void pads_tick(void)
             g_pads[n].rumble_sent = want;
             g_pads[n].rumble_at = GetTickCount64();
         }
+        light_send(n);
         read_pad(g_pads[n].pad, &g);
         if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
             AcquireSRWLockExclusive(&g_lock);
@@ -681,6 +716,13 @@ void xbox_SdlPadRumble(int n, WORD low, WORD high)
     InterlockedExchange(&g_rumble[n], (LONG)(((ULONG)low << 16) | high));
 }
 
+void xbox_SdlPadLight(int n, int on, unsigned rgb)
+{
+    if (n < 0 || n >= SDL_PADS_MAX)
+        return;
+    InterlockedExchange(&g_light[n], on ? (LONG)(LIGHT_ON | (rgb & 0xFFFFFFu)) : 0);
+}
+
 /* Called on the way out, from whichever thread ends the process; SDL's
  * gamepad calls take SDL's joystick lock, so this is safe beside its
  * thread. ExitProcess does not wait for that thread to get there. */
@@ -691,6 +733,9 @@ void xbox_SdlPadsStopRumble(void)
         InterlockedExchange(&g_rumble[n], 0);
         if (g_pads[n].pad && g_pads[n].rumble_sent)
             SDL_RumbleGamepad(g_pads[n].pad, 0, 0, 0);
+        InterlockedExchange(&g_light[n], 0);    /* the pad's own player colour back (to-do 499) */
+        if (g_pads[n].pad && g_pads[n].light_sent)
+            light_send(n);
     }
 }
 
@@ -762,6 +807,10 @@ int xbox_SdlPadName(int n, char *out, int size)
 void xbox_SdlPadRumble(int n, WORD low, WORD high)
 {
     (void)n; (void)low; (void)high;
+}
+void xbox_SdlPadLight(int n, int on, unsigned rgb)
+{
+    (void)n; (void)on; (void)rgb;
 }
 void xbox_SdlPadsStopRumble(void) {}
 int xbox_SdlPadGyroTake(int n, float *yaw, float *pitch)
