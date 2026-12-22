@@ -6,6 +6,7 @@ add_executable(nv2a-vsh-gpu-test nv2a_vsh_gpu_test.c
     ../../src/kernel/nv2a_vsh_interp.c
     ../../src/kernel/nv2a_vsh_hlsl.c
     ../../src/kernel/nv2a_vsh_lit.c
+    ../../src/kernel/shader_pack.c
     ../../src/kernel/nv2a_vsh_gpu.c)
 target_include_directories(nv2a-vsh-gpu-test PRIVATE ../../src/kernel)
 # The renderer's files are built where XBOX_D3D11 is defined (Windows: always).

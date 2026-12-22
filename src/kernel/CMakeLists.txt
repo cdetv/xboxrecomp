@@ -30,6 +30,7 @@ set(KERNEL_SOURCES
     nv2a_draw_d3d11.c
     postfx_d3d11.c
     dof_d3d11.c
+    mirror_d3d11.c
     ao_d3d11.c
     mblur_d3d11.c
     vsync_d3d11.c
@@ -39,6 +40,7 @@ set(KERNEL_SOURCES
     nv2a_vsh_interp.c
     nv2a_vsh_hlsl.c
     nv2a_vsh_gpu.c
+    shader_pack.c
     nv2a_vsh_lit.c
     nv2a_vsh_scan.c
     nv2a_vsh_prescan.c

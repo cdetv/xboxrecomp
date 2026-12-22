@@ -89,9 +89,21 @@ enum { UP_BILINEAR, UP_FSR, UP_MODES };
 static const char *const s_up_name[UP_MODES] = { "bilinear", "fsr" };
 
 /* Scanlines or a CRT look (xbox_SetCrt; RECOMP_CRT by these names). */
-enum { CRT_OFF, CRT_SCANLINES, CRT_CRT, CRT_MODES };
+enum { CRT_OFF, CRT_SCANLINES, CRT_CRT, CRT_N64, CRT_MODES };
 static const char *const s_crt_name[CRT_MODES] = { "off", "scanlines",
-                                                    "crt" };
+                                                    "crt", "n64" };
+
+/* A colour-blind filter (xbox_SetColourBlind; RECOMP_COLOUR_BLIND by these
+ * names): the picture stage's colours shifted so the pairs a protan, deutan or
+ * tritan eye mixes up tell apart (Daltonize: the colours that eye loses are
+ * moved into the ones it sees). In the picture stage, after gamma and the rest;
+ * our menus are drawn after the chain and keep their colours. */
+enum { CVD_OFF, CVD_PROTAN, CVD_DEUTAN, CVD_TRITAN, CVD_MODES };
+static const char *const s_cvd_name[CVD_MODES] = { "off", "protanopia",
+                                                   "deuteranopia",
+                                                   "tritanopia" };
+static volatile LONG s_cvd;           /* CVD_* */
+static volatile LONG s_cvd_strength;  /* a float: 0 .. 100 % of the shift */
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 
 static LONG fbits(float f)
@@ -174,8 +186,13 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     int crt = env_choice("RECOMP_CRT", s_crt_name, CRT_MODES,
                          "off, scanlines or crt");
     float cs = env_float("RECOMP_CRT_STRENGTH", 0.0f, CRT_HI, CRT_DEF);
+    int cvd = env_choice("RECOMP_COLOUR_BLIND", s_cvd_name, CVD_MODES,
+                         "off, protanopia, deuteranopia or tritanopia");
+    float cvs = env_float("RECOMP_COLOUR_BLIND_STRENGTH", 0.0f, 100.0f, 100.0f);
 
     (void)once; (void)p; (void)ctx;
+    InterlockedExchange(&s_cvd, cvd);
+    InterlockedExchange(&s_cvd_strength, fbits(cvs));
     InterlockedExchange(&s_gamma, fbits(g));
     InterlockedExchange(&s_contrast, fbits(c));
     InterlockedExchange(&s_saturation, fbits(s));
@@ -199,6 +216,9 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     if (crt != CRT_OFF)
         fprintf(stderr, "[GPU] postfx: %s %.0f %%%c", s_crt_name[crt], cs,
                 10);
+    if (cvd != CVD_OFF)
+        fprintf(stderr, "[GPU] postfx: colour-blind filter %s %.0f %%%c",
+                s_cvd_name[cvd], cvs, 10);
     if (s_force)
         fprintf(stderr, "[GPU] postfx: RECOMP_POSTFX_FORCE: the chain runs"
                 " even when every filter is off%c", 10);
@@ -320,10 +340,40 @@ int xbox_SetCrt(int mode, float strength)
     return ok;
 }
 
+/* For a settings menu: 0 = off, 1 = protanopia, 2 = deuteranopia,
+ * 3 = tritanopia; strength 0 to 100 percent of the shift (100 = the default).
+ * Below 0 leaves either as it is. Applies from the next present. 1 = taken. */
+int xbox_SetColourBlind(int mode, float strength)
+{
+    int ok = 1;
+
+    params();
+    if (mode >= CVD_MODES)
+        ok = 0;
+    else if (mode >= 0)
+        InterlockedExchange(&s_cvd, mode);
+    if (strength >= 0.0f) {
+        if (in_range(strength, 0.0f, 100.0f))
+            InterlockedExchange(&s_cvd_strength, fbits(strength));
+        else
+            ok = 0;
+    }
+    return ok;
+}
+
+/* The filter for the picture stage's one free constant: the mode plus 0.4 of
+ * the strength (1.0 .. 1.4 = protanopia, 0 .. 100 %), 0 = off. */
+static float cvd_const(void)
+{
+    float s = fval(&s_cvd_strength) / 100.0f;
+    return s_cvd == CVD_OFF || s <= 0.0f ? 0.0f : (float)s_cvd + 0.4f * s;
+}
+
 static int picture_on(void)
 {
     return fval(&s_gamma) != 1.0f || fval(&s_contrast) != 1.0f
-        || fval(&s_saturation) != 1.0f || fval(&s_black) != 0.0f;
+        || fval(&s_saturation) != 1.0f || fval(&s_black) != 0.0f
+        || cvd_const() != 0.0f;
 }
 
 /* The crt stage's mode, CRT_OFF at strength 0. */
@@ -399,6 +449,22 @@ static const char s_hlsl[] =
 "  float2 p = float2((id << 1) & 2, id & 2);\n"
 "  return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);\n"
 "}\n"
+"static const float3x3 CVD_RGB2LMS = {\n"
+"  17.8824, 43.5161, 4.11935, 3.45565, 27.1554, 3.86714,\n"
+"  0.0299566, 0.184309, 1.46709 };\n"
+"static const float3x3 CVD_LMS2RGB = {\n"
+"  0.0809444479, -0.130504409, 0.116721066,\n"
+"  -0.0102485335, 0.0540193266, -0.113614708,\n"
+"  -0.000365296938, -0.00412161469, 0.693511405 };\n"
+"static const float3x3 CVD_P = { 0, 2.02344, -2.52581, 0, 1, 0, 0, 0, 1 };\n"
+"static const float3x3 CVD_D = { 1, 0, 0, 0.494207, 0, 1.24827, 0, 0, 1 };\n"
+"static const float3x3 CVD_T = { 1, 0, 0, 0, 1, 0, -0.395913, 0.801109, 0 };\n"
+"static const float3x3 CVD_ERR = { 0, 0, 0, 0.7, 1, 0, 0.7, 0, 1 };\n"
+"float3 cvd_fix(float3 v, float m) {\n"
+"  float3x3 s = m < 1.5 ? CVD_P : m < 2.5 ? CVD_D : CVD_T;\n"
+"  float3 sim = mul(CVD_LMS2RGB, mul(s, mul(CVD_RGB2LMS, v)));\n"
+"  return saturate(v + mul(CVD_ERR, v - sim) * frac(m) * 2.5);\n"
+"}\n"
 "float3 pic_adjust(float3 v) {\n"
 "  [branch] if (pa.w != 0.0)\n"
 "    v = pa.w > 0.0 ? saturate(v) * (1.0 - pa.w) + pa.w\n"
@@ -408,6 +474,7 @@ static const char s_hlsl[] =
 "  [branch] if (pa.z != 1.0)\n"
 "    v = saturate(lerp(dot(v, float3(0.2126, 0.7152, 0.0722)).xxx, v,\n"
 "                      pa.z));\n"
+"  [branch] if (po.w != 0.0) v = cvd_fix(v, po.w);\n"
 "  return v;\n"
 "}\n"
 "float4 pps(float4 p : SV_Position) : SV_Target {\n"
@@ -455,10 +522,25 @@ static const char s_hlsl[] =
 "  return float4(v, s.a / n);\n"
 "}\n"
 "Texture2D tg : register(t4);\n"
+"static const float BAYER4[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };\n"
 "float4 tps(float4 p : SV_Position) : SV_Target {\n"
 "  float2 u = (p.xy - po.xy) / po.zw;\n"
 "  float m = 1.0;\n"
 "  float4 c;\n"
+"  [branch] if (pc.y != 0.0) {\n"
+"    float cell = po.w / pc.y;\n"
+"    float2 q = p.xy - po.xy, ci = floor(q / cell);\n"
+"    float2 uc = (ci + 0.5) * cell / po.zw, du = 0.25 * cell / po.zw;\n"
+"    float3 a = 0.0;\n"
+"    [unroll] for (int j = 0; j < 4; j++) {\n"
+"      float2 o = float2((j & 1) ? du.x : -du.x, (j & 2) ? du.y : -du.y);\n"
+"      a += pt.SampleLevel(psm, clamp(pl.xy + saturate(uc + o) * (pl.zw - pl.xy),\n"
+"                                     pl.xy + 0.5, pl.zw - 0.5) * pk.xy, 0).rgb;\n"
+"    }\n"
+"    int2 b = int2(ci) & 3;\n"
+"    float d = (BAYER4[b.y * 4 + b.x] + 0.5) / 16.0 - 0.5;\n"
+"    return float4(saturate(floor(saturate(a * 0.25) * 31.0 + 0.5 + d) / 31.0), 1.0);\n"
+"  }\n"
 "  [branch] if (pa.z != 0.0) {\n"
 "    float2 d = u * 2.0 - 1.0;\n"
 "    d *= 1.0 + d.yx * d.yx * pa.z * float2(0.75, 1.0);\n"
@@ -1456,6 +1538,12 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
                 t[4] = glow_make(dev, ctx, in, k, cw, ch);
                 k[15] = t[4] ? 0.2f * crt_s : 0.0f;
                 k[16] = 0.06f * crt_s;
+            } else if (crt == CRT_N64) {
+                /* The N64 look (the game's to-do 505): the picture in cells of the N64's 240 lines (square, so
+                 * 320 across at 4:3, more on a wider picture), each the average of its part of the frame, in
+                 * 15-bit colour with a 4 x 4 ordered dither (the N64's 16-bit frame buffer). No scanlines. */
+                k[13] = 0.0f;
+                k[17] = 240.0f;         /* pc.y */
             }
             ok = run_draw(ctx, NULL, s_crtps, t, 5, rtv, ox, oy, vw, vh, k);
             break;
@@ -1469,6 +1557,7 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
             k[13] = fval(&s_contrast);
             k[14] = fval(&s_saturation);
             k[15] = fval(&s_black) / 100.0f;
+            k[7] = cvd_const();         /* po.w: the colour-blind filter */
             ok = run_pass(ctx, s_ps, in, rtv, ox, oy, vw, vh, k);
             break;
         }
@@ -1749,6 +1838,12 @@ void xbox_PrepareUpscaler(void)
 }
 
 int xbox_SetCrt(int mode, float strength)
+{
+    (void)mode; (void)strength;
+    return 0;
+}
+
+int xbox_SetColourBlind(int mode, float strength)
 {
     (void)mode; (void)strength;
     return 0;

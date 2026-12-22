@@ -1426,7 +1426,10 @@ static void exec_pass_end(volatile uint32_t *regs, LONG bell, int worked)
  * PFB flush that spins until bit 16 of 0x100410 is cleared, which is this
  * thread's job. A trap the timer thread has not taken up within two seconds
  * is withdrawn, so a stalled timer thread slows the executor instead of
- * hanging it. */
+ * hanging it. Never code 5: D3D's handler only sets the event its
+ * D3D_BlockOnTime then waits for without a time limit, so a withdrawn one
+ * froze the title for good (Conker, a PC under heavy load, 2026-12-22).
+ * RECOMP_SWM_DROP5=1: withdrawn as before (test). */
 void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
 {
     extern int kernel_pgraph_swm_post(uint32_t subch, uint32_t param);
@@ -1436,7 +1439,12 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
     LARGE_INTEGER spin_end;
     uint64_t turn_t0 = 0;
     LONG turn_prev = TURN_EXEC;
+    static int drop5 = -1;
 
+    if (drop5 < 0) {
+        const char *e = getenv("RECOMP_SWM_DROP5");
+        drop5 = e && *e == '1';
+    }
     /* RECOMP_FLIP_PACE=title: a late frame flips at once. Software method 1
      * is D3D's flip (nv2a_pb_exec.c, flip_follow_title): param >> 5 is the
      * buffer address | the present interval in bits 0-2 | 8 = immediate.
@@ -1479,7 +1487,8 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
             s_turn.flush_in_swm++;
         nv2a_handshake_pass(s_ack_regs, 0);
         waited = GetTickCount64() - t0;
-        if (waited > 2000 && kernel_pgraph_swm_cancel()) {
+        if (waited > 2000 && ((param & 0x1Fu) != 5 || drop5)
+            && kernel_pgraph_swm_cancel()) {
             fprintf(stderr, "  [NV2A] software method %X (param %08X) not taken"
                     " up in 2 s; skipped\n", param & 0x1Fu, param);
             fflush(stderr);
@@ -1488,7 +1497,7 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
         if (waited > 5000 && waited - warned > 5000) {
             warned = waited;
             fprintf(stderr, "  [NV2A] software method %X (param %08X): ISR/DPC"
-                    " still running after %llu ms\n", param & 0x1Fu, param,
+                    " not run or still running after %llu ms\n", param & 0x1Fu, param,
                     (unsigned long long)waited);
             fflush(stderr);
         }

@@ -46,6 +46,7 @@
 #include <dxgi1_4.h>    /* IDXGIAdapter3: video memory use */
 #include "postfx_d3d11.h"
 #include "dof_d3d11.h"
+#include "mirror_d3d11.h"
 #include "ao_d3d11.h"
 #include "mblur_d3d11.h"
 #include "vsync_d3d11.h"
@@ -1822,6 +1823,7 @@ static void d3d_clear(uint32_t param)
 
 #include "nv2a_draw_d3d11_hlsl.h"
 #include "nv2a_vsh_gpu.h"
+#include "shader_pack.h"
 #include "nv2a_vsh_hlsl.h"
 
 #define NV_CLIP_W 1e-3f                 /* as in nv2a_draw_sw.c */
@@ -1906,8 +1908,9 @@ static ID3D11SamplerState *s_bsamp;
  * appeared, 2026-10-30). The bytecode is kept beside the vertex-program
  * shaders (RECOMP_VSH_GPU_CACHE) as <key>.cso, key = hash of the source as
  * the preprocessor leaves it (src_hash), entry, target and flags, so it
- * compiles once per machine. Unset: no cache.
- * shader_path: that file's name (0 without a cache); shader_file opens it. */
+ * compiles once per machine; a later start packs those files into one
+ * (shader_pack.h). Unset: no cache.
+ * shader_path: that file's name (0 without a cache). */
 #define FNV_PRIME 0x100000001B3ull
 static volatile LONG s_names_pp, s_names_raw;  /* shader_path's names: from
                                                 * the preprocessed source;
@@ -2022,20 +2025,6 @@ static int shader_path(const char *src, const char *entry,
     return 1;
 }
 
-static FILE *shader_file(const char *src, const char *entry,
-                         const char *target, const char *mode, char *path,
-                         size_t cap)
-{
-    FILE *f = NULL;
-
-    if (!shader_path(src, entry, target, path, cap))
-        return NULL;
-    CreateDirectoryA(getenv("RECOMP_VSH_GPU_CACHE"), NULL);
-    if (fopen_s(&f, path, mode))
-        f = NULL;
-    return f;
-}
-
 /* compile_src_ex's flags. CS_NO_TOUCH: a load is not a use (no touch: the
  * combiner setups made ahead, RECOMP_PS_PRELOAD). CS_LOAD_ONLY: NULL when
  * it is not in the cache (RECOMP_PS_PRELOAD=2). */
@@ -2051,11 +2040,37 @@ static ID3DBlob *compile_src_ex(const char *src, const char *entry,
     ID3DBlob *code = NULL, *err = NULL;
     char path[MAX_PATH + 32] = "", tmp[MAX_PATH + 48];
     LARGE_INTEGER t0, t1, fq;
-    FILE *f = shader_file(src, entry, target, "rb", path, sizeof path);
+    FILE *f = NULL;
+    uint64_t key;
+    size_t pn;
+    void *packed;
+    int kind;
     HRESULT hr;
 
     if (loaded)
         *loaded = 0;
+    if (!shader_path(src, entry, target, path, sizeof path))
+        path[0] = 0;
+    if (path[0] && shader_pack_parse(path, &kind, &key)
+        && (packed = shader_pack_get(kind, key, &pn)) != NULL) {
+        if (SUCCEEDED(D3DCreateBlob((SIZE_T)pn, &code)))
+            memcpy(ID3D10Blob_GetBufferPointer(code), packed, pn);
+        else
+            code = NULL;
+        free(packed);
+        if (code) {
+            if (loaded)
+                *loaded = 1;
+            if (!(flags & CS_NO_TOUCH))
+                nv2a_vsh_gpu_cache_touch(path);
+            return code;
+        }
+    }
+    if (path[0]) {
+        CreateDirectoryA(getenv("RECOMP_VSH_GPU_CACHE"), NULL);
+        if (fopen_s(&f, path, "rb"))
+            f = NULL;
+    }
 
     if (f) {
         long n;
@@ -11553,6 +11568,16 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_SCENE_END) {
         scene_copy();
+        return;
+    }
+    if (id == NV_HOST_FX_MIRROR) {
+        si = surface_current();
+        if (si >= 0 && mirror_draw(s_dev, s_ctx, s_surf[si].tex, s_surf[si].rtv,
+                                   to_host(g_pb.clip_x, surf_sx(si)), to_host(g_pb.clip_y, surf_sy(si)),
+                                   to_host(g_pb.clip_w, surf_sx(si)), to_host(g_pb.clip_h, surf_sy(si)))
+            && g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     host mirror on %08X, %ux%u%c", s_surf[si].addr, g_pb.clip_w,
+                    g_pb.clip_h, 10);
         return;
     }
     if (id != NV_HOST_FX_DOF)

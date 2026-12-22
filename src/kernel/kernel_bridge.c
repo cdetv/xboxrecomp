@@ -3118,6 +3118,25 @@ static void kernel_pgraph_swm_tick(void)
     int claimed;
     LARGE_INTEGER t0, t1, f;
 
+    {   /* RECOMP_SWM5_HOLD_MS=<ms> (test): the first code 5 is left that long,
+         * as by a starved timer thread. */
+        static int hold = -1;
+        static ULONGLONG until;
+        if (hold < 0) {
+            const char *e = getenv("RECOMP_SWM5_HOLD_MS");
+            hold = e ? atoi(e) : 0;
+        }
+        if (hold > 0 && g_swm_state == SWM_POSTED && (g_swm_param & 0x1Fu) == 5) {
+            if (!until) {
+                until = GetTickCount64() + (ULONGLONG)hold;
+                fprintf(stderr, "  [NV2A] software method 5 held for %d ms"
+                        " (RECOMP_SWM5_HOLD_MS)\n", hold);
+            }
+            if (GetTickCount64() < until)
+                return;
+            hold = 0;
+        }
+    }
     if (InterlockedCompareExchange(&g_swm_state, SWM_DELIVERING, SWM_POSTED)
             != SWM_POSTED)
         return;
