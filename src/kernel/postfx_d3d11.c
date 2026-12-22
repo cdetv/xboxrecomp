@@ -89,9 +89,9 @@ enum { UP_BILINEAR, UP_FSR, UP_MODES };
 static const char *const s_up_name[UP_MODES] = { "bilinear", "fsr" };
 
 /* Scanlines or a CRT look (xbox_SetCrt; RECOMP_CRT by these names). */
-enum { CRT_OFF, CRT_SCANLINES, CRT_CRT, CRT_MODES };
+enum { CRT_OFF, CRT_SCANLINES, CRT_CRT, CRT_N64, CRT_MODES };
 static const char *const s_crt_name[CRT_MODES] = { "off", "scanlines",
-                                                    "crt" };
+                                                    "crt", "n64" };
 
 /* A colour-blind filter (xbox_SetColourBlind; RECOMP_COLOUR_BLIND by these
  * names): the picture stage's colours shifted so the pairs a protan, deutan or
@@ -501,10 +501,25 @@ static const char s_hlsl[] =
 "  return float4(v, s.a / n);\n"
 "}\n"
 "Texture2D tg : register(t4);\n"
+"static const float BAYER4[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };\n"
 "float4 tps(float4 p : SV_Position) : SV_Target {\n"
 "  float2 u = (p.xy - po.xy) / po.zw;\n"
 "  float m = 1.0;\n"
 "  float4 c;\n"
+"  [branch] if (pc.y != 0.0) {\n"
+"    float cell = po.w / pc.y;\n"
+"    float2 q = p.xy - po.xy, ci = floor(q / cell);\n"
+"    float2 uc = (ci + 0.5) * cell / po.zw, du = 0.25 * cell / po.zw;\n"
+"    float3 a = 0.0;\n"
+"    [unroll] for (int j = 0; j < 4; j++) {\n"
+"      float2 o = float2((j & 1) ? du.x : -du.x, (j & 2) ? du.y : -du.y);\n"
+"      a += pt.SampleLevel(psm, clamp(pl.xy + saturate(uc + o) * (pl.zw - pl.xy),\n"
+"                                     pl.xy + 0.5, pl.zw - 0.5) * pk.xy, 0).rgb;\n"
+"    }\n"
+"    int2 b = int2(ci) & 3;\n"
+"    float d = (BAYER4[b.y * 4 + b.x] + 0.5) / 16.0 - 0.5;\n"
+"    return float4(saturate(floor(saturate(a * 0.25) * 31.0 + 0.5 + d) / 31.0), 1.0);\n"
+"  }\n"
 "  [branch] if (pa.z != 0.0) {\n"
 "    float2 d = u * 2.0 - 1.0;\n"
 "    d *= 1.0 + d.yx * d.yx * pa.z * float2(0.75, 1.0);\n"
@@ -1502,6 +1517,12 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
                 t[4] = glow_make(dev, ctx, in, k, cw, ch);
                 k[15] = t[4] ? 0.2f * crt_s : 0.0f;
                 k[16] = 0.06f * crt_s;
+            } else if (crt == CRT_N64) {
+                /* The N64 look (the game's to-do 505): the picture in cells of the N64's 240 lines (square, so
+                 * 320 across at 4:3, more on a wider picture), each the average of its part of the frame, in
+                 * 15-bit colour with a 4 x 4 ordered dither (the N64's 16-bit frame buffer). No scanlines. */
+                k[13] = 0.0f;
+                k[17] = 240.0f;         /* pc.y */
             }
             ok = run_draw(ctx, NULL, s_crtps, t, 5, rtv, ox, oy, vw, vh, k);
             break;
