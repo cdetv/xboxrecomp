@@ -30,6 +30,7 @@ set(KERNEL_SOURCES
     nv2a_draw_d3d11.c
     postfx_d3d11.c
     dof_d3d11.c
+    mirror_d3d11.c
     ao_d3d11.c
     mblur_d3d11.c
     vsync_d3d11.c

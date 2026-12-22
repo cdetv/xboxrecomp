@@ -46,6 +46,7 @@
 #include <dxgi1_4.h>    /* IDXGIAdapter3: video memory use */
 #include "postfx_d3d11.h"
 #include "dof_d3d11.h"
+#include "mirror_d3d11.h"
 #include "ao_d3d11.h"
 #include "mblur_d3d11.h"
 #include "vsync_d3d11.h"
@@ -11553,6 +11554,16 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_SCENE_END) {
         scene_copy();
+        return;
+    }
+    if (id == NV_HOST_FX_MIRROR) {
+        si = surface_current();
+        if (si >= 0 && mirror_draw(s_dev, s_ctx, s_surf[si].tex, s_surf[si].rtv,
+                                   to_host(g_pb.clip_x, surf_sx(si)), to_host(g_pb.clip_y, surf_sy(si)),
+                                   to_host(g_pb.clip_w, surf_sx(si)), to_host(g_pb.clip_h, surf_sy(si)))
+            && g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     host mirror on %08X, %ux%u%c", s_surf[si].addr, g_pb.clip_w,
+                    g_pb.clip_h, 10);
         return;
     }
     if (id != NV_HOST_FX_DOF)
