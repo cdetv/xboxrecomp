@@ -103,6 +103,7 @@ static const char *const s_cvd_name[CVD_MODES] = { "off", "protanopia",
                                                    "deuteranopia",
                                                    "tritanopia" };
 static volatile LONG s_cvd;           /* CVD_* */
+static volatile LONG s_cvd_strength;  /* a float: 0 .. 100 % of the shift */
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 
 static LONG fbits(float f)
@@ -187,9 +188,11 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     float cs = env_float("RECOMP_CRT_STRENGTH", 0.0f, CRT_HI, CRT_DEF);
     int cvd = env_choice("RECOMP_COLOUR_BLIND", s_cvd_name, CVD_MODES,
                          "off, protanopia, deuteranopia or tritanopia");
+    float cvs = env_float("RECOMP_COLOUR_BLIND_STRENGTH", 0.0f, 100.0f, 100.0f);
 
     (void)once; (void)p; (void)ctx;
     InterlockedExchange(&s_cvd, cvd);
+    InterlockedExchange(&s_cvd_strength, fbits(cvs));
     InterlockedExchange(&s_gamma, fbits(g));
     InterlockedExchange(&s_contrast, fbits(c));
     InterlockedExchange(&s_saturation, fbits(s));
@@ -214,8 +217,8 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
         fprintf(stderr, "[GPU] postfx: %s %.0f %%%c", s_crt_name[crt], cs,
                 10);
     if (cvd != CVD_OFF)
-        fprintf(stderr, "[GPU] postfx: colour-blind filter %s%c",
-                s_cvd_name[cvd], 10);
+        fprintf(stderr, "[GPU] postfx: colour-blind filter %s %.0f %%%c",
+                s_cvd_name[cvd], cvs, 10);
     if (s_force)
         fprintf(stderr, "[GPU] postfx: RECOMP_POSTFX_FORCE: the chain runs"
                 " even when every filter is off%c", 10);
@@ -338,21 +341,39 @@ int xbox_SetCrt(int mode, float strength)
 }
 
 /* For a settings menu: 0 = off, 1 = protanopia, 2 = deuteranopia,
- * 3 = tritanopia. Applies from the next present. 1 = taken. */
-int xbox_SetColourBlind(int mode)
+ * 3 = tritanopia; strength 0 to 100 percent of the shift (100 = the default).
+ * Below 0 leaves either as it is. Applies from the next present. 1 = taken. */
+int xbox_SetColourBlind(int mode, float strength)
 {
+    int ok = 1;
+
     params();
-    if (mode < 0 || mode >= CVD_MODES)
-        return 0;
-    InterlockedExchange(&s_cvd, mode);
-    return 1;
+    if (mode >= CVD_MODES)
+        ok = 0;
+    else if (mode >= 0)
+        InterlockedExchange(&s_cvd, mode);
+    if (strength >= 0.0f) {
+        if (in_range(strength, 0.0f, 100.0f))
+            InterlockedExchange(&s_cvd_strength, fbits(strength));
+        else
+            ok = 0;
+    }
+    return ok;
+}
+
+/* The filter for the picture stage's one free constant: the mode plus 0.4 of
+ * the strength (1.0 .. 1.4 = protanopia, 0 .. 100 %), 0 = off. */
+static float cvd_const(void)
+{
+    float s = fval(&s_cvd_strength) / 100.0f;
+    return s_cvd == CVD_OFF || s <= 0.0f ? 0.0f : (float)s_cvd + 0.4f * s;
 }
 
 static int picture_on(void)
 {
     return fval(&s_gamma) != 1.0f || fval(&s_contrast) != 1.0f
         || fval(&s_saturation) != 1.0f || fval(&s_black) != 0.0f
-        || s_cvd != CVD_OFF;
+        || cvd_const() != 0.0f;
 }
 
 /* The crt stage's mode, CRT_OFF at strength 0. */
@@ -442,7 +463,7 @@ static const char s_hlsl[] =
 "float3 cvd_fix(float3 v, float m) {\n"
 "  float3x3 s = m < 1.5 ? CVD_P : m < 2.5 ? CVD_D : CVD_T;\n"
 "  float3 sim = mul(CVD_LMS2RGB, mul(s, mul(CVD_RGB2LMS, v)));\n"
-"  return saturate(v + mul(CVD_ERR, v - sim));\n"
+"  return saturate(v + mul(CVD_ERR, v - sim) * frac(m) * 2.5);\n"
 "}\n"
 "float3 pic_adjust(float3 v) {\n"
 "  [branch] if (pa.w != 0.0)\n"
@@ -1536,7 +1557,7 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
             k[13] = fval(&s_contrast);
             k[14] = fval(&s_saturation);
             k[15] = fval(&s_black) / 100.0f;
-            k[7] = (float)s_cvd;        /* po.w: the colour-blind filter */
+            k[7] = cvd_const();         /* po.w: the colour-blind filter */
             ok = run_pass(ctx, s_ps, in, rtv, ox, oy, vw, vh, k);
             break;
         }
@@ -1822,9 +1843,9 @@ int xbox_SetCrt(int mode, float strength)
     return 0;
 }
 
-int xbox_SetColourBlind(int mode)
+int xbox_SetColourBlind(int mode, float strength)
 {
-    (void)mode;
+    (void)mode; (void)strength;
     return 0;
 }
 
