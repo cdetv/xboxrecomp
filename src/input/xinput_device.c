@@ -553,6 +553,17 @@ static void find_pad_names(void)
 }
 #endif
 
+int xbox_InputHostPadKind(DWORD slot)
+{
+    if (slot >= HOST_SLOTS || !xbox_InputHostPadConnected(slot))
+        return 0;
+#if defined(_WIN32)
+    return slot >= XBOX_MAX_CONTROLLERS ? xbox_SdlPadKind((int)(slot - XBOX_MAX_CONTROLLERS)) : 0;
+#else
+    return xbox_SdlPadKind((int)slot);
+#endif
+}
+
 int xbox_InputHostPadName(DWORD slot, char *out, int size)
 {
     if (size > 0)

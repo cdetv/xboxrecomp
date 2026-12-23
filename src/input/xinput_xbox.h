@@ -174,6 +174,9 @@ int  xbox_InputHostPadOfPort(DWORD dwPort);
  *  (UTF-8), for a host menu: 1 if found, else 0 and out = "". Looked up
  *  again whenever the set of connected pads changes. */
 int  xbox_InputHostPadName(DWORD slot, char *out, int size);
+/** A connected host pad's kind, by what its buttons are called: 0 Xbox-style
+ *  (XInput's pads, any other, none), 1 PlayStation, 2 Nintendo Switch. */
+int  xbox_InputHostPadKind(DWORD slot);
 /* ---- gyro (motion sensors) ------------------------------------------------
  *
  * The pad driving a port, if it has a gyro (PlayStation pads read through
