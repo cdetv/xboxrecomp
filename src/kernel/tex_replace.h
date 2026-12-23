@@ -32,6 +32,14 @@ typedef uint64_t (*TexReplaceNamer)(const char *path_in_pack, void *ctx);
 void tex_replace_set_namer(TexReplaceNamer namer, void *ctx);
 int  tex_replace_set_packs(const char *const *dirs, int n);
 
+/* Single PNGs, each for one hash, above every pack: for a title that picks
+ * a picture itself (one of many in a folder, whatever its name). paths are
+ * UTF-8; n = 0 for none, at most 64 (the rest left out). Any time, any
+ * thread, switched as a pack list is (the folders listed again between two
+ * frames). A file that cannot be read is said once and its texture stays
+ * with the packs' or the title's own. */
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n);
+
 /* 1 when there are replacements (RECOMP_TEX_REPLACE or packs) or
  * RECOMP_TEX_HASH_DUMP is set (read once). */
 int tex_replace_active(void);

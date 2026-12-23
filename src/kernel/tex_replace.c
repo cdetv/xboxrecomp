@@ -56,6 +56,16 @@ static int             s_nwant;
 static volatile LONG   s_want_new;          /* s_want not taken yet */
 static TexReplaceNamer s_namer;
 static void           *s_namer_ctx;
+/* tex_replace_set_files' single PNGs: asked for (under s_want_lock) and
+ * listed. */
+#define MAX_FILES 64
+typedef struct {
+    uint64_t hash;
+    WCHAR    path[MAX_PATH];
+} OneFile;
+static OneFile         s_wfile[MAX_FILES], s_file[MAX_FILES];
+static int             s_nwfile, s_nfile;
+static volatile LONG   s_wfile_new;         /* s_wfile not taken yet */
 
 #define DUMPED_SLOTS 65536              /* hashes dumped so far (0 = empty) */
 static uint64_t    *s_dumped;
@@ -248,7 +258,7 @@ static void finish(void)
         j++;
     }
     s_nrep = j;
-    if (s_npack)
+    if (s_npack || s_nfile)
         fprintf(stderr, "[TEXREP] %d texture(s) replaced; %d PNG(s) left out for one "
                 "higher up that replaces the same texture\n", s_nrep, hidden);
 }
@@ -283,6 +293,34 @@ int tex_replace_set_packs(const char *const *dirs, int n)
     return 1;
 }
 
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n)
+{
+    int i, k = 0;
+
+    AcquireSRWLockExclusive(&s_want_lock);
+    for (i = 0; i < n && k < MAX_FILES; i++) {
+        if (!hashes[i] || !paths[i])
+            continue;
+        s_wfile[k].hash = hashes[i];
+        to_wide_dir(paths[i], s_wfile[k].path);
+        k++;
+    }
+    s_nwfile = k;
+    InterlockedExchange(&s_wfile_new, 1);
+    ReleaseSRWLockExclusive(&s_want_lock);
+}
+
+static void take_files(void)
+{
+    if (!s_wfile_new)
+        return;
+    AcquireSRWLockExclusive(&s_want_lock);
+    memcpy(s_file, s_wfile, sizeof s_file);
+    s_nfile = s_nwfile;
+    InterlockedExchange(&s_wfile_new, 0);
+    ReleaseSRWLockExclusive(&s_want_lock);
+}
+
 /* The list tex_replace_set_packs left, if there is one, becomes the packs
  * listed. 1 when it did. */
 static int take_wanted(void)
@@ -308,6 +346,11 @@ static void list_all(void)
 {
     const char *e;
     int i;
+    for (i = 0; i < s_nfile; i++)       /* the single PNGs above every pack */
+        add_rep(s_file[i].hash, -1, s_file[i].path);
+    if (s_nfile)
+        fprintf(stderr, "[TEXREP] %d single PNG(s) above the packs (the first: %S)\n",
+                s_nfile, s_file[0].path);
     for (i = 0; i < s_npack; i++) {
         DWORD a = GetFileAttributesW(s_pack[i]);
         PackCount c;
@@ -341,6 +384,7 @@ static void init(void)
         return;
     s_init = 1;
     take_wanted();
+    take_files();
     list_all();
     e = getenv("RECOMP_TEX_HASH_DUMP");
     if (e && *e) {
@@ -362,10 +406,11 @@ int tex_replace_reload(void)
 {
     LARGE_INTEGER t0, t1, f;
     int i;
-    if (!s_init || !s_want_new)
+    if (!s_init || (!s_want_new && !s_wfile_new))
         return 0;                       /* not listed yet: init takes the list */
     QueryPerformanceCounter(&t0);
     take_wanted();
+    take_files();
     for (i = 0; i < s_nrep; i++)
         free(s_rep[i].px);
     s_nrep = 0;
@@ -535,6 +580,10 @@ int tex_replace_set_packs(const char *const *dirs, int n)
 {
     (void)dirs; (void)n;
     return 1;
+}
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n)
+{
+    (void)hashes; (void)paths; (void)n;
 }
 int tex_replace_active(void) { return 0; }
 int tex_replace_reload(void) { return 0; }
