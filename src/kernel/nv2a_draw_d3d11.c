@@ -4933,20 +4933,51 @@ static DXGI_FORMAT tex_bc_format(const Texture *t)
 
 /* RECOMP_TEX_HASH_DUMP: level 0 of guest texture t, decoded, as the PNG a
  * replacement for hash would replace (tex_replace.h). */
-static void dump_guest_tex(const Texture *t, uint64_t hash)
+static uint32_t *guest_tex_px(const Texture *t)
 {
     uint32_t *px, x, y;
     if (!pb_tex_texel(t, 0, 0, &x))
-        return;                         /* a format the sampler cannot read */
+        return NULL;                    /* a format the sampler cannot read */
     px = (uint32_t *)malloc((size_t)t->width * t->height * 4);
     if (!px)
-        return;
+        return NULL;
     for (y = 0; y < t->height; y++)
         for (x = 0; x < t->width; x++)
             if (!pb_tex_texel(t, x, y, &px[(size_t)y * t->width + x]))
                 px[(size_t)y * t->width + x] = 0xFFFFFFFFu;
+    return px;
+}
+
+static void dump_guest_tex(const Texture *t, uint64_t hash)
+{
+    uint32_t *px = guest_tex_px(t);
+    if (!px)
+        return;
     tex_replace_dump(hash, px, t->width, t->height, t->color & 0xFF);
     free(px);
+}
+
+/* Layers for texture t (tex_replace_set_layers): its picture with them over
+ * it, or px (a replacement, *w x *h; NULL for none) when there is none. The
+ * picture under the layers is px, else t's own level 0. */
+static const uint32_t *layered_px(const Texture *t, uint64_t name, const uint32_t *px,
+                                  uint32_t *w, uint32_t *h)
+{
+    uint32_t lw, lh;
+    const uint32_t *out = tex_replace_layers_over(name, NULL, 0, 0, &lw, &lh);
+    if (!out) {
+        uint32_t *own = px ? NULL : guest_tex_px(t);
+        if (px)
+            out = tex_replace_layers_over(name, px, *w, *h, &lw, &lh);
+        else if (own)
+            out = tex_replace_layers_over(name, own, t->width, t->height, &lw, &lh);
+        free(own);
+    }
+    if (!out)
+        return px;
+    *w = lw;
+    *h = lh;
+    return out;
 }
 
 /* Stage st's texture t (hash, palette, lv levels in the guest) drawn as the
@@ -5579,6 +5610,8 @@ guest:
         if (tex_replace_dumping() && tex_replace_dump_new(name))
             dump_guest_tex(t, name);
         px = tex_replace_find(name, &rw, &rh);
+        if (tex_replace_layered(name))
+            px = layered_px(t, name, px, &rw, &rh);
         if (px)
             return replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
     }

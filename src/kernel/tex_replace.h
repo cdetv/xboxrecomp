@@ -40,6 +40,26 @@ int  tex_replace_set_packs(const char *const *dirs, int n);
  * with the packs' or the title's own. */
 void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n);
 
+/* Layers: PNGs with alpha that are laid over a texture's own picture
+ * instead of replacing it, for a title that changes only a part of one (a
+ * sign's letter) and so ships nothing of the picture itself. Each is for
+ * one hash; several for one hash go on in the order given. The picture
+ * under them is a pack's or single file's when there is one for the hash,
+ * else the title's own, enlarged to the first layer's size (every layer of
+ * a hash has that size, or is left out). paths are UTF-8; n = 0 for none,
+ * at most 64. Any time, any thread, switched as tex_replace_set_files'. */
+void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, int n);
+
+/* For the back end: 1 when hash has layers. */
+int tex_replace_layered(uint64_t hash);
+
+/* For the back end: hash's finished picture (B8G8R8A8, *w x *h, kept until
+ * the next list): base (bw x bh, the picture under the layers) enlarged
+ * with the layers over it. With base NULL only a picture finished earlier
+ * is returned. NULL when there is none (no layer could be read). */
+const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,
+                                        uint32_t bh, uint32_t *w, uint32_t *h);
+
 /* 1 when there are replacements (RECOMP_TEX_REPLACE or packs) or
  * RECOMP_TEX_HASH_DUMP is set (read once). */
 int tex_replace_active(void);

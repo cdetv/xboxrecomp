@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* With the GPU renderer, its only user (XBOX_D3D11: src/kernel/CMakeLists.txt).
  * The PNGs are decoded by WIC, Windows only; Linux's twin is
@@ -65,7 +66,11 @@ typedef struct {
 } OneFile;
 static OneFile         s_wfile[MAX_FILES], s_file[MAX_FILES];
 static int             s_nwfile, s_nfile;
-static volatile LONG   s_wfile_new;         /* s_wfile not taken yet */
+static volatile LONG   s_wfile_new;         /* s_wfile (or the layers' list) not taken yet */
+/* tex_replace_set_layers' PNGs: tex_replace_layers.inc, included below. */
+static void layers_take(void);
+static void laid_free(void);
+static int layers_listed(void);
 
 #define DUMPED_SLOTS 65536              /* hashes dumped so far (0 = empty) */
 static uint64_t    *s_dumped;
@@ -317,6 +322,7 @@ static void take_files(void)
     AcquireSRWLockExclusive(&s_want_lock);
     memcpy(s_file, s_wfile, sizeof s_file);
     s_nfile = s_nwfile;
+    layers_take();
     InterlockedExchange(&s_wfile_new, 0);
     ReleaseSRWLockExclusive(&s_want_lock);
 }
@@ -399,7 +405,7 @@ static void init(void)
 int tex_replace_active(void)
 {
     init();
-    return s_nrep > 0 || s_dump;
+    return s_nrep > 0 || s_dump || layers_listed();
 }
 
 int tex_replace_reload(void)
@@ -411,6 +417,7 @@ int tex_replace_reload(void)
     QueryPerformanceCounter(&t0);
     take_wanted();
     take_files();
+    laid_free();                        /* a pack's picture under them may be another now */
     for (i = 0; i < s_nrep; i++)
         free(s_rep[i].px);
     s_nrep = 0;
@@ -465,6 +472,28 @@ static int decode(Replacement *r)
     r->h = h;
     return 1;
 }
+
+/* The layers (tex_replace.h): shared with tex_replace_posix.c. */
+static int layer_decode(const WCHAR *path, uint32_t **px, uint32_t *w, uint32_t *h)
+{
+    Replacement r;
+    memset(&r, 0, sizeof r);
+    wcscpy_s(r.path, MAX_PATH, path);
+    if (!decode(&r))
+        return 0;
+    *px = r.px;
+    *w = r.w;
+    *h = r.h;
+    return 1;
+}
+typedef WCHAR LayerPath[MAX_PATH];
+#define LAYER_PATH          LayerPath
+#define LAYER_TO_PATH(s, o) to_wide_dir(s, o)
+#define LAYER_LOCK()        AcquireSRWLockExclusive(&s_want_lock)
+#define LAYER_UNLOCK()      ReleaseSRWLockExclusive(&s_want_lock)
+#define LAYER_SET_NEW()     InterlockedExchange(&s_wfile_new, 1)
+#define LAYER_FMT           "%S"
+#include "tex_replace_layers.inc"
 
 const uint32_t *tex_replace_find(uint64_t hash, uint32_t *w, uint32_t *h)
 {
@@ -584,6 +613,17 @@ int tex_replace_set_packs(const char *const *dirs, int n)
 void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n)
 {
     (void)hashes; (void)paths; (void)n;
+}
+void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, int n)
+{
+    (void)hashes; (void)paths; (void)n;
+}
+int tex_replace_layered(uint64_t hash) { (void)hash; return 0; }
+const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,
+                                        uint32_t bh, uint32_t *w, uint32_t *h)
+{
+    (void)hash; (void)base; (void)bw; (void)bh; (void)w; (void)h;
+    return NULL;
 }
 int tex_replace_active(void) { return 0; }
 int tex_replace_reload(void) { return 0; }

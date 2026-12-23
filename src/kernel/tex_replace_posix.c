@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,7 +67,11 @@ typedef struct {
 } OneFile;
 static OneFile         s_wfile[MAX_FILES], s_file[MAX_FILES];
 static int             s_nwfile, s_nfile;
-static atomic_int      s_wfile_new;         /* s_wfile not taken yet */
+static atomic_int      s_wfile_new;         /* s_wfile (or the layers' list) not taken yet */
+/* tex_replace_set_layers' PNGs: tex_replace_layers.inc, included below. */
+static void layers_take(void);
+static void laid_free(void);
+static int layers_listed(void);
 
 #define DUMPED_SLOTS 65536              /* hashes dumped so far (0 = empty) */
 static uint64_t    *s_dumped;
@@ -376,6 +381,7 @@ static void take_files(void)
     pthread_mutex_lock(&s_want_lock);
     memcpy(s_file, s_wfile, sizeof s_file);
     s_nfile = s_nwfile;
+    layers_take();
     atomic_store(&s_wfile_new, 0);
     pthread_mutex_unlock(&s_want_lock);
 }
@@ -457,7 +463,7 @@ static void init(void)
 int tex_replace_active(void)
 {
     init();
-    return s_nrep > 0 || s_dump;
+    return s_nrep > 0 || s_dump || layers_listed();
 }
 
 static double now_ms(void)
@@ -475,6 +481,7 @@ int tex_replace_reload(void)
     t0 = now_ms();
     take_wanted();
     take_files();
+    laid_free();                        /* a pack's picture under them may be another now */
     free_reps();
     fprintf(stderr, "[TEXREP] new pack list (%d pack(s)): listing the folders again\n",
             s_npack);
@@ -513,6 +520,28 @@ static int decode(Replacement *r)
     SDL_DestroySurface(png);
     return ok;
 }
+
+/* The layers (tex_replace.h): shared with tex_replace.c. */
+static int layer_decode(const char *path, uint32_t **px, uint32_t *w, uint32_t *h)
+{
+    Replacement r;
+    memset(&r, 0, sizeof r);
+    r.path = (char *)path;
+    if (!decode(&r))
+        return 0;
+    *px = r.px;
+    *w = r.w;
+    *h = r.h;
+    return 1;
+}
+typedef char LayerPath[TR_PATH];
+#define LAYER_PATH          LayerPath
+#define LAYER_TO_PATH(s, o) to_dir(s, o)
+#define LAYER_LOCK()        pthread_mutex_lock(&s_want_lock)
+#define LAYER_UNLOCK()      pthread_mutex_unlock(&s_want_lock)
+#define LAYER_SET_NEW()     atomic_store(&s_wfile_new, 1)
+#define LAYER_FMT           "%s"
+#include "tex_replace_layers.inc"
 
 const uint32_t *tex_replace_find(uint64_t hash, uint32_t *w, uint32_t *h)
 {
