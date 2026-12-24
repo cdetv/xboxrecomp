@@ -50,7 +50,17 @@ void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int
  * at most 64. Any time, any thread, switched as tex_replace_set_files'. */
 void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, int n);
 
-/* For the back end: 1 when hash has layers. */
+/* An editor: for the hashes given (at most 16) the title's fn changes the
+ * texture's picture in place before it goes up (B8G8R8A8, w x h: the title's
+ * own level 0, or a pack's picture, with any layers already on it), for a
+ * fault in a picture that only a rule can describe (a light map's dark seam)
+ * and that must not ship as a changed copy. fn runs on the back end's
+ * thread; NULL or n = 0 for none. Any time, any thread, switched as
+ * tex_replace_set_files'. */
+typedef void (*TexReplaceEditor)(uint64_t hash, uint32_t *px, uint32_t w, uint32_t h, void *ctx);
+void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx);
+
+/* For the back end: 1 when hash has layers or an editor. */
 int tex_replace_layered(uint64_t hash);
 
 /* For the back end: hash's finished picture (B8G8R8A8, *w x *h, kept until

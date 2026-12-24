@@ -618,6 +618,10 @@ void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, in
 {
     (void)hashes; (void)paths; (void)n;
 }
+void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx)
+{
+    (void)hashes; (void)n; (void)fn; (void)ctx;
+}
 int tex_replace_layered(uint64_t hash) { (void)hash; return 0; }
 const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,
                                         uint32_t bh, uint32_t *w, uint32_t *h)

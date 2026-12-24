@@ -33,6 +33,13 @@ typedef struct {
     uint32_t  w, h;
 } Laid;
 
+/* tex_replace_set_editor's: textures whose own picture the title changes in place. */
+#define MAX_EDITED 16
+static uint64_t         s_edited[MAX_EDITED];
+static int              s_nedited;
+static TexReplaceEditor s_editor;
+static void            *s_editor_ctx;
+
 static Layer s_wlayer[MAX_LAYERS], s_layer[MAX_LAYERS];
 static int   s_nwlayer, s_nlayer;
 static Laid  s_laid[MAX_LAYERS];        /* the finished pictures */
@@ -54,6 +61,30 @@ void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, in
     s_nwlayer = k;
     LAYER_SET_NEW();
     LAYER_UNLOCK();
+}
+
+void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx)
+{
+    int i, k = 0;
+
+    LAYER_LOCK();
+    for (i = 0; fn && i < n && k < MAX_EDITED; i++)
+        if (hashes[i])
+            s_edited[k++] = hashes[i];
+    s_editor = fn;
+    s_editor_ctx = ctx;
+    s_nedited = k;
+    LAYER_SET_NEW();
+    LAYER_UNLOCK();
+}
+
+static int edited(uint64_t hash)
+{
+    int i;
+    for (i = 0; i < s_nedited; i++)
+        if (s_edited[i] == hash)
+            return 1;
+    return 0;
 }
 
 /* The finished pictures go: their base (a pack's picture) may have changed. */
@@ -82,7 +113,7 @@ static void layers_take(void)
 
 static int layers_listed(void)
 {
-    return s_nlayer;
+    return s_nlayer || s_nedited;
 }
 
 /* base (bw x bh) enlarged to w x h, bilinear, texel middles on texel middles. */
@@ -155,7 +186,7 @@ int tex_replace_layered(uint64_t hash)
     for (i = 0; i < s_nlayer; i++)
         if (s_layer[i].hash == hash)
             return 1;
-    return 0;
+    return edited(hash);
 }
 
 const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,
@@ -199,6 +230,18 @@ const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uin
         free(l->px);                    /* the finished picture is kept instead */
         l->px = NULL;
         laid++;
+    }
+    if (edited(hash) && s_editor) {         /* the title's own change, after the layers */
+        if (!out) {
+            cw = bw;
+            ch = bh;
+            if (!(out = (uint32_t *)malloc((size_t)cw * ch * 4)))
+                return NULL;
+            memcpy(out, base, (size_t)cw * ch * 4);
+        }
+        s_editor(hash, out, cw, ch, s_editor_ctx);
+        fprintf(stderr, "[TEXREP] %016llX: its picture changed by the title (%ux%u)\n",
+                (unsigned long long)hash, cw, ch);
     }
     if (!out)
         return NULL;
