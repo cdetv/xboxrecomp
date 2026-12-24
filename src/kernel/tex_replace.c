@@ -195,6 +195,77 @@ static int is_png(const WCHAR *name)
     return n > 4 && !_wcsicmp(name + n - 4, L".png");
 }
 
+/* The title's source (tex_replace.h): files inside an archive. */
+static TexReplaceSource s_src;
+
+void tex_replace_set_source(const TexReplaceSource *src)
+{
+    if (src)
+        s_src = *src;
+    else
+        memset(&s_src, 0, sizeof s_src);
+}
+
+typedef struct {
+    const WCHAR *root;
+    int          prio;
+    PackCount   *c;
+} SrcList;
+
+/* One file of a pack the source listed: as scan_pack takes a file. */
+static void src_each(const char *rel, void *each_ctx)
+{
+    SrcList *l = (SrcList *)each_ctx;
+    WCHAR sub[MAX_PATH], full[MAX_PATH], *q, *name;
+    uint64_t h = 0;
+
+    if (!MultiByteToWideChar(CP_UTF8, 0, rel, -1, sub, MAX_PATH)) {
+        l->c->too_long++;
+        return;
+    }
+    for (name = sub, q = sub; *q; q++) {
+        if (*q == L'/')
+            *q = L'\\';
+        if (*q == L'\\')
+            name = q + 1;
+    }
+    if (!is_png(name))
+        return;
+    if (_snwprintf_s(full, MAX_PATH, _TRUNCATE, L"%s\\%s", l->root, sub) < 0) {
+        l->c->too_long++;
+        return;
+    }
+    if (s_namer) {
+        char u[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, sub, -1, u, (int)sizeof u, NULL, NULL))
+            h = s_namer(u, s_namer_ctx);
+    }
+    if (!h)
+        h = name_hash(name);
+    if (!h) {
+        if (!l->c->unmatched++)
+            wcscpy_s(l->c->first_unmatched, MAX_PATH, sub);
+        return;
+    }
+    if (add_rep(h, l->prio, full))
+        l->c->found++;
+}
+
+/* 1 when the pack is the source's (listed into s_rep). */
+static int src_list(const WCHAR *root, int prio, PackCount *c)
+{
+    char u[MAX_PATH * 3];
+    SrcList l;
+
+    if (!s_src.list
+        || !WideCharToMultiByte(CP_UTF8, 0, root, -1, u, (int)sizeof u, NULL, NULL))
+        return 0;
+    l.root = root;
+    l.prio = prio;
+    l.c = c;
+    return s_src.list(u, src_each, &l, s_src.ctx) != 0;
+}
+
 /* One pack: every PNG below root (rel = the folder inside it, "" at the
  * top), by the namer, else by the hash its name starts with. */
 static void scan_pack(const WCHAR *root, const WCHAR *rel, int prio, int depth,
@@ -360,12 +431,15 @@ static void list_all(void)
     for (i = 0; i < s_npack; i++) {
         DWORD a = GetFileAttributesW(s_pack[i]);
         PackCount c;
-        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        memset(&c, 0, sizeof c);
+        if (src_list(s_pack[i], i, &c)) {
+            ;                           /* inside the title's archive */
+        } else if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
             fprintf(stderr, "[TEXREP] pack %S: no such folder\n", s_pack[i]);
             continue;
+        } else {
+            scan_pack(s_pack[i], L"", i, 0, &c);
         }
-        memset(&c, 0, sizeof c);
-        scan_pack(s_pack[i], L"", i, 0, &c);
         fprintf(stderr, "[TEXREP] pack %S: %d replacement texture(s)", s_pack[i], c.found);
         if (c.unmatched)
             fprintf(stderr, "; %d PNG(s) named after no texture (the first: %S)",
@@ -438,13 +512,33 @@ static int decode(Replacement *r)
     IWICBitmapDecoder *dec = NULL;
     IWICBitmapFrameDecode *fr = NULL;
     IWICBitmapSource *conv = NULL;
+    IWICStream *st = NULL;
+    void *mem = NULL;
+    size_t mem_n = 0;
     UINT w = 0, h = 0;
     HRESULT hr;
 
     if (!f)
         return 0;
-    hr = IWICImagingFactory_CreateDecoderFromFilename(f, r->path, NULL,
-            GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    if (s_src.read) {                   /* a file inside the title's archive */
+        char u[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, r->path, -1, u, (int)sizeof u, NULL, NULL)
+            && s_src.read(u, &mem, &mem_n, s_src.ctx) && (!mem || mem_n > 0x7FFFFFFFu)) {
+            free(mem);
+            return 0;
+        }
+    }
+    if (mem) {
+        hr = IWICImagingFactory_CreateStream(f, &st);
+        if (SUCCEEDED(hr))
+            hr = IWICStream_InitializeFromMemory(st, (BYTE *)mem, (DWORD)mem_n);
+        if (SUCCEEDED(hr))
+            hr = IWICImagingFactory_CreateDecoderFromStream(f, (IStream *)st, NULL,
+                    WICDecodeMetadataCacheOnDemand, &dec);
+    } else {
+        hr = IWICImagingFactory_CreateDecoderFromFilename(f, r->path, NULL,
+                GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    }
     if (SUCCEEDED(hr))
         hr = IWICBitmapDecoder_GetFrame(dec, 0, &fr);
     if (SUCCEEDED(hr))
@@ -463,6 +557,8 @@ static int decode(Replacement *r)
     if (conv) IWICBitmapSource_Release(conv);
     if (fr) IWICBitmapFrameDecode_Release(fr);
     if (dec) IWICBitmapDecoder_Release(dec);
+    if (st) IWICStream_Release(st);
+    free(mem);
     if (FAILED(hr)) {
         free(r->px);
         r->px = NULL;
@@ -621,6 +717,10 @@ void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, in
 void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx)
 {
     (void)hashes; (void)n; (void)fn; (void)ctx;
+}
+void tex_replace_set_source(const TexReplaceSource *src)
+{
+    (void)src;
 }
 int tex_replace_layered(uint64_t hash) { (void)hash; return 0; }
 const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,

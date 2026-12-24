@@ -14,6 +14,7 @@
 #ifndef TEX_REPLACE_H
 #define TEX_REPLACE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Pack folders, read after RECOMP_TEX_REPLACE's (its PNGs right in it):
@@ -59,6 +60,26 @@ void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, in
  * tex_replace_set_files'. */
 typedef void (*TexReplaceEditor)(uint64_t hash, uint32_t *px, uint32_t w, uint32_t h, void *ctx);
 void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx);
+
+/* A source: files that are not on disk (inside an archive the title reads).
+ * Every path this file opens (a pack's PNG, a single file, a layer) is
+ * offered to read first, and every pack folder to list, as UTF-8 with the
+ * platform's separators.
+ *   read: 0 = not the source's, the file is read from disk; 1 = the
+ *     source's: *data is the whole file from malloc (freed here) and *size
+ *     its bytes, or *data NULL when it has no such file.
+ *   list: 0 = not the source's, a folder on disk; 1 = the source's: each
+ *     was called for every file below dir with its path inside dir ('/' or
+ *     '\' between the parts).
+ * Both run on the back end's thread. Set before the first list (the first
+ * texture), NULL for none. */
+typedef struct {
+    int (*read)(const char *path, void **data, size_t *size, void *ctx);
+    int (*list)(const char *dir, void (*each)(const char *rel, void *each_ctx),
+                void *each_ctx, void *ctx);
+    void *ctx;
+} TexReplaceSource;
+void tex_replace_set_source(const TexReplaceSource *src);
 
 /* For the back end: 1 when hash has layers or an editor. */
 int tex_replace_layered(uint64_t hash);
