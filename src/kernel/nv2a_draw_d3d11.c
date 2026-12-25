@@ -3603,6 +3603,7 @@ typedef struct {
     uint32_t lv;                        /* mip levels uploaded (2D only) */
     uint32_t replaced;                  /* a replacement PNG (tex_replace.h): its levels */
     uint32_t rep_shift;                 /* how much bigger the PNG is, log2, 1/16 levels */
+    uint32_t list;                      /* s_tex_list when it was made: the pack list it was looked up in */
     uint32_t sgn;                       /* channels uploaded signed (tex_signed_mask) */
     uint64_t hash;
     uint32_t used;                      /* s_tex_tick at the last bind */
@@ -3618,6 +3619,7 @@ static GpuTexture s_tex[GPU_TEXTURES];
 static uint16_t   s_tex_head[TEX_BUCKETS];  /* entry index + 1, 0 = none */
 static uint16_t   s_tex_next[GPU_TEXTURES]; /* same, next in the bucket */
 static uint32_t   s_tex_tick;
+static uint32_t   s_tex_list;           /* one more for every new pack list (tex_replace_reload) */
 
 static uint32_t tex_bucket(uint32_t addr)
 {
@@ -3648,7 +3650,7 @@ static void tex_drop(GpuTexture *e)
  * dropped. Linked (tex_link) once its addr is set. */
 static int s_tex_drop_due;              /* a new pack list was taken up mid-frame: drop the textures at the present */
 
-static GpuTexture *tex_take(void)
+static GpuTexture *tex_take(void)               /* its pack list is set here, once for every maker */
 {
     int i, lru = 0;
     for (i = 0; i < GPU_TEXTURES; i++)
@@ -3656,6 +3658,7 @@ static GpuTexture *tex_take(void)
             || (s_tex[lru].tex && s_tex[i].used < s_tex[lru].used))
             lru = i;
     tex_drop(&s_tex[lru]);
+    s_tex[lru].list = s_tex_list;
     return &s_tex[lru];
 }
 
@@ -5486,6 +5489,15 @@ guest:
     s_tex_sgn[st] = sgn;
 
     s_tex_tick++;
+    /* A new pack list is taken up here, not only after a present: a title that switches packs for a picture it
+     * draws once and then leaves on screen (a loading screen's) gets that picture from the new list. Before the
+     * cache is asked: the picture may have been drawn already with the old list (a menu's button), so an entry
+     * made from an older list is made again below. The rest are dropped at the present, as ever. A flag's test
+     * when there is no new list. */
+    if (tex_replace_reload()) {
+        s_tex_drop_due = 1;
+        s_tex_list++;
+    }
     for (i = s_tex_head[tex_bucket(t->offset)]; i; i = s_tex_next[i - 1]) {
         GpuTexture *c = &s_tex[i - 1];
         if (c->addr == t->offset && c->fmt == t->color
@@ -5495,6 +5507,10 @@ guest:
             e = c;
             break;
         }
+    }
+    if (e && e->list != s_tex_list) {
+        tex_drop(e);
+        e = NULL;
     }
     /* Hashed once a frame, not once a bind. A busy scene binds the same few
      * hundred textures thousands of times a frame, and hashing every byte of
@@ -5601,12 +5617,6 @@ guest:
         return e->srv;
     }
 
-    /* A new pack list is taken up here too, not only after a present: a title that switches packs for a
-     * picture it draws once and then leaves on screen (a loading screen's) gets that picture from the new
-     * list. The textures made from the old list are dropped at the present, as ever. A flag's test when
-     * there is no new list. */
-    if (tex_replace_reload())
-        s_tex_drop_due = 1;
     /* New or changed: a replacement PNG for these bytes goes up instead. */
     if (d3 == 1 && !cube && !sgn && tex_replace_active()) {
         uint32_t rw, rh;
@@ -10718,7 +10728,11 @@ static void d3d_present(void)
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
-    if (tex_replace_reload() || s_tex_drop_due) {
+    if (tex_replace_reload()) {
+        s_tex_list++;
+        s_tex_drop_due = 1;
+    }
+    if (s_tex_drop_due) {
         s_tex_drop_due = 0;
         tex_drop_all();
     }
