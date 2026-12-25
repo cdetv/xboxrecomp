@@ -3646,6 +3646,8 @@ static void tex_drop(GpuTexture *e)
 
 /* The entry for a new texture: an empty one, else the least recently used,
  * dropped. Linked (tex_link) once its addr is set. */
+static int s_tex_drop_due;              /* a new pack list was taken up mid-frame: drop the textures at the present */
+
 static GpuTexture *tex_take(void)
 {
     int i, lru = 0;
@@ -5599,6 +5601,12 @@ guest:
         return e->srv;
     }
 
+    /* A new pack list is taken up here too, not only after a present: a title that switches packs for a
+     * picture it draws once and then leaves on screen (a loading screen's) gets that picture from the new
+     * list. The textures made from the old list are dropped at the present, as ever. A flag's test when
+     * there is no new list. */
+    if (tex_replace_reload())
+        s_tex_drop_due = 1;
     /* New or changed: a replacement PNG for these bytes goes up instead. */
     if (d3 == 1 && !cube && !sgn && tex_replace_active()) {
         uint32_t rw, rh;
@@ -10710,8 +10718,10 @@ static void d3d_present(void)
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
-    if (tex_replace_reload())
+    if (tex_replace_reload() || s_tex_drop_due) {
+        s_tex_drop_due = 0;
         tex_drop_all();
+    }
 }
 
 /* Visibility reports (d3d_get_report, below): FIFO [head, tail) and counts. */
