@@ -47,7 +47,7 @@ typedef struct {
     BOOL          connected;
     XINPUT_STATE  state;
     char          name[96];
-    int           kind;         /* 0 Xbox-style, 1 PlayStation, 2 Switch (xbox_SdlPadKind) */
+    int           kind;         /* 0 Xbox, 1 PlayStation, 2 Switch, 3 another kind (xbox_SdlPadKind) */
     LONG          rumble_sent;  /* SDL thread only: last speeds given SDL */
     LONG          light_sent;   /* SDL thread only: the light last given SDL (LIGHT_ON | rgb), 0 = SDL's own */
     unsigned char trig_sent[11];  /* SDL thread only: the right trigger's effect last given SDL (all 0 = none sent) */
@@ -254,7 +254,8 @@ static void pad_added(SDL_JoystickID id)
         g_pads[n].kind = t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ? 1
             : t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR
               || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
-              || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ? 2 : 0;
+              || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ? 2
+            : t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE ? 0 : 3;
     }
     g_pads[n].gyro = g_pads[n].motion != NULL;
     g_pads[n].turn[0] = g_pads[n].turn[1] = 0.0;

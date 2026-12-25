@@ -175,7 +175,8 @@ int  xbox_InputHostPadOfPort(DWORD dwPort);
  *  again whenever the set of connected pads changes. */
 int  xbox_InputHostPadName(DWORD slot, char *out, int size);
 /** A connected host pad's kind, by what its buttons are called: 0 Xbox-style
- *  (XInput's pads, any other, none), 1 PlayStation, 2 Nintendo Switch. */
+ *  (XInput's pads, SDL's Xbox ones, none), 1 PlayStation, 2 Nintendo Switch, 3 a
+ *  pad SDL knows as none of these (a title's generic button names). */
 int  xbox_InputHostPadKind(DWORD slot);
 /* ---- gyro (motion sensors) ------------------------------------------------
  *
