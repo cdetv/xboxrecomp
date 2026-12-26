@@ -3648,6 +3648,8 @@ typedef struct {
     uint32_t replaced;                  /* a replacement PNG (tex_replace.h): its levels */
     uint32_t rep_shift;                 /* how much bigger the PNG is, log2, 1/16 levels */
     uint32_t list;                      /* s_tex_list when it was made: the pack list it was looked up in */
+    uint32_t rep_seen;                  /* TEX_REP_*: whether it was looked up there */
+    uint64_t rep_name, rep_id;          /* its name in the packs, the picture found (tex_replace_id) */
     uint32_t sgn;                       /* channels uploaded signed (tex_signed_mask) */
     uint64_t hash;
     uint32_t used;                      /* s_tex_tick at the last bind */
@@ -3664,6 +3666,17 @@ static uint16_t   s_tex_head[TEX_BUCKETS];  /* entry index + 1, 0 = none */
 static uint16_t   s_tex_next[GPU_TEXTURES]; /* same, next in the bucket */
 static uint32_t   s_tex_tick;
 static uint32_t   s_tex_list;           /* one more for every new pack list (tex_replace_reload) */
+enum { TEX_REP_UNKNOWN, TEX_REP_NEVER, TEX_REP_LOOKED };        /* no packs then; a kind packs can't change; rep_id */
+
+/* t's row length as the cache knows it: 0 for a swizzled or compressed
+ * texture. Its rows have no pitch, the title leaves the last linear
+ * texture's in the register, so the same texture came with 2560 in one draw
+ * and 256 in the next and was made (and kept) twice: a third of all in a new
+ * level of Conker's. */
+static uint32_t tex_key_pitch(const Texture *t)
+{
+    return tex_size_from_format(t->color) ? 0 : t->pitch;
+}
 
 static uint32_t tex_bucket(uint32_t addr)
 {
@@ -3713,21 +3726,80 @@ static void tex_link(GpuTexture *e)
     s_tex_head[tex_bucket(e->addr)] = (uint16_t)(i + 1);
 }
 
-/* Every texture dropped, between two frames: the replacement textures
- * changed (tex_replace_reload), so each one is made again from the guest's
- * bytes at its next bind and looked up in the new list. A short hitch, only
- * on a switch: as a level load, everything in view goes up again. A texture
- * still bound to the context keeps its own reference until it is unbound. */
-static void tex_drop_all(void)
+/* A new pack list was taken up (tex_replace_reload): the textures whose
+ * picture it doesn't change move on to it. The others are made again from
+ * the guest's bytes at their next bind and looked up in the new list. */
+static void tex_relisted(void)
 {
+    int i;
+    s_tex_list++;
+    s_tex_drop_due = 1;
+    for (i = 0; i < GPU_TEXTURES; i++) {
+        GpuTexture *e = &s_tex[i];
+        if (e->tex && e->list == s_tex_list - 1
+            && (e->rep_seen == TEX_REP_NEVER
+                || (e->rep_seen == TEX_REP_LOOKED && e->rep_id != TEX_REPLACE_ID_LAYERED
+                    && tex_replace_id(e->rep_name) == e->rep_id)))
+            e->list = s_tex_list;
+    }
+}
+
+/* A new level (tex_replace_moved_on): the replacements of the one before
+ * leave the GPU, or a pack of big pictures fills the whole cache with levels
+ * left long ago (9 GB with every texture four times as big). Not at once: the last frames
+ * of the old level may still be drawn. What was not bound between a mark
+ * 100 ms on and a present 150 ms later goes. Between two frames. */
+static void tex_level_change(void)
+{
+    static ULONGLONG at;
+    static uint32_t mark;
+    static int step;
+    const ULONGLONG ms = GetTickCount64() - at;
     int i, n = 0;
+
+    if (tex_replace_moved_on()) {
+        step = 1;
+        at = GetTickCount64();
+        return;
+    }
+    if (!step)
+        return;
+    if (step == 1) {
+        if (ms >= 100) {
+            mark = s_tex_tick;
+            step = 2;
+        }
+        return;
+    }
+    if (ms < 250)
+        return;
+    step = 0;
+    for (i = 0; i < GPU_TEXTURES; i++)
+        if (s_tex[i].tex && s_tex[i].replaced && s_tex[i].used <= mark) {
+            tex_drop(&s_tex[i]);
+            n++;
+        }
+    if (n)
+        fprintf(stderr, "[GPU] d3d11: a new level: %d replacement texture(s) of the last one"
+                " let go%c", n, 10);
+}
+
+/* The textures of an older list dropped, between two frames. One still bound
+ * to the context keeps its own reference until it is unbound. */
+static void tex_drop_old(void)
+{
+    int i, n = 0, kept = 0;
     for (i = 0; i < GPU_TEXTURES; i++)
         if (s_tex[i].tex) {
+            if (s_tex[i].list == s_tex_list) {
+                kept++;
+                continue;
+            }
             tex_drop(&s_tex[i]);
             n++;
         }
     fprintf(stderr, "[GPU] d3d11: the replacement textures changed: %d texture(s)"
-            " dropped, made again at their next draw%c", n, 10);
+            " dropped, made again at their next draw; %d the same%c", n, kept, 10);
 }
 static uint32_t  *s_texels;             /* decode scratch */
 static size_t     s_texels_cap;
@@ -5049,6 +5121,228 @@ static int tex_replace_mips(void)
     return on;
 }
 
+/* A replacement's smaller levels are averages of the picture (GenerateMips),
+ * which loses two things the title's own texture does with distance:
+ *
+ * MIPS_FADE: a detail overlay (sand, mud, paint) whose own levels get more
+ * see-through step by step, so it is gone far away. Averaged it never fades
+ * and tiles over the ground. Known by the title's levels alone: each one's
+ * alpha is the averaged level 0's times one factor over the whole picture
+ * (its mean and its most opaque tenth fall by the same share), never rising,
+ * down to 0.6 or less. Of the 853 textures with alpha and levels in Conker
+ * 21 do, and none comes near the line by chance. Ours then get the factor of
+ * the title's level of the same size.
+ *
+ * MIPS_CUT: a cut-out (alpha test, depth written) with one level: thin parts
+ * of the picture (barbed wire) sink under the test in the averages. Each
+ * level's alpha is raised until as much of it passes as of the full picture
+ * (coverage), measured between the texels too: a line raised only just above
+ * the test breaks up in the bilinear filter. Blended pictures (text, buttons, the HUD) never write depth,
+ * so they stay averages. RECOMP_TEX_DISTANCE=0 = averages for all. */
+enum { MIPS_PLAIN, MIPS_FADE, MIPS_CUT };
+#define FADE_LEVELS 13
+
+static uint32_t guest_alpha(const Texture *t, uint32_t x, uint32_t y)
+{
+    uint32_t c;
+    return pb_tex_texel(t, x, y, &c) ? c >> 24 : 255u;
+}
+
+/* Mean of a, and of its most opaque tenth. */
+static void alpha_means(const float *a, uint32_t n, float *mean, float *top)
+{
+    uint32_t hist[256] = { 0 }, i, k = n / 10 ? n / 10 : 1, left = k;
+    double sum = 0.0, high = 0.0;
+    for (i = 0; i < n; i++) {
+        sum += a[i];
+        hist[(uint32_t)(a[i] + 0.5f) & 255u]++;
+    }
+    for (i = 256; i-- && left;) {
+        uint32_t c = hist[i] < left ? hist[i] : left;
+        high += (double)c * i;
+        left -= c;
+    }
+    *mean = (float)(sum / n);
+    *top = (float)(high / k);
+}
+
+/* t's levels fade out: f[k] = level k's share of level 0's alpha. */
+static int guest_fades(const Texture *t, uint32_t lv, float *f)
+{
+    Texture m;
+    uint32_t k, last = 0, x, y, w = t->width, h = t->height;
+    float *a, m0 = 0.0f, ms = 0.0f, mean, top, gm, gt;
+
+    for (k = 1; k < lv && k < FADE_LEVELS && (w >> k) >= 4 && (h >> k) >= 4; k++)
+        last = k;
+    if (!last || !pb_tex_level(t, last, &m))
+        return 0;
+    /* Most textures leave here: the smallest level against a few texels. */
+    for (y = 0; y < m.height; y++)
+        for (x = 0; x < m.width; x++)
+            ms += (float)guest_alpha(&m, x, y);
+    ms /= (float)(m.width * m.height);
+    if (ms >= 254.5f)
+        return 0;
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 32; x++)
+            m0 += (float)guest_alpha(t, (x * 2 + 1) * w / 64, (y * 2 + 1) * h / 64);
+    m0 /= 1024.0f;
+    if (m0 < 8.0f || ms > m0 * 0.7f)
+        return 0;
+    if (!(a = (float *)malloc((size_t)w * h * 2 * sizeof *a)))
+        return 0;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            a[(size_t)y * w + x] = (float)guest_alpha(t, x, y);
+    f[0] = 1.0f;
+    for (k = 1; k <= last; k++) {
+        float *own = a + (size_t)t->width * t->height;
+        uint32_t nw = w / 2, nh = h / 2;
+        for (y = 0; y < nh; y++)            /* level 0 averaged down, in place */
+            for (x = 0; x < nw; x++) {
+                const float *r = a + (size_t)y * 2 * w + x * 2;
+                a[(size_t)y * nw + x] = (r[0] + r[1] + r[w] + r[w + 1]) * 0.25f;
+            }
+        w = nw;
+        h = nh;
+        if (!pb_tex_level(t, k, &m) || m.width != w || m.height != h)
+            break;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                own[(size_t)y * w + x] = (float)guest_alpha(&m, x, y);
+        alpha_means(a, w * h, &mean, &top);
+        alpha_means(own, w * h, &gm, &gt);
+        if (mean < 2.0f || top < 2.0f)
+            break;
+        f[k] = gm / mean;
+        if (fabsf(f[k] - gt / top) > 0.05f || f[k] > f[k - 1] + 0.02f)
+            break;
+    }
+    free(a);
+    if (k <= last || f[last] > 0.6f)
+        return 0;
+    for (k = last + 1; k < FADE_LEVELS; k++)
+        f[k] = f[last];
+    return 1;
+}
+
+static int rep_mips_kind(const Texture *t, uint32_t lv, uint32_t shift, float *f)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TEX_DISTANCE");
+        on = !(v && v[0] == '0');
+    }
+    if (!on)
+        return MIPS_PLAIN;
+    if (lv > 1)
+        return guest_fades(t, lv, f) ? MIPS_FADE : MIPS_PLAIN;
+    return shift && g_pb.alpha_test && (g_pb.alpha_func == 0x204 || g_pb.alpha_func == 0x206)
+           && (g_pb.alpha_ref & 0xFFu) >= 32 && g_pb.depth_test && g_pb.depth_mask
+           ? MIPS_CUT : MIPS_PLAIN;
+}
+
+/* The share of a (w x h) that a bilinear sampler sees pass, alpha times
+ * (pass + 1) / den: four points between each four texels, wrapped. At most
+ * some 60,000 texels are looked at, whole rows evenly over the picture. */
+static double cut_cover(const uint32_t *a, uint32_t w, uint32_t h, uint32_t pass, uint32_t den)
+{
+    const uint32_t step = (w * h) / 60000u + 1, lim = pass * 16u;
+    uint32_t up[256], x, y, i, rows = 0;
+    size_t n = 0;
+
+    for (i = 0; i < 256; i++) {
+        up[i] = i * (pass + 1) / den;
+        if (up[i] > 255u)
+            up[i] = 255u;
+    }
+    for (y = 0; y < h; y += step, rows++) {
+        const uint32_t *r = a + (size_t)y * w, *s = a + (size_t)((y + 1) % h) * w;
+        uint32_t p = up[r[0] >> 24], q = up[s[0] >> 24];
+        for (x = 0; x < w; x++) {
+            const uint32_t x1 = x + 1 < w ? x + 1 : 0, p1 = up[r[x1] >> 24], q1 = up[s[x1] >> 24];
+            if (p | q | p1 | q1)
+                n += (9 * p + 3 * p1 + 3 * q + q1 > lim) + (3 * p + 9 * p1 + q + 3 * q1 > lim)
+                     + (3 * p + p1 + 9 * q + 3 * q1 > lim) + (p + 3 * p1 + 3 * q + 9 * q1 > lim);
+            p = p1;
+            q = q1;
+        }
+    }
+    return (double)n / (4.0 * w * rows);
+}
+
+/* Levels 1.. of px (w x h) made here and put into tex. */
+static void rep_mips(ID3D11Resource *tex, const uint32_t *px, uint32_t w, uint32_t h,
+                     uint32_t levels, uint32_t shift, int kind, const float *f)
+{
+    const uint32_t pass = (g_pb.alpha_ref & 0xFFu) - (g_pb.alpha_func == 0x206); /* alpha above it is drawn */
+    const size_t most = (size_t)(w > 1 ? w / 2 : 1) * (h > 1 ? h / 2 : 1);      /* level 1's texels */
+    uint32_t *a = (uint32_t *)malloc(most * 2 * sizeof *a), *out, l, x, y, c;
+    const uint32_t *src = px;
+    double want = 0.0;
+
+    if (!a)
+        return;
+    out = a + most;
+    if (kind == MIPS_CUT)
+        want = cut_cover(px, w, h, pass, pass + 1);
+    for (l = 1; l < levels; l++) {
+        uint32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+        uint32_t dx = w > 1, dy = h > 1 ? w : 0, num = 256, den = 256;
+        size_t n = (size_t)nw * nh, i;
+        for (y = 0; y < nh; y++)
+            for (x = 0; x < nw; x++) {
+                const uint32_t *r = src + (size_t)y * (h > 1 ? 2 : 1) * w + x * (w > 1 ? 2 : 1);
+                uint32_t p[4], k, v, sa = 0;
+                p[0] = r[0]; p[1] = r[dx]; p[2] = r[dy]; p[3] = r[dy + dx];
+                for (k = 0; k < 4; k++)
+                    sa += p[k] >> 24;
+                v = (sa + 2) / 4 << 24;
+                for (c = 0; c < 24; c += 8) {
+                    uint32_t sc = 0;
+                    /* A cut-out's colour from its visible texels: raised,
+                     * its rim would show what lies under the clear ones. */
+                    for (k = 0; k < 4; k++)
+                        sc += ((p[k] >> c) & 255u) * (kind == MIPS_CUT ? (p[k] >> 24) * 4 + 1 : 1);
+                    k = kind == MIPS_CUT ? sa * 4 + 4 : 4;
+                    v |= (sc + k / 2) / k << c;
+                }
+                a[(size_t)y * nw + x] = v;
+            }
+        if (kind == MIPS_CUT) {
+            uint32_t lo = 1, hi = pass + 1;     /* the least raise that keeps it */
+            while (lo < hi) {
+                uint32_t mid = (lo + hi + 1) / 2;
+                if (cut_cover(a, nw, nh, pass, mid) >= want)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+            num = pass + 1;
+            den = lo;
+        } else {
+            double g = (double)l - (double)shift / 16.0, fr;
+            uint32_t k = g > 0.0 ? (uint32_t)g : 0;
+            fr = g > 0.0 ? g - k : 0.0;
+            if (k > FADE_LEVELS - 2) {
+                k = FADE_LEVELS - 2;
+                fr = 1.0;
+            }
+            num = (uint32_t)((f[k] + (f[k + 1] - f[k]) * fr) * 256.0 + 0.5);
+        }
+        for (i = 0; i < n; i++) {
+            uint32_t v = ((a[i] >> 24) * num + (kind == MIPS_CUT ? 0 : den / 2)) / den;
+            out[i] = (a[i] & 0xFFFFFFu) | (v > 255u ? 255u : v) << 24;
+        }
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, tex, l, NULL, out, nw * 4, nw * nh * 4);
+        src = a;                        /* the averages, not what was drawn from them */
+        w = nw;
+        h = nh;
+    }
+    free(a);
+}
+
 static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
                                               GpuTexture *e, uint64_t hash,
                                               uint32_t palette, uint32_t lv,
@@ -5057,6 +5351,8 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
 {
     D3D11_TEXTURE2D_DESC d;
     uint32_t levels = 1, shift = 0;
+    float fade[FADE_LEVELS];
+    int kind;
     double ratio = (double)w / t->width > (double)h / t->height
                    ? (double)w / t->width : (double)h / t->height;
 
@@ -5091,13 +5387,20 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
     }
     ID3D11DeviceContext_UpdateSubresource(s_ctx, e->tex, 0, NULL, px, w * 4,
                                           w * h * 4);
-    if (levels > 1)
+    kind = levels > 1 ? rep_mips_kind(t, lv, shift, fade) : MIPS_PLAIN;
+    if (kind != MIPS_PLAIN) {
+        rep_mips(e->tex, px, w, h, levels, shift, kind, fade);
+        fprintf(stderr, "[TEXREP] a %s at 0x%08X (%ux%u for %ux%u): its smaller sizes %s%c",
+                kind == MIPS_FADE ? "texture that fades out" : "cut-out", t->offset, w, h, t->width, t->height,
+                kind == MIPS_FADE ? "fade as the title's own" : "keep its thin parts", 10);
+    } else if (levels > 1) {
         ID3D11DeviceContext_GenerateMips(s_ctx, e->srv);
+    }
     e->addr = t->offset;
     e->fmt = t->color;
     e->w = t->width;
     e->h = t->height;
-    e->pitch = t->pitch;
+    e->pitch = tex_key_pitch(t);
     e->palette = palette;
     e->d = 1;
     e->lv = lv;
@@ -5471,6 +5774,8 @@ static ID3D11ShaderResourceView *texture_stage(int st, uint32_t *flags,
     size_t slice = (size_t)t->width * t->height;
 
     uint32_t lv = 1, total, sgn;
+    uint32_t rep_seen = TEX_REP_UNKNOWN;
+    uint64_t rep_name = 0, rep_id = 0;
     DXGI_FORMAT bc;
 
     *flags = 0;
@@ -5538,14 +5843,12 @@ guest:
      * cache is asked: the picture may have been drawn already with the old list (a menu's button), so an entry
      * made from an older list is made again below. The rest are dropped at the present, as ever. A flag's test
      * when there is no new list. */
-    if (tex_replace_reload()) {
-        s_tex_drop_due = 1;
-        s_tex_list++;
-    }
+    if (tex_replace_reload())
+        tex_relisted();
     for (i = s_tex_head[tex_bucket(t->offset)]; i; i = s_tex_next[i - 1]) {
         GpuTexture *c = &s_tex[i - 1];
         if (c->addr == t->offset && c->fmt == t->color
-            && c->w == t->width && c->h == t->height && c->pitch == t->pitch
+            && c->w == t->width && c->h == t->height && c->pitch == tex_key_pitch(t)
             && c->palette == palette && c->d == d3 && c->cube == cube
             && c->lv == lv && c->sgn == sgn) {
             e = c;
@@ -5662,7 +5965,9 @@ guest:
     }
 
     /* New or changed: a replacement PNG for these bytes goes up instead. */
-    if (d3 == 1 && !cube && !sgn && tex_replace_active()) {
+    if (d3 != 1 || cube || sgn) {
+        rep_seen = TEX_REP_NEVER;
+    } else if (tex_replace_active()) {
         uint32_t rw, rh;
         const uint32_t *px;
         uint64_t name = hash_bytes(mem + t->offset, bytes,
@@ -5671,11 +5976,22 @@ guest:
             name = hash_bytes(mem + palette, 256 * 4, name);
         if (tex_replace_dumping() && tex_replace_dump_new(name))
             dump_guest_tex(t, name);
+        rep_seen = TEX_REP_LOOKED;
+        rep_name = name;
+        rep_id = tex_replace_id(name);
         px = tex_replace_find(name, &rw, &rh);
         if (tex_replace_layered(name))
             px = layered_px(t, name, px, &rw, &rh);
-        if (px)
-            return replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
+        if (px) {
+            ID3D11ShaderResourceView *v = replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
+            GpuTexture *m = v ? &s_tex[s_tex_head[tex_bucket(t->offset)] - 1] : NULL;
+            if (m) {                    /* the one just linked: the bucket's first */
+                m->rep_seen = rep_seen;
+                m->rep_name = rep_name;
+                m->rep_id = rep_id;
+            }
+            return v;
+        }
     }
     if (e && e->replaced) {
         tex_drop(e);                    /* its texture is the PNG's size */
@@ -5793,7 +6109,7 @@ make:
         e->fmt = t->color;
         e->w = t->width;
         e->h = t->height;
-        e->pitch = t->pitch;
+        e->pitch = tex_key_pitch(t);
         e->palette = palette;
         e->d = d3;
         e->cube = cube;
@@ -5845,6 +6161,9 @@ make:
         }
     }
     e->hash = hash;
+    e->rep_seen = rep_seen;
+    e->rep_name = rep_name;
+    e->rep_id = rep_id;
     e->hashed_flip = g_pb.flips;
     e->sample_ok = 0;                   /* new bytes: full hashes until calm */
     e->calm_at = tex_now();
@@ -11362,14 +11681,13 @@ static void d3d_present(void)
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
-    if (tex_replace_reload()) {
-        s_tex_list++;
-        s_tex_drop_due = 1;
-    }
+    if (tex_replace_reload())
+        tex_relisted();
     if (s_tex_drop_due) {
         s_tex_drop_due = 0;
-        tex_drop_all();
+        tex_drop_old();
     }
+    tex_level_change();
 }
 
 /* Visibility reports (d3d_get_report, below): FIFO [head, tail) and counts. */
