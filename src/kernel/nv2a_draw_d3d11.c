@@ -5077,6 +5077,228 @@ static int tex_replace_mips(void)
     return on;
 }
 
+/* A replacement's smaller levels are averages of the picture (GenerateMips),
+ * which loses two things the title's own texture does with distance:
+ *
+ * MIPS_FADE: a detail overlay (sand, mud, paint) whose own levels get more
+ * see-through step by step, so it is gone far away. Averaged it never fades
+ * and tiles over the ground. Known by the title's levels alone: each one's
+ * alpha is the averaged level 0's times one factor over the whole picture
+ * (its mean and its most opaque tenth fall by the same share), never rising,
+ * down to 0.6 or less. Of the 853 textures with alpha and levels in Conker
+ * 21 do, and none comes near the line by chance. Ours then get the factor of
+ * the title's level of the same size.
+ *
+ * MIPS_CUT: a cut-out (alpha test, depth written) with one level: thin parts
+ * of the picture (barbed wire) sink under the test in the averages. Each
+ * level's alpha is raised until as much of it passes as of the full picture
+ * (coverage), measured between the texels too: a line raised only just above
+ * the test breaks up in the bilinear filter. Blended pictures (text, buttons, the HUD) never write depth,
+ * so they stay averages. RECOMP_TEX_DISTANCE=0 = averages for all. */
+enum { MIPS_PLAIN, MIPS_FADE, MIPS_CUT };
+#define FADE_LEVELS 13
+
+static uint32_t guest_alpha(const Texture *t, uint32_t x, uint32_t y)
+{
+    uint32_t c;
+    return pb_tex_texel(t, x, y, &c) ? c >> 24 : 255u;
+}
+
+/* Mean of a, and of its most opaque tenth. */
+static void alpha_means(const float *a, uint32_t n, float *mean, float *top)
+{
+    uint32_t hist[256] = { 0 }, i, k = n / 10 ? n / 10 : 1, left = k;
+    double sum = 0.0, high = 0.0;
+    for (i = 0; i < n; i++) {
+        sum += a[i];
+        hist[(uint32_t)(a[i] + 0.5f) & 255u]++;
+    }
+    for (i = 256; i-- && left;) {
+        uint32_t c = hist[i] < left ? hist[i] : left;
+        high += (double)c * i;
+        left -= c;
+    }
+    *mean = (float)(sum / n);
+    *top = (float)(high / k);
+}
+
+/* t's levels fade out: f[k] = level k's share of level 0's alpha. */
+static int guest_fades(const Texture *t, uint32_t lv, float *f)
+{
+    Texture m;
+    uint32_t k, last = 0, x, y, w = t->width, h = t->height;
+    float *a, m0 = 0.0f, ms = 0.0f, mean, top, gm, gt;
+
+    for (k = 1; k < lv && k < FADE_LEVELS && (w >> k) >= 4 && (h >> k) >= 4; k++)
+        last = k;
+    if (!last || !pb_tex_level(t, last, &m))
+        return 0;
+    /* Most textures leave here: the smallest level against a few texels. */
+    for (y = 0; y < m.height; y++)
+        for (x = 0; x < m.width; x++)
+            ms += (float)guest_alpha(&m, x, y);
+    ms /= (float)(m.width * m.height);
+    if (ms >= 254.5f)
+        return 0;
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 32; x++)
+            m0 += (float)guest_alpha(t, (x * 2 + 1) * w / 64, (y * 2 + 1) * h / 64);
+    m0 /= 1024.0f;
+    if (m0 < 8.0f || ms > m0 * 0.7f)
+        return 0;
+    if (!(a = (float *)malloc((size_t)w * h * 2 * sizeof *a)))
+        return 0;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            a[(size_t)y * w + x] = (float)guest_alpha(t, x, y);
+    f[0] = 1.0f;
+    for (k = 1; k <= last; k++) {
+        float *own = a + (size_t)t->width * t->height;
+        uint32_t nw = w / 2, nh = h / 2;
+        for (y = 0; y < nh; y++)            /* level 0 averaged down, in place */
+            for (x = 0; x < nw; x++) {
+                const float *r = a + (size_t)y * 2 * w + x * 2;
+                a[(size_t)y * nw + x] = (r[0] + r[1] + r[w] + r[w + 1]) * 0.25f;
+            }
+        w = nw;
+        h = nh;
+        if (!pb_tex_level(t, k, &m) || m.width != w || m.height != h)
+            break;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                own[(size_t)y * w + x] = (float)guest_alpha(&m, x, y);
+        alpha_means(a, w * h, &mean, &top);
+        alpha_means(own, w * h, &gm, &gt);
+        if (mean < 2.0f || top < 2.0f)
+            break;
+        f[k] = gm / mean;
+        if (fabsf(f[k] - gt / top) > 0.05f || f[k] > f[k - 1] + 0.02f)
+            break;
+    }
+    free(a);
+    if (k <= last || f[last] > 0.6f)
+        return 0;
+    for (k = last + 1; k < FADE_LEVELS; k++)
+        f[k] = f[last];
+    return 1;
+}
+
+static int rep_mips_kind(const Texture *t, uint32_t lv, uint32_t shift, float *f)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TEX_DISTANCE");
+        on = !(v && v[0] == '0');
+    }
+    if (!on)
+        return MIPS_PLAIN;
+    if (lv > 1)
+        return guest_fades(t, lv, f) ? MIPS_FADE : MIPS_PLAIN;
+    return shift && g_pb.alpha_test && (g_pb.alpha_func == 0x204 || g_pb.alpha_func == 0x206)
+           && (g_pb.alpha_ref & 0xFFu) >= 32 && g_pb.depth_test && g_pb.depth_mask
+           ? MIPS_CUT : MIPS_PLAIN;
+}
+
+/* The share of a (w x h) that a bilinear sampler sees pass, alpha times
+ * (pass + 1) / den: four points between each four texels, wrapped. At most
+ * some 60,000 texels are looked at, whole rows evenly over the picture. */
+static double cut_cover(const uint32_t *a, uint32_t w, uint32_t h, uint32_t pass, uint32_t den)
+{
+    const uint32_t step = (w * h) / 60000u + 1, lim = pass * 16u;
+    uint32_t up[256], x, y, i, rows = 0;
+    size_t n = 0;
+
+    for (i = 0; i < 256; i++) {
+        up[i] = i * (pass + 1) / den;
+        if (up[i] > 255u)
+            up[i] = 255u;
+    }
+    for (y = 0; y < h; y += step, rows++) {
+        const uint32_t *r = a + (size_t)y * w, *s = a + (size_t)((y + 1) % h) * w;
+        uint32_t p = up[r[0] >> 24], q = up[s[0] >> 24];
+        for (x = 0; x < w; x++) {
+            const uint32_t x1 = x + 1 < w ? x + 1 : 0, p1 = up[r[x1] >> 24], q1 = up[s[x1] >> 24];
+            if (p | q | p1 | q1)
+                n += (9 * p + 3 * p1 + 3 * q + q1 > lim) + (3 * p + 9 * p1 + q + 3 * q1 > lim)
+                     + (3 * p + p1 + 9 * q + 3 * q1 > lim) + (p + 3 * p1 + 3 * q + 9 * q1 > lim);
+            p = p1;
+            q = q1;
+        }
+    }
+    return (double)n / (4.0 * w * rows);
+}
+
+/* Levels 1.. of px (w x h) made here and put into tex. */
+static void rep_mips(ID3D11Resource *tex, const uint32_t *px, uint32_t w, uint32_t h,
+                     uint32_t levels, uint32_t shift, int kind, const float *f)
+{
+    const uint32_t pass = (g_pb.alpha_ref & 0xFFu) - (g_pb.alpha_func == 0x206); /* alpha above it is drawn */
+    const size_t most = (size_t)(w > 1 ? w / 2 : 1) * (h > 1 ? h / 2 : 1);      /* level 1's texels */
+    uint32_t *a = (uint32_t *)malloc(most * 2 * sizeof *a), *out, l, x, y, c;
+    const uint32_t *src = px;
+    double want = 0.0;
+
+    if (!a)
+        return;
+    out = a + most;
+    if (kind == MIPS_CUT)
+        want = cut_cover(px, w, h, pass, pass + 1);
+    for (l = 1; l < levels; l++) {
+        uint32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+        uint32_t dx = w > 1, dy = h > 1 ? w : 0, num = 256, den = 256;
+        size_t n = (size_t)nw * nh, i;
+        for (y = 0; y < nh; y++)
+            for (x = 0; x < nw; x++) {
+                const uint32_t *r = src + (size_t)y * (h > 1 ? 2 : 1) * w + x * (w > 1 ? 2 : 1);
+                uint32_t p[4], k, v, sa = 0;
+                p[0] = r[0]; p[1] = r[dx]; p[2] = r[dy]; p[3] = r[dy + dx];
+                for (k = 0; k < 4; k++)
+                    sa += p[k] >> 24;
+                v = (sa + 2) / 4 << 24;
+                for (c = 0; c < 24; c += 8) {
+                    uint32_t sc = 0;
+                    /* A cut-out's colour from its visible texels: raised,
+                     * its rim would show what lies under the clear ones. */
+                    for (k = 0; k < 4; k++)
+                        sc += ((p[k] >> c) & 255u) * (kind == MIPS_CUT ? (p[k] >> 24) * 4 + 1 : 1);
+                    k = kind == MIPS_CUT ? sa * 4 + 4 : 4;
+                    v |= (sc + k / 2) / k << c;
+                }
+                a[(size_t)y * nw + x] = v;
+            }
+        if (kind == MIPS_CUT) {
+            uint32_t lo = 1, hi = pass + 1;     /* the least raise that keeps it */
+            while (lo < hi) {
+                uint32_t mid = (lo + hi + 1) / 2;
+                if (cut_cover(a, nw, nh, pass, mid) >= want)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+            num = pass + 1;
+            den = lo;
+        } else {
+            double g = (double)l - (double)shift / 16.0, fr;
+            uint32_t k = g > 0.0 ? (uint32_t)g : 0;
+            fr = g > 0.0 ? g - k : 0.0;
+            if (k > FADE_LEVELS - 2) {
+                k = FADE_LEVELS - 2;
+                fr = 1.0;
+            }
+            num = (uint32_t)((f[k] + (f[k + 1] - f[k]) * fr) * 256.0 + 0.5);
+        }
+        for (i = 0; i < n; i++) {
+            uint32_t v = ((a[i] >> 24) * num + (kind == MIPS_CUT ? 0 : den / 2)) / den;
+            out[i] = (a[i] & 0xFFFFFFu) | (v > 255u ? 255u : v) << 24;
+        }
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, tex, l, NULL, out, nw * 4, nw * nh * 4);
+        src = a;                        /* the averages, not what was drawn from them */
+        w = nw;
+        h = nh;
+    }
+    free(a);
+}
+
 static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
                                               GpuTexture *e, uint64_t hash,
                                               uint32_t palette, uint32_t lv,
@@ -5085,6 +5307,8 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
 {
     D3D11_TEXTURE2D_DESC d;
     uint32_t levels = 1, shift = 0;
+    float fade[FADE_LEVELS];
+    int kind;
     double ratio = (double)w / t->width > (double)h / t->height
                    ? (double)w / t->width : (double)h / t->height;
 
@@ -5119,8 +5343,15 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
     }
     ID3D11DeviceContext_UpdateSubresource(s_ctx, e->tex, 0, NULL, px, w * 4,
                                           w * h * 4);
-    if (levels > 1)
+    kind = levels > 1 ? rep_mips_kind(t, lv, shift, fade) : MIPS_PLAIN;
+    if (kind != MIPS_PLAIN) {
+        rep_mips(e->tex, px, w, h, levels, shift, kind, fade);
+        fprintf(stderr, "[TEXREP] a %s at 0x%08X (%ux%u for %ux%u): its smaller sizes %s%c",
+                kind == MIPS_FADE ? "texture that fades out" : "cut-out", t->offset, w, h, t->width, t->height,
+                kind == MIPS_FADE ? "fade as the title's own" : "keep its thin parts", 10);
+    } else if (levels > 1) {
         ID3D11DeviceContext_GenerateMips(s_ctx, e->srv);
+    }
     e->addr = t->offset;
     e->fmt = t->color;
     e->w = t->width;
