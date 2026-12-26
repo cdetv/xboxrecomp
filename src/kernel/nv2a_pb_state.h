@@ -638,6 +638,11 @@ int nv2a_interp_mem_is_off(void);
  *                     (xbox_GpuOffscreenImage, lined up with the frame).
  *                     One picture a frame (a second window draws over the
  *                     first's). No other params.
+ *   NV_HOST_FX_MIRROR the current colour surface's clip flipped left to
+ *                     right, in place (mirror_d3d11.c): everything drawn so
+ *                     far mirrored, what comes after not (a mirror mode's
+ *                     quick look: send it where the 3D picture is done).
+ *                     No params.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -683,6 +688,7 @@ int nv2a_interp_mem_is_off(void);
 #define NV_HOST_RIPPLES_CHECKER 0x100u  /* NV_HOST_FX_WATER_RIPPLES p14 bits */
 #define NV_HOST_FX_WATER_RINGS 15u
 #define NV_HOST_FX_OFFSCREEN 16u
+#define NV_HOST_FX_MIRROR 17u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

@@ -174,6 +174,10 @@ int  xbox_InputHostPadOfPort(DWORD dwPort);
  *  (UTF-8), for a host menu: 1 if found, else 0 and out = "". Looked up
  *  again whenever the set of connected pads changes. */
 int  xbox_InputHostPadName(DWORD slot, char *out, int size);
+/** A connected host pad's kind, by what its buttons are called: 0 Xbox-style
+ *  (XInput's pads, SDL's Xbox ones, none), 1 PlayStation, 2 Nintendo Switch, 3 a
+ *  pad SDL knows as none of these (a title's generic button names). */
+int  xbox_InputHostPadKind(DWORD slot);
 /* ---- gyro (motion sensors) ------------------------------------------------
  *
  * The pad driving a port, if it has a gyro (PlayStation pads read through
@@ -190,6 +194,12 @@ int  xbox_InputHostPadName(DWORD slot, char *out, int size);
  *  and zeros. Call once a frame whether used or not: a turn left for more
  *  than 1/4 s is thrown away, never applied late. */
 int  xbox_InputGyroTake(DWORD dwPort, float *yaw, float *pitch);
+/* The light bar of the pad that plays dwPort (to-do 499; a DualSense / DualShock 4 through SDL): on with 0xRRGGBB, or
+ * off = the pad's own player colour back. Any thread; sent by SDL's thread on a change. */
+void xbox_InputSetLight(DWORD dwPort, int on, unsigned rgb);
+/* The adaptive right trigger of the pad that plays dwPort (to-do 500; a DualSense): Sony's 11 effect bytes, 0x05 =
+ * off; sent by SDL's thread on a change. */
+void xbox_InputSetTrigger(DWORD dwPort, const unsigned char effect[11]);
 /** Its turn speed now (degrees a second) and XBOX_GYRO_* flags (0: none),
  *  for a host menu's meter. */
 int  xbox_InputGyroRate(DWORD dwPort, float *yaw, float *pitch);

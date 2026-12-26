@@ -412,6 +412,22 @@ int xbox_InputGyroRate(DWORD port, float *yaw, float *pitch)
     return xbox_SdlPadGyroRate(n, yaw, pitch);
 }
 
+/* The adaptive right trigger of the pad that plays port (a DualSense; the title's to-do 500). */
+void xbox_InputSetTrigger(DWORD port, const unsigned char effect[11])
+{
+    const int n = gyro_pad(port);
+    if (n >= 0)
+        xbox_SdlPadTrigger(n, effect);
+}
+
+/* The light bar of the pad that plays port (a PlayStation pad through SDL; others have none). */
+void xbox_InputSetLight(DWORD port, int on, unsigned rgb)
+{
+    const int n = gyro_pad(port);
+    if (n >= 0)
+        xbox_SdlPadLight(n, on, rgb);
+}
+
 void xbox_InputGyroCalibrate(DWORD port)
 {
     int n = gyro_pad(port);
@@ -536,6 +552,17 @@ static void find_pad_names(void)
             xbox_SdlPadName((int)i, g_pad_name[i], sizeof(g_pad_name[i]));
 }
 #endif
+
+int xbox_InputHostPadKind(DWORD slot)
+{
+    if (slot >= HOST_SLOTS || !xbox_InputHostPadConnected(slot))
+        return 0;
+#if defined(_WIN32)
+    return slot >= XBOX_MAX_CONTROLLERS ? xbox_SdlPadKind((int)(slot - XBOX_MAX_CONTROLLERS)) : 0;
+#else
+    return xbox_SdlPadKind((int)slot);
+#endif
+}
 
 int xbox_InputHostPadName(DWORD slot, char *out, int size)
 {

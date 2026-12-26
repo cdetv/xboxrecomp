@@ -46,6 +46,7 @@
 #include <dxgi1_4.h>    /* IDXGIAdapter3: video memory use */
 #include "postfx_d3d11.h"
 #include "dof_d3d11.h"
+#include "mirror_d3d11.h"
 #include "ao_d3d11.h"
 #include "mblur_d3d11.h"
 #include "vsync_d3d11.h"
@@ -1863,6 +1864,7 @@ static void d3d_clear(uint32_t param)
 
 #include "nv2a_draw_d3d11_hlsl.h"
 #include "nv2a_vsh_gpu.h"
+#include "shader_pack.h"
 #include "nv2a_vsh_hlsl.h"
 
 #define NV_CLIP_W 1e-3f                 /* as in nv2a_draw_sw.c */
@@ -1947,8 +1949,9 @@ static ID3D11SamplerState *s_bsamp;
  * appeared, 2026-10-30). The bytecode is kept beside the vertex-program
  * shaders (RECOMP_VSH_GPU_CACHE) as <key>.cso, key = hash of the source as
  * the preprocessor leaves it (src_hash), entry, target and flags, so it
- * compiles once per machine. Unset: no cache.
- * shader_path: that file's name (0 without a cache); shader_file opens it. */
+ * compiles once per machine; a later start packs those files into one
+ * (shader_pack.h). Unset: no cache.
+ * shader_path: that file's name (0 without a cache). */
 #define FNV_PRIME 0x100000001B3ull
 static volatile LONG s_names_pp, s_names_raw;  /* shader_path's names: from
                                                 * the preprocessed source;
@@ -2063,20 +2066,6 @@ static int shader_path(const char *src, const char *entry,
     return 1;
 }
 
-static FILE *shader_file(const char *src, const char *entry,
-                         const char *target, const char *mode, char *path,
-                         size_t cap)
-{
-    FILE *f = NULL;
-
-    if (!shader_path(src, entry, target, path, cap))
-        return NULL;
-    CreateDirectoryA(getenv("RECOMP_VSH_GPU_CACHE"), NULL);
-    if (fopen_s(&f, path, mode))
-        f = NULL;
-    return f;
-}
-
 /* compile_src_ex's flags. CS_NO_TOUCH: a load is not a use (no touch: the
  * combiner setups made ahead, RECOMP_PS_PRELOAD). CS_LOAD_ONLY: NULL when
  * it is not in the cache (RECOMP_PS_PRELOAD=2). */
@@ -2092,11 +2081,37 @@ static ID3DBlob *compile_src_ex(const char *src, const char *entry,
     ID3DBlob *code = NULL, *err = NULL;
     char path[MAX_PATH + 32] = "", tmp[MAX_PATH + 48];
     LARGE_INTEGER t0, t1, fq;
-    FILE *f = shader_file(src, entry, target, "rb", path, sizeof path);
+    FILE *f = NULL;
+    uint64_t key;
+    size_t pn;
+    void *packed;
+    int kind;
     HRESULT hr;
 
     if (loaded)
         *loaded = 0;
+    if (!shader_path(src, entry, target, path, sizeof path))
+        path[0] = 0;
+    if (path[0] && shader_pack_parse(path, &kind, &key)
+        && (packed = shader_pack_get(kind, key, &pn)) != NULL) {
+        if (SUCCEEDED(D3DCreateBlob((SIZE_T)pn, &code)))
+            memcpy(ID3D10Blob_GetBufferPointer(code), packed, pn);
+        else
+            code = NULL;
+        free(packed);
+        if (code) {
+            if (loaded)
+                *loaded = 1;
+            if (!(flags & CS_NO_TOUCH))
+                nv2a_vsh_gpu_cache_touch(path);
+            return code;
+        }
+    }
+    if (path[0]) {
+        CreateDirectoryA(getenv("RECOMP_VSH_GPU_CACHE"), NULL);
+        if (fopen_s(&f, path, "rb"))
+            f = NULL;
+    }
 
     if (f) {
         long n;
@@ -3629,6 +3644,7 @@ typedef struct {
     uint32_t lv;                        /* mip levels uploaded (2D only) */
     uint32_t replaced;                  /* a replacement PNG (tex_replace.h): its levels */
     uint32_t rep_shift;                 /* how much bigger the PNG is, log2, 1/16 levels */
+    uint32_t list;                      /* s_tex_list when it was made: the pack list it was looked up in */
     uint32_t sgn;                       /* channels uploaded signed (tex_signed_mask) */
     uint64_t hash;
     uint32_t used;                      /* s_tex_tick at the last bind */
@@ -3644,6 +3660,7 @@ static GpuTexture s_tex[GPU_TEXTURES];
 static uint16_t   s_tex_head[TEX_BUCKETS];  /* entry index + 1, 0 = none */
 static uint16_t   s_tex_next[GPU_TEXTURES]; /* same, next in the bucket */
 static uint32_t   s_tex_tick;
+static uint32_t   s_tex_list;           /* one more for every new pack list (tex_replace_reload) */
 
 static uint32_t tex_bucket(uint32_t addr)
 {
@@ -3672,7 +3689,9 @@ static void tex_drop(GpuTexture *e)
 
 /* The entry for a new texture: an empty one, else the least recently used,
  * dropped. Linked (tex_link) once its addr is set. */
-static GpuTexture *tex_take(void)
+static int s_tex_drop_due;              /* a new pack list was taken up mid-frame: drop the textures at the present */
+
+static GpuTexture *tex_take(void)               /* its pack list is set here, once for every maker */
 {
     int i, lru = 0;
     for (i = 0; i < GPU_TEXTURES; i++)
@@ -3680,6 +3699,7 @@ static GpuTexture *tex_take(void)
             || (s_tex[lru].tex && s_tex[i].used < s_tex[lru].used))
             lru = i;
     tex_drop(&s_tex[lru]);
+    s_tex[lru].list = s_tex_list;
     return &s_tex[lru];
 }
 
@@ -5185,20 +5205,51 @@ static DXGI_FORMAT tex_bc_format(const Texture *t)
 
 /* RECOMP_TEX_HASH_DUMP: level 0 of guest texture t, decoded, as the PNG a
  * replacement for hash would replace (tex_replace.h). */
-static void dump_guest_tex(const Texture *t, uint64_t hash)
+static uint32_t *guest_tex_px(const Texture *t)
 {
     uint32_t *px, x, y;
     if (!pb_tex_texel(t, 0, 0, &x))
-        return;                         /* a format the sampler cannot read */
+        return NULL;                    /* a format the sampler cannot read */
     px = (uint32_t *)malloc((size_t)t->width * t->height * 4);
     if (!px)
-        return;
+        return NULL;
     for (y = 0; y < t->height; y++)
         for (x = 0; x < t->width; x++)
             if (!pb_tex_texel(t, x, y, &px[(size_t)y * t->width + x]))
                 px[(size_t)y * t->width + x] = 0xFFFFFFFFu;
+    return px;
+}
+
+static void dump_guest_tex(const Texture *t, uint64_t hash)
+{
+    uint32_t *px = guest_tex_px(t);
+    if (!px)
+        return;
     tex_replace_dump(hash, px, t->width, t->height, t->color & 0xFF);
     free(px);
+}
+
+/* Layers for texture t (tex_replace_set_layers): its picture with them over
+ * it, or px (a replacement, *w x *h; NULL for none) when there is none. The
+ * picture under the layers is px, else t's own level 0. */
+static const uint32_t *layered_px(const Texture *t, uint64_t name, const uint32_t *px,
+                                  uint32_t *w, uint32_t *h)
+{
+    uint32_t lw, lh;
+    const uint32_t *out = tex_replace_layers_over(name, NULL, 0, 0, &lw, &lh);
+    if (!out) {
+        uint32_t *own = px ? NULL : guest_tex_px(t);
+        if (px)
+            out = tex_replace_layers_over(name, px, *w, *h, &lw, &lh);
+        else if (own)
+            out = tex_replace_layers_over(name, own, t->width, t->height, &lw, &lh);
+        free(own);
+    }
+    if (!out)
+        return px;
+    *w = lw;
+    *h = lh;
+    return out;
 }
 
 /* Stage st's texture t (hash, palette, lv levels in the guest) drawn as the
@@ -5705,6 +5756,15 @@ guest:
     s_tex_sgn[st] = sgn;
 
     s_tex_tick++;
+    /* A new pack list is taken up here, not only after a present: a title that switches packs for a picture it
+     * draws once and then leaves on screen (a loading screen's) gets that picture from the new list. Before the
+     * cache is asked: the picture may have been drawn already with the old list (a menu's button), so an entry
+     * made from an older list is made again below. The rest are dropped at the present, as ever. A flag's test
+     * when there is no new list. */
+    if (tex_replace_reload()) {
+        s_tex_drop_due = 1;
+        s_tex_list++;
+    }
     for (i = s_tex_head[tex_bucket(t->offset)]; i; i = s_tex_next[i - 1]) {
         GpuTexture *c = &s_tex[i - 1];
         if (c->addr == t->offset && c->fmt == t->color
@@ -5714,6 +5774,10 @@ guest:
             e = c;
             break;
         }
+    }
+    if (e && e->list != s_tex_list) {
+        tex_drop(e);
+        e = NULL;
     }
     /* Hashed once a frame, not once a bind. A busy scene binds the same few
      * hundred textures thousands of times a frame, and hashing every byte of
@@ -5831,6 +5895,8 @@ guest:
         if (tex_replace_dumping() && tex_replace_dump_new(name))
             dump_guest_tex(t, name);
         px = tex_replace_find(name, &rw, &rh);
+        if (tex_replace_layered(name))
+            px = layered_px(t, name, px, &rw, &rh);
         if (px)
             return replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
     }
@@ -11550,8 +11616,14 @@ static void d3d_present(void)
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
-    if (tex_replace_reload())
+    if (tex_replace_reload()) {
+        s_tex_list++;
+        s_tex_drop_due = 1;
+    }
+    if (s_tex_drop_due) {
+        s_tex_drop_due = 0;
         tex_drop_all();
+    }
 }
 
 /* Visibility reports (d3d_get_report, below): FIFO [head, tail) and counts. */
@@ -12441,6 +12513,16 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_SCENE_END) {
         scene_copy();
+        return;
+    }
+    if (id == NV_HOST_FX_MIRROR) {
+        si = surface_current();
+        if (si >= 0 && mirror_draw(s_dev, s_ctx, s_surf[si].tex, s_surf[si].rtv,
+                                   to_host(g_pb.clip_x, surf_sx(si)), to_host(g_pb.clip_y, surf_sy(si)),
+                                   to_host(g_pb.clip_w, surf_sx(si)), to_host(g_pb.clip_h, surf_sy(si)))
+            && g_pb_ftrace == 2)
+            fprintf(stderr, "[FTRACE]     host mirror on %08X, %ux%u%c", s_surf[si].addr, g_pb.clip_w,
+                    g_pb.clip_h, 10);
         return;
     }
     if (id != NV_HOST_FX_DOF)

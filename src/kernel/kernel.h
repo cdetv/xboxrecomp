@@ -709,6 +709,13 @@ NTSTATUS __stdcall xbox_NtQueryVirtualMemory(PVOID BaseAddress, PVOID MemoryInfo
  * File I/O (kernel_file.c)
  * ============================================================================ */
 
+/* 1 when a read-only open of this guest path (one that lets others read) would
+ * be refused right now because another handle holds the file (Win32: a sharing
+ * violation, e.g. a handle still writing it); 0 otherwise, also when the file is
+ * missing. POSIX has no share modes: always 0. For a title's runtime code that
+ * can put off an open the title would treat as fatal. */
+int xbox_FileInUse(const char *xbox_path);
+
 NTSTATUS __stdcall xbox_NtCreateFile(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,

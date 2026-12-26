@@ -1428,7 +1428,10 @@ static void exec_pass_end(volatile uint32_t *regs, LONG bell, int worked)
  * PFB flush that spins until bit 16 of 0x100410 is cleared, which is this
  * thread's job. A trap the timer thread has not taken up within two seconds
  * is withdrawn, so a stalled timer thread slows the executor instead of
- * hanging it. */
+ * hanging it. Never code 5: D3D's handler only sets the event its
+ * D3D_BlockOnTime then waits for without a time limit, so a withdrawn one
+ * froze the title for good (Conker, a PC under heavy load, 2026-12-22).
+ * RECOMP_SWM_DROP5=1: withdrawn as before (test). */
 void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
 {
     extern int kernel_pgraph_swm_post(uint32_t subch, uint32_t param);
@@ -1438,7 +1441,12 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
     LARGE_INTEGER spin_end;
     uint64_t turn_t0 = 0;
     LONG turn_prev = TURN_EXEC;
+    static int drop5 = -1;
 
+    if (drop5 < 0) {
+        const char *e = getenv("RECOMP_SWM_DROP5");
+        drop5 = e && *e == '1';
+    }
     /* RECOMP_FLIP_PACE=title: a late frame flips at once. Software method 1
      * is D3D's flip (nv2a_pb_exec.c, flip_follow_title): param >> 5 is the
      * buffer address | the present interval in bits 0-2 | 8 = immediate.
@@ -1482,7 +1490,8 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
         nv2a_handshake_pass(s_ack_regs, 0);
         nv2a_interp_tick();
         waited = GetTickCount64() - t0;
-        if (waited > 2000 && kernel_pgraph_swm_cancel()) {
+        if (waited > 2000 && ((param & 0x1Fu) != 5 || drop5)
+            && kernel_pgraph_swm_cancel()) {
             fprintf(stderr, "  [NV2A] software method %X (param %08X) not taken"
                     " up in 2 s; skipped\n", param & 0x1Fu, param);
             fflush(stderr);
@@ -1491,7 +1500,7 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t param)
         if (waited > 5000 && waited - warned > 5000) {
             warned = waited;
             fprintf(stderr, "  [NV2A] software method %X (param %08X): ISR/DPC"
-                    " still running after %llu ms\n", param & 0x1Fu, param,
+                    " not run or still running after %llu ms\n", param & 0x1Fu, param,
                     (unsigned long long)waited);
             fflush(stderr);
         }
@@ -1643,6 +1652,22 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             DWORD now_ms = GetTickCount();
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             {
+                /* RECOMP_EXEC_LAG_MS=N, a test switch (Conker to-do 485):
+                 * once PUT has moved, wait N ms before walking, handshakes
+                 * still answered (xbox_Nv2aIdle), as an executor starved of
+                 * CPU time does: the title submits on meanwhile, so the
+                 * segment walked next holds several frames. */
+                static int lag_ms = -1;
+                if (lag_ms < 0) {
+                    const char *e = getenv("RECOMP_EXEC_LAG_MS");
+                    lag_ms = e ? atoi(e) : 0;
+                }
+                if (lag_ms > 0 && put != last_put) {
+                    xbox_Nv2aIdle((DWORD)lag_ms);
+                    put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+                }
+            }
+            {
                 /* RECOMP_PB_IDLE_DUMP: PUT has not moved for 5 s -- what has
                  * the title written past it without kicking? */
                 static int idle_dump = -1;
@@ -1719,6 +1744,27 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     if (last_put && put > last_put) {
                         nv2a_pb_scan(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
                                      XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
+                        /* PUT moving on by more than the walker's 4 MB
+                         * window is D3D leaving one buffer for another, not
+                         * a frame's work: Conker's boot pushbuffer at 0x3000
+                         * for the ring at 0xA03000, whose first PUT is the
+                         * ring's base. The lowest PUT was the boot buffer's,
+                         * and a first-lap wrap whose start was not found
+                         * fell back to it: the walker re-ran the boot
+                         * commands and the 4 MB of memory after them
+                         * (coloured polygons), their fixed-function mode
+                         * stuck (black) and the GPU time went back to the
+                         * boot's (Conker to-do 485: its walk-in started with
+                         * the CPU busy). The bounds are learned afresh. */
+                        if (put - last_put > 0x400000u) {
+                            extern void nv2a_pb_scan_ring(uint32_t, uint32_t);
+                            fprintf(stderr, "  [NV2A] pushbuffer moved "
+                                    "(0x%08X -> 0x%08X): the ring's bounds"
+                                    " learned from here\n", last_put, put);
+                            put_lo = put_hi = put;
+                            nv2a_pb_scan_ring(XBOX_CONTIG_BASE | (put & 0x0FFFFFFFu),
+                                              XBOX_CONTIG_BASE | (put & 0x0FFFFFFFu));
+                        }
                     } else if (last_put && put < last_put) {
                         /* The lowest PUT is not the ring's start when D3D
                          * began on a different buffer. Conker's boot
@@ -1731,6 +1777,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         extern uint32_t nv2a_pb_scan_wrap(uint32_t);
                         uint32_t start = nv2a_pb_scan_wrap(
                             XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu));
+                        int guessed = 0;   /* 1 walked from put_lo, 2 skipped */
                         if (start && (start & 0x0FFFFFFFu) <= put) {
                             extern void nv2a_pb_scan_ring(uint32_t, uint32_t);
                             put_lo = start & 0x0FFFFFFFu;
@@ -1738,10 +1785,19 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                 XBOX_CONTIG_BASE | (put_hi & 0x0FFFFFFFu));
                             nv2a_pb_scan(start,
                                 XBOX_CONTIG_BASE | (put & 0x0FFFFFFFu));
-                        } else if (put > put_lo)
+                        } else if (put - put_lo > 0x400000u) {
+                            /* (put_lo <= put: it took this PUT above.) A
+                             * guess further back than one walk can be is in
+                             * another buffer: walking it runs stale commands
+                             * and whatever memory follows them. Losing this
+                             * segment's draws costs a frame. */
+                            guessed = 2;
+                        } else if (put > put_lo) {
+                            guessed = 1;
                             nv2a_pb_scan(
                                 XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
                                 XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
+                        }
                         /* RECOMP_PB_WRAP_TRACE=all: every wrap, not the
                          * first eight. A wrap whose start was not found
                          * or lies past PUT is always shown: the segment
@@ -1759,9 +1815,20 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                             static unsigned wraps;
                             if (wraps++ < 8 || (wt && !strcmp(wt, "all"))
                                     || !start || (start & 0x0FFFFFFFu) > put)
+                            {
+                                char how[80] = "";
+                                if (guessed == 1)
+                                    snprintf(how, sizeof how, ": walked from"
+                                             " the lowest PUT 0x%08X", put_lo);
+                                else if (guessed == 2)
+                                    snprintf(how, sizeof how, ": not walked,"
+                                             " the lowest PUT 0x%08X is too far"
+                                             " back", put_lo);
                                 fprintf(stderr, "  [NV2A] pushbuffer wrapped "
                                         "(0x%08X -> 0x%08X, ring starts"
-                                        " 0x%08X)\n", last_put, put, start);
+                                        " 0x%08X)%s\n", last_put, put, start,
+                                        how);
+                            }
                         }
                     }
                     /* Periodic, because what the title submits at init is not

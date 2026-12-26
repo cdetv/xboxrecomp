@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,20 @@ static int             s_nwant;
 static atomic_int      s_want_new;          /* s_want not taken yet */
 static TexReplaceNamer s_namer;
 static void           *s_namer_ctx;
+/* tex_replace_set_files' single PNGs: asked for (under s_want_lock) and
+ * listed. */
+#define MAX_FILES 64
+typedef struct {
+    uint64_t hash;
+    char     path[TR_PATH];
+} OneFile;
+static OneFile         s_wfile[MAX_FILES], s_file[MAX_FILES];
+static int             s_nwfile, s_nfile;
+static atomic_int      s_wfile_new;         /* s_wfile (or the layers' list) not taken yet */
+/* tex_replace_set_layers' PNGs: tex_replace_layers.inc, included below. */
+static void layers_take(void);
+static void laid_free(void);
+static int layers_listed(void);
 
 #define DUMPED_SLOTS 65536              /* hashes dumped so far (0 = empty) */
 static uint64_t    *s_dumped;
@@ -289,6 +304,72 @@ static void scan_pack(const char *root, const char *rel, int prio, int depth,
     free_names(names, count);
 }
 
+/* The title's source (tex_replace.h): files inside an archive. */
+static TexReplaceSource s_src;
+
+void tex_replace_set_source(const TexReplaceSource *src)
+{
+    if (src)
+        s_src = *src;
+    else
+        memset(&s_src, 0, sizeof s_src);
+}
+
+typedef struct {
+    const char *root;
+    int         prio;
+    PackCount  *c;
+} SrcList;
+
+/* One file of a pack the source listed: as scan_pack takes a file. */
+static void src_each(const char *rel, void *each_ctx)
+{
+    SrcList *l = (SrcList *)each_ctx;
+    char sub[TR_PATH], full[TR_PATH], *q, *name;
+    uint64_t h = 0;
+
+    if (snprintf(sub, sizeof sub, "%s", rel) >= (int)sizeof sub
+        || snprintf(full, sizeof full, "%s/%s", l->root, rel) >= (int)sizeof full) {
+        l->c->too_long++;
+        return;
+    }
+    for (q = full; *q; q++)
+        if (*q == '\\')
+            *q = '/';
+    for (name = sub, q = sub; *q; q++) {        /* the namer's separators */
+        if (*q == '/')
+            *q = '\\';
+        if (*q == '\\')
+            name = q + 1;
+    }
+    if (!is_png(name))
+        return;
+    if (s_namer)
+        h = s_namer(sub, s_namer_ctx);
+    if (!h)
+        h = name_hash(name);
+    if (!h) {
+        if (!l->c->unmatched++)
+            snprintf(l->c->first_unmatched, sizeof l->c->first_unmatched, "%s", sub);
+        return;
+    }
+    if (add_rep(h, l->prio, full))
+        l->c->found++;
+}
+
+/* 1 when the pack is the source's (listed into s_rep). */
+static int src_list(const char *root, int prio, PackCount *c)
+{
+    SrcList l;
+
+    if (!s_src.list)
+        return 0;
+    l.root = root;
+    l.prio = prio;
+    l.c = c;
+    return s_src.list(root, src_each, &l, s_src.ctx) != 0;
+}
+
 /* Sorted for tex_replace_find, each hash once: the highest folder's. */
 static void finish(void)
 {
@@ -307,7 +388,7 @@ static void finish(void)
         j++;
     }
     s_nrep = j;
-    if (s_npack)
+    if (s_npack || s_nfile)
         fprintf(stderr, "[TEXREP] %d texture(s) replaced; %d PNG(s) left out for one "
                 "higher up that replaces the same texture\n", s_nrep, hidden);
 }
@@ -342,6 +423,35 @@ int tex_replace_set_packs(const char *const *dirs, int n)
     return 1;
 }
 
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n)
+{
+    int i, k = 0;
+
+    pthread_mutex_lock(&s_want_lock);
+    for (i = 0; i < n && k < MAX_FILES; i++) {
+        if (!hashes[i] || !paths[i])
+            continue;
+        s_wfile[k].hash = hashes[i];
+        to_dir(paths[i], s_wfile[k].path);
+        k++;
+    }
+    s_nwfile = k;
+    atomic_store(&s_wfile_new, 1);
+    pthread_mutex_unlock(&s_want_lock);
+}
+
+static void take_files(void)
+{
+    if (!atomic_load(&s_wfile_new))
+        return;
+    pthread_mutex_lock(&s_want_lock);
+    memcpy(s_file, s_wfile, sizeof s_file);
+    s_nfile = s_nwfile;
+    layers_take();
+    atomic_store(&s_wfile_new, 0);
+    pthread_mutex_unlock(&s_want_lock);
+}
+
 /* The list tex_replace_set_packs left, if there is one, becomes the packs
  * listed. 1 when it did. */
 static int take_wanted(void)
@@ -367,14 +477,22 @@ static void list_all(void)
 {
     const char *e;
     int i;
+    for (i = 0; i < s_nfile; i++)       /* the single PNGs above every pack */
+        add_rep(s_file[i].hash, -1, s_file[i].path);
+    if (s_nfile)
+        fprintf(stderr, "[TEXREP] %d single PNG(s) above the packs (the first: %s)\n",
+                s_nfile, s_file[0].path);
     for (i = 0; i < s_npack; i++) {
         PackCount c;
-        if (!is_dir(s_pack[i])) {
+        memset(&c, 0, sizeof c);
+        if (src_list(s_pack[i], i, &c)) {
+            ;                           /* inside the title's archive */
+        } else if (!is_dir(s_pack[i])) {
             fprintf(stderr, "[TEXREP] pack %s: no such folder\n", s_pack[i]);
             continue;
+        } else {
+            scan_pack(s_pack[i], "", i, 0, &c);
         }
-        memset(&c, 0, sizeof c);
-        scan_pack(s_pack[i], "", i, 0, &c);
         fprintf(stderr, "[TEXREP] pack %s: %d replacement texture(s)", s_pack[i], c.found);
         if (c.unmatched)
             fprintf(stderr, "; %d PNG(s) named after no texture (the first: %s)",
@@ -399,6 +517,7 @@ static void init(void)
         return;
     s_init = 1;
     take_wanted();
+    take_files();
     list_all();
     e = getenv("RECOMP_TEX_HASH_DUMP");
     if (e && *e) {
@@ -413,7 +532,7 @@ static void init(void)
 int tex_replace_active(void)
 {
     init();
-    return s_nrep > 0 || s_dump;
+    return s_nrep > 0 || s_dump || layers_listed();
 }
 
 static double now_ms(void)
@@ -426,10 +545,12 @@ static double now_ms(void)
 int tex_replace_reload(void)
 {
     double t0;
-    if (!s_init || !atomic_load(&s_want_new))
+    if (!s_init || (!atomic_load(&s_want_new) && !atomic_load(&s_wfile_new)))
         return 0;                       /* not listed yet: init takes the list */
     t0 = now_ms();
     take_wanted();
+    take_files();
+    laid_free();                        /* a pack's picture under them may be another now */
     free_reps();
     fprintf(stderr, "[TEXREP] new pack list (%d pack(s)): listing the folders again\n",
             s_npack);
@@ -443,9 +564,20 @@ int tex_replace_reload(void)
  * straight alpha, as WIC's 32bppBGRA). 1 on success. */
 static int decode(Replacement *r)
 {
-    SDL_Surface *png = SDL_LoadPNG(r->path), *conv = NULL;
+    SDL_Surface *png = NULL, *conv = NULL;
+    void *mem = NULL;
+    size_t mem_n = 0;
     uint32_t y;
     int ok = 0;
+
+    if (s_src.read && s_src.read(r->path, &mem, &mem_n, s_src.ctx)) {
+        /* a file inside the title's archive */
+        SDL_IOStream *io = mem ? SDL_IOFromConstMem(mem, mem_n) : NULL;
+        if (io)
+            png = SDL_LoadPNG_IO(io, true);
+    } else {
+        png = SDL_LoadPNG(r->path);
+    }
 
     if (png)
         conv = SDL_ConvertSurface(png, SDL_PIXELFORMAT_BGRA32);
@@ -466,8 +598,31 @@ static int decode(Replacement *r)
     }
     SDL_DestroySurface(conv);
     SDL_DestroySurface(png);
+    free(mem);
     return ok;
 }
+
+/* The layers (tex_replace.h): shared with tex_replace.c. */
+static int layer_decode(const char *path, uint32_t **px, uint32_t *w, uint32_t *h)
+{
+    Replacement r;
+    memset(&r, 0, sizeof r);
+    r.path = (char *)path;
+    if (!decode(&r))
+        return 0;
+    *px = r.px;
+    *w = r.w;
+    *h = r.h;
+    return 1;
+}
+typedef char LayerPath[TR_PATH];
+#define LAYER_PATH          LayerPath
+#define LAYER_TO_PATH(s, o) to_dir(s, o)
+#define LAYER_LOCK()        pthread_mutex_lock(&s_want_lock)
+#define LAYER_UNLOCK()      pthread_mutex_unlock(&s_want_lock)
+#define LAYER_SET_NEW()     atomic_store(&s_wfile_new, 1)
+#define LAYER_FMT           "%s"
+#include "tex_replace_layers.inc"
 
 const uint32_t *tex_replace_find(uint64_t hash, uint32_t *w, uint32_t *h)
 {
