@@ -531,6 +531,7 @@ static struct {
     uint32_t boosted;                   /* surfaces made boosted */
     uint32_t rtt_filled;                /* RTT_FILL stage binds */
     uint32_t tex_smooth;                /* stages read smoothly */
+    uint32_t lm_deep;                   /* light maps read with a depth */
     uint32_t movie_43;                  /* movie batches drawn in 4:3 */
     uint32_t movie_fill;                /* movie batches zoomed to the window's width */
     uint32_t movie_part;                /* movie batches in part of the frame,
@@ -1848,8 +1849,9 @@ static ID3D11Buffer       *s_cb1;
 static struct {
     float tclamp[4][4];
     float tfill[4][4];                  /* RECOMP_BOOST_FILL, see rtt_fill */
-    float tsmooth[4][4];                /* x: xbox_SetTextureSmooth's */
-    float tnear[4];                     /* receiver_draw's passes */
+    float tsmooth[4][4];                /* the title's light maps: stage_lightmap */
+    float tnear[4];                     /* x y receiver_draw's passes,
+                                         * z w stage_lightmap's ambient */
     uint32_t tdot[4];                   /* x: SET_DOT_RGBMAPPING, y: dot-product
                                          * modes drawn (pb_dot_modes_on) */
 } s_cbd;
@@ -5891,28 +5893,50 @@ typedef struct {
 static SampEntry s_samp[SAMP_CACHE];
 static int s_nsamp;
 
-/* Textures a title wants read smoothly (xbox_SetTextureSmooth): fn(addr,
- * format, w, h) is asked for each 2D texture a combiner stage reads with
- * bilinear magnification (addr: the stage's offset as programmed, format
- * the NV097 colour code, w x h level 0) and answers nonzero for one to read
- * as a cubic B-spline over the 4 x 4 texels round the point (four bilinear
- * reads, shader bspline) instead of one bilinear read. Meant for baked
- * light maps: a low-resolution picture of the light stretched over a whole
- * level, where bilinear shows the texel grid as steps along every shadow
- * edge (Conker's fence shadows, to-do 106). The B-spline is a little
- * softer than bilinear and has no steps or overshoot. Runs on the executor
- * thread, per draw and stage; NULL (default): none. RECOMP_TEX_SMOOTH=2:
+/* A title's baked light maps (xbox_SetLightmaps): low-resolution pictures
+ * of the light stretched over a whole level. fn(addr, format, w, h, clock,
+ * prev, share) is asked for each 2D or volume texture a combiner stage
+ * reads from guest memory (addr: the stage's offset as programmed, format
+ * the NV097 colour code, w x h level 0) and answers bits (LIGHTMAP_*):
+ *   1  it is a light map: xbox_SetLightmapDepth applies to it;
+ *   2  read it smoothly, where the title reads it with bilinear
+ *      magnification: as a cubic B-spline over the 4 x 4 texels round the
+ *      point (four bilinear reads, shader bspline) instead of one bilinear
+ *      read, which shows the texel grid as steps along every shadow edge
+ *      (Conker's fence shadows, to-do 106). A little softer than bilinear,
+ *      no steps or overshoot;
+ *   4  it is the characters' light map: white where the key light reaches a
+ *      character, so its neutral value is 1, and the ambient goes with it.
+ * clock: the title's clock (-1: not known); *prev, *share: another picture
+ * of the same light map to mix in and its share (0..1), left alone for
+ * none. Runs on the executor thread, per draw and stage; NULL (default):
+ * no light maps, every stage as the title reads it. RECOMP_TEX_SMOOTH=2:
  * on even frames only, for the held-picture check (as RECOMP_DRAW_MERGE=2:
  * photo mode's held picture, RECOMP_FB_DUMP, neighbours differ only by
  * this). */
-typedef int (*xbox_TextureSmoothFn)(uint32_t addr, uint32_t format,
-                                    uint32_t w, uint32_t h);
-static volatile xbox_TextureSmoothFn s_smooth_fn;
+enum { LIGHTMAP_IS = 1, LIGHTMAP_SMOOTH = 2, LIGHTMAP_CHARACTERS = 4 };
+typedef int (*xbox_LightmapFn)(uint32_t addr, uint32_t format, uint32_t w,
+                               uint32_t h, float clock, uint32_t *prev,
+                               float *share);
+static volatile xbox_LightmapFn s_lightmap_fn;
 static int s_smooth_alt = -1;
+static float s_title_clock = -1.0f;     /* seconds; -1 = not known */
 
-void xbox_SetTextureSmooth(xbox_TextureSmoothFn fn)
+void xbox_SetLightmaps(xbox_LightmapFn fn)
 {
-    s_smooth_fn = fn;
+    s_lightmap_fn = fn;
+}
+
+/* How deep the light maps' shade is drawn: an exponent on the part below
+ * the neutral value (shader lm_curve). 1 (default) = as it is, nothing is
+ * worked out; 2 = a half shade becomes a quarter, 0.5 the other way. */
+static volatile float s_lightmap_depth = 1.0f;
+
+void xbox_SetLightmapDepth(float depth)
+{
+    if (!(depth >= 0.25f && depth <= 4.0f))
+        depth = 1.0f;
+    s_lightmap_depth = depth;
 }
 
 /* Movies in 4:3 (xbox_SetMovieStretch). A full-motion video frame is a
@@ -7173,21 +7197,44 @@ static ID3D11PixelShader *water_mask_ps(uint32_t kind)
     return kind < 4 ? s_wmask_ps[kind] : NULL;
 }
 
-static int texture_smooth(int st)
+/* Stage st's texture asked about (xbox_SetLightmaps) and the answer put in
+ * cbuffer D: how the shader reads this stage. For a texture from guest
+ * memory only; volumes too (their depth: the smooth read is 2D). */
+static void stage_lightmap(int st)
 {
     const Texture *t = &g_pb.texs[st];
-    xbox_TextureSmoothFn fn = s_smooth_fn;
+    xbox_LightmapFn fn = s_lightmap_fn;
+    float depth = s_lightmap_depth, share = 0.0f;
+    uint32_t prev = 0;
+    int what;
+
     if (s_smooth_alt < 0) {
         const char *e = getenv("RECOMP_TEX_SMOOTH");
         s_smooth_alt = e && e[0] == '2';
     }
-    if (!fn || ((t->filter >> 24) & 0xF) != 2 || tex_filter() == 0
-        || t->cube || t->depth > 1 || (s_smooth_alt && (g_pb.flips & 1)))
-        return 0;
-    if (!fn(t->offset, t->color, t->width, t->height))
-        return 0;
-    s_stat.tex_smooth++;
-    return 1;
+    if (!fn || t->cube)
+        return;
+    what = fn(t->offset, t->color, t->width, t->height, s_title_clock,
+              &prev, &share);
+    if (!(what & LIGHTMAP_IS))
+        return;
+    if ((what & LIGHTMAP_SMOOTH) && ((t->filter >> 24) & 0xF) == 2
+        && tex_filter() != 0 && t->depth <= 1
+        && !(s_smooth_alt && (g_pb.flips & 1))) {
+        s_cbd.tsmooth[st][0] = 1.0f;
+        s_stat.tex_smooth++;
+    }
+    if (depth != 1.0f) {
+        s_cbd.tsmooth[st][2] = depth - 1.0f;
+        s_cbd.tsmooth[st][3] = (what & LIGHTMAP_CHARACTERS) ? 1.0f : 0.5f;
+        if (what & LIGHTMAP_CHARACTERS) {
+            /* What a half shade (a quarter where a half is neutral) on the
+             * ground beside him is multiplied by. */
+            s_cbd.tnear[2] = powf(0.5f, depth - 1.0f);
+            s_cbd.tnear[3] = (float)st;
+        }
+        s_stat.lm_deep++;
+    }
 }
 
 static ID3D11SamplerState *sampler_stage(int st, int combiners)
@@ -8726,8 +8773,8 @@ static void d3d_draw(void)
             if (rtt & RTT_FILL)
                 memcpy(s_cbd.tfill[st], s_rtt_fill[st],
                        sizeof s_cbd.tfill[st]);
-            if (combiners && !rtt && texture_smooth(st))
-                s_cbd.tsmooth[st][0] = 1.0f;
+            if (combiners && !(rtt & ~(uint32_t)TEX_VOLUME))
+                stage_lightmap(st);
         }
         ct_add(CT_TEXTURES, ct0);
         if (g_pb.alpha_test) {
@@ -10811,7 +10858,10 @@ static void d3d_report(void)
                 s_stat.boosted, s_stat.rtt_filled, s_stat.near_draws, 10);
     if (s_stat.tex_smooth)
         fprintf(stderr, "[GPU] d3d11: %u stage reads smoothed"
-                " (xbox_SetTextureSmooth)%c", s_stat.tex_smooth, 10);
+                " (xbox_SetLightmaps)%c", s_stat.tex_smooth, 10);
+    if (s_stat.lm_deep)
+        fprintf(stderr, "[GPU] d3d11: %u light map reads deepened or"
+                " lightened (xbox_SetLightmapDepth)%c", s_stat.lm_deep, 10);
     if (s_stat.lit_draws || s_stat.lit_waits)
         fprintf(stderr, "[GPU] d3d11: per-pixel lit draws: %u (%u per vertex:"
                 " shader not ready)%c", s_stat.lit_draws, s_stat.lit_waits, 10);
@@ -11954,6 +12004,7 @@ int xbox_HdrStepOn(void)
  * (callback types are the Windows half's; C links by name). */
 void xbox_SetSurfaceBoost(void (*fn)(void)) { (void)fn; }
 void xbox_SetSurfaceBoostBlur(float sigma) { (void)sigma; }
-void xbox_SetTextureSmooth(void (*fn)(void)) { (void)fn; }
+void xbox_SetLightmaps(void (*fn)(void)) { (void)fn; }
+void xbox_SetLightmapDepth(float depth) { (void)depth; }
 
 #endif
