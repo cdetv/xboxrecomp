@@ -3604,6 +3604,8 @@ typedef struct {
     uint32_t replaced;                  /* a replacement PNG (tex_replace.h): its levels */
     uint32_t rep_shift;                 /* how much bigger the PNG is, log2, 1/16 levels */
     uint32_t list;                      /* s_tex_list when it was made: the pack list it was looked up in */
+    uint32_t rep_seen;                  /* TEX_REP_*: whether it was looked up there */
+    uint64_t rep_name, rep_id;          /* its name in the packs, the picture found (tex_replace_id) */
     uint32_t sgn;                       /* channels uploaded signed (tex_signed_mask) */
     uint64_t hash;
     uint32_t used;                      /* s_tex_tick at the last bind */
@@ -3620,6 +3622,17 @@ static uint16_t   s_tex_head[TEX_BUCKETS];  /* entry index + 1, 0 = none */
 static uint16_t   s_tex_next[GPU_TEXTURES]; /* same, next in the bucket */
 static uint32_t   s_tex_tick;
 static uint32_t   s_tex_list;           /* one more for every new pack list (tex_replace_reload) */
+enum { TEX_REP_UNKNOWN, TEX_REP_NEVER, TEX_REP_LOOKED };        /* no packs then; a kind packs can't change; rep_id */
+
+/* t's row length as the cache knows it: 0 for a swizzled or compressed
+ * texture. Its rows have no pitch, the title leaves the last linear
+ * texture's in the register, so the same texture came with 2560 in one draw
+ * and 256 in the next and was made (and kept) twice: a third of all in a new
+ * level of Conker's. */
+static uint32_t tex_key_pitch(const Texture *t)
+{
+    return tex_size_from_format(t->color) ? 0 : t->pitch;
+}
 
 static uint32_t tex_bucket(uint32_t addr)
 {
@@ -3669,21 +3682,80 @@ static void tex_link(GpuTexture *e)
     s_tex_head[tex_bucket(e->addr)] = (uint16_t)(i + 1);
 }
 
-/* Every texture dropped, between two frames: the replacement textures
- * changed (tex_replace_reload), so each one is made again from the guest's
- * bytes at its next bind and looked up in the new list. A short hitch, only
- * on a switch: as a level load, everything in view goes up again. A texture
- * still bound to the context keeps its own reference until it is unbound. */
-static void tex_drop_all(void)
+/* A new pack list was taken up (tex_replace_reload): the textures whose
+ * picture it doesn't change move on to it. The others are made again from
+ * the guest's bytes at their next bind and looked up in the new list. */
+static void tex_relisted(void)
 {
+    int i;
+    s_tex_list++;
+    s_tex_drop_due = 1;
+    for (i = 0; i < GPU_TEXTURES; i++) {
+        GpuTexture *e = &s_tex[i];
+        if (e->tex && e->list == s_tex_list - 1
+            && (e->rep_seen == TEX_REP_NEVER
+                || (e->rep_seen == TEX_REP_LOOKED && e->rep_id != TEX_REPLACE_ID_LAYERED
+                    && tex_replace_id(e->rep_name) == e->rep_id)))
+            e->list = s_tex_list;
+    }
+}
+
+/* A new level (tex_replace_moved_on): the replacements of the one before
+ * leave the GPU, or a pack of big pictures fills the whole cache with levels
+ * left long ago (9 GB with every texture four times as big). Not at once: the last frames
+ * of the old level may still be drawn. What was not bound between a mark
+ * 100 ms on and a present 150 ms later goes. Between two frames. */
+static void tex_level_change(void)
+{
+    static ULONGLONG at;
+    static uint32_t mark;
+    static int step;
+    const ULONGLONG ms = GetTickCount64() - at;
     int i, n = 0;
+
+    if (tex_replace_moved_on()) {
+        step = 1;
+        at = GetTickCount64();
+        return;
+    }
+    if (!step)
+        return;
+    if (step == 1) {
+        if (ms >= 100) {
+            mark = s_tex_tick;
+            step = 2;
+        }
+        return;
+    }
+    if (ms < 250)
+        return;
+    step = 0;
+    for (i = 0; i < GPU_TEXTURES; i++)
+        if (s_tex[i].tex && s_tex[i].replaced && s_tex[i].used <= mark) {
+            tex_drop(&s_tex[i]);
+            n++;
+        }
+    if (n)
+        fprintf(stderr, "[GPU] d3d11: a new level: %d replacement texture(s) of the last one"
+                " let go%c", n, 10);
+}
+
+/* The textures of an older list dropped, between two frames. One still bound
+ * to the context keeps its own reference until it is unbound. */
+static void tex_drop_old(void)
+{
+    int i, n = 0, kept = 0;
     for (i = 0; i < GPU_TEXTURES; i++)
         if (s_tex[i].tex) {
+            if (s_tex[i].list == s_tex_list) {
+                kept++;
+                continue;
+            }
             tex_drop(&s_tex[i]);
             n++;
         }
     fprintf(stderr, "[GPU] d3d11: the replacement textures changed: %d texture(s)"
-            " dropped, made again at their next draw%c", n, 10);
+            " dropped, made again at their next draw; %d the same%c", n, kept, 10);
 }
 static uint32_t  *s_texels;             /* decode scratch */
 static size_t     s_texels_cap;
@@ -5053,7 +5125,7 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
     e->fmt = t->color;
     e->w = t->width;
     e->h = t->height;
-    e->pitch = t->pitch;
+    e->pitch = tex_key_pitch(t);
     e->palette = palette;
     e->d = 1;
     e->lv = lv;
@@ -5427,6 +5499,8 @@ static ID3D11ShaderResourceView *texture_stage(int st, uint32_t *flags,
     size_t slice = (size_t)t->width * t->height;
 
     uint32_t lv = 1, total, sgn;
+    uint32_t rep_seen = TEX_REP_UNKNOWN;
+    uint64_t rep_name = 0, rep_id = 0;
     DXGI_FORMAT bc;
 
     *flags = 0;
@@ -5494,14 +5568,12 @@ guest:
      * cache is asked: the picture may have been drawn already with the old list (a menu's button), so an entry
      * made from an older list is made again below. The rest are dropped at the present, as ever. A flag's test
      * when there is no new list. */
-    if (tex_replace_reload()) {
-        s_tex_drop_due = 1;
-        s_tex_list++;
-    }
+    if (tex_replace_reload())
+        tex_relisted();
     for (i = s_tex_head[tex_bucket(t->offset)]; i; i = s_tex_next[i - 1]) {
         GpuTexture *c = &s_tex[i - 1];
         if (c->addr == t->offset && c->fmt == t->color
-            && c->w == t->width && c->h == t->height && c->pitch == t->pitch
+            && c->w == t->width && c->h == t->height && c->pitch == tex_key_pitch(t)
             && c->palette == palette && c->d == d3 && c->cube == cube
             && c->lv == lv && c->sgn == sgn) {
             e = c;
@@ -5618,7 +5690,9 @@ guest:
     }
 
     /* New or changed: a replacement PNG for these bytes goes up instead. */
-    if (d3 == 1 && !cube && !sgn && tex_replace_active()) {
+    if (d3 != 1 || cube || sgn) {
+        rep_seen = TEX_REP_NEVER;
+    } else if (tex_replace_active()) {
         uint32_t rw, rh;
         const uint32_t *px;
         uint64_t name = hash_bytes(mem + t->offset, bytes,
@@ -5627,11 +5701,22 @@ guest:
             name = hash_bytes(mem + palette, 256 * 4, name);
         if (tex_replace_dumping() && tex_replace_dump_new(name))
             dump_guest_tex(t, name);
+        rep_seen = TEX_REP_LOOKED;
+        rep_name = name;
+        rep_id = tex_replace_id(name);
         px = tex_replace_find(name, &rw, &rh);
         if (tex_replace_layered(name))
             px = layered_px(t, name, px, &rw, &rh);
-        if (px)
-            return replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
+        if (px) {
+            ID3D11ShaderResourceView *v = replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
+            GpuTexture *m = v ? &s_tex[s_tex_head[tex_bucket(t->offset)] - 1] : NULL;
+            if (m) {                    /* the one just linked: the bucket's first */
+                m->rep_seen = rep_seen;
+                m->rep_name = rep_name;
+                m->rep_id = rep_id;
+            }
+            return v;
+        }
     }
     if (e && e->replaced) {
         tex_drop(e);                    /* its texture is the PNG's size */
@@ -5749,7 +5834,7 @@ make:
         e->fmt = t->color;
         e->w = t->width;
         e->h = t->height;
-        e->pitch = t->pitch;
+        e->pitch = tex_key_pitch(t);
         e->palette = palette;
         e->d = d3;
         e->cube = cube;
@@ -5801,6 +5886,9 @@ make:
         }
     }
     e->hash = hash;
+    e->rep_seen = rep_seen;
+    e->rep_name = rep_name;
+    e->rep_id = rep_id;
     e->hashed_flip = g_pb.flips;
     e->sample_ok = 0;                   /* new bytes: full hashes until calm */
     e->calm_at = tex_now();
@@ -10728,14 +10816,13 @@ static void d3d_present(void)
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
-    if (tex_replace_reload()) {
-        s_tex_list++;
-        s_tex_drop_due = 1;
-    }
+    if (tex_replace_reload())
+        tex_relisted();
     if (s_tex_drop_due) {
         s_tex_drop_due = 0;
-        tex_drop_all();
+        tex_drop_old();
     }
+    tex_level_change();
 }
 
 /* Visibility reports (d3d_get_report, below): FIFO [head, tail) and counts. */

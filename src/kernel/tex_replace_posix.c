@@ -28,6 +28,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define TR_PATH 4096
 
@@ -36,9 +37,7 @@ typedef struct {
     int      prio;                      /* 0 = the first pack; the base folder last */
     int      seq;                       /* found order: the first wins in one folder */
     char    *path;
-    uint32_t *px;                       /* decoded on first find */
-    uint32_t w, h;
-    int      failed;                    /* could not be read: said once */
+    struct Pic *pic;                    /* its decoded picture (tex_replace_pool.inc) */
 } Replacement;
 
 static int          s_init;
@@ -72,6 +71,10 @@ static atomic_int      s_wfile_new;         /* s_wfile (or the layers' list) not
 static void layers_take(void);
 static void laid_free(void);
 static int layers_listed(void);
+/* The decoded pictures: tex_replace_pool.inc, included below. */
+static atomic_int      s_ahead_new;         /* tex_replace_prefetch's list not taken yet */
+static void ahead_take(void);
+static void pool_relisted(void);
 
 #define DUMPED_SLOTS 65536              /* hashes dumped so far (0 = empty) */
 static uint64_t    *s_dumped;
@@ -146,10 +149,8 @@ static Replacement *add_rep(uint64_t hash, int prio, const char *path)
 static void free_reps(void)
 {
     int i;
-    for (i = 0; i < s_nrep; i++) {
-        free(s_rep[i].px);
+    for (i = 0; i < s_nrep; i++)
         free(s_rep[i].path);
-    }
     s_nrep = 0;
 }
 
@@ -440,16 +441,20 @@ void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int
     pthread_mutex_unlock(&s_want_lock);
 }
 
-static void take_files(void)
+/* 1 when the single files are other ones than before (not only the layers). */
+static int take_files(void)
 {
+    int changed = 0;
     if (!atomic_load(&s_wfile_new))
-        return;
+        return 0;
     pthread_mutex_lock(&s_want_lock);
+    changed = s_nfile != s_nwfile || memcmp(s_file, s_wfile, (size_t)s_nfile * sizeof *s_file);
     memcpy(s_file, s_wfile, sizeof s_file);
     s_nfile = s_nwfile;
     layers_take();
     atomic_store(&s_wfile_new, 0);
     pthread_mutex_unlock(&s_want_lock);
+    return changed;
 }
 
 /* The list tex_replace_set_packs left, if there is one, becomes the packs
@@ -545,24 +550,35 @@ static double now_ms(void)
 int tex_replace_reload(void)
 {
     double t0;
+    int packs, files;
+    ahead_take();
     if (!s_init || (!atomic_load(&s_want_new) && !atomic_load(&s_wfile_new)))
         return 0;                       /* not listed yet: init takes the list */
     t0 = now_ms();
-    take_wanted();
-    take_files();
+    packs = take_wanted();
+    files = take_files();
     laid_free();                        /* a pack's picture under them may be another now */
+    if (!packs && !files)
+        return 1;                       /* only the layers: the folders are as listed */
     free_reps();
     fprintf(stderr, "[TEXREP] new pack list (%d pack(s)): listing the folders again\n",
             s_npack);
     list_all();
+    pool_relisted();
     fprintf(stderr, "[TEXREP] %d texture(s) replaced now (listed in %.0f ms)\n", s_nrep,
             now_ms() - t0);
     return 1;
 }
 
+typedef struct {
+    const char *path;
+    uint32_t   *px;
+    uint32_t    w, h;
+} Decoded;
+
 /* Decode r's PNG into B8G8R8A8 rows (SDL's BGRA32: those bytes in memory,
- * straight alpha, as WIC's 32bppBGRA). 1 on success. */
-static int decode(Replacement *r)
+ * straight alpha, as WIC's 32bppBGRA). 1 on success. On any thread. */
+static int decode(Decoded *r)
 {
     SDL_Surface *png = NULL, *conv = NULL;
     void *mem = NULL;
@@ -605,9 +621,9 @@ static int decode(Replacement *r)
 /* The layers (tex_replace.h): shared with tex_replace.c. */
 static int layer_decode(const char *path, uint32_t **px, uint32_t *w, uint32_t *h)
 {
-    Replacement r;
+    Decoded r;
     memset(&r, 0, sizeof r);
-    r.path = (char *)path;
+    r.path = path;
     if (!decode(&r))
         return 0;
     *px = r.px;
@@ -624,39 +640,67 @@ typedef char LayerPath[TR_PATH];
 #define LAYER_FMT           "%s"
 #include "tex_replace_layers.inc"
 
-const uint32_t *tex_replace_find(uint64_t hash, uint32_t *w, uint32_t *h)
-{
-    int lo = 0, hi;
-    Replacement *r = NULL;
+static pthread_mutex_t s_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_pool_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  s_pool_done = PTHREAD_COND_INITIALIZER;
+static void pool_turn(void);
 
-    init();
-    hi = s_nrep - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (s_rep[mid].hash == hash) {
-            r = &s_rep[mid];
-            break;
-        }
-        if (s_rep[mid].hash < hash)
-            lo = mid + 1;
-        else
-            hi = mid - 1;
-    }
-    if (!r || r->failed)
-        return NULL;
-    if (!r->px) {
-        if (!decode(r)) {
-            r->failed = 1;
-            fprintf(stderr, "[TEXREP] could not read %s (%s)\n", r->path, SDL_GetError());
-            return NULL;
-        }
-        fprintf(stderr, "[TEXREP] %016llX -> %s (%ux%u)\n",
-                (unsigned long long)hash, r->path, r->w, r->h);
-    }
-    *w = r->w;
-    *h = r->h;
-    return r->px;
+static void *pool_main(void *p)
+{
+    for (;;)
+        pool_turn();
+    return p;
 }
+
+static int pool_threads(int n)
+{
+    int i, k = 0;
+    for (i = 0; i < n; i++) {
+        pthread_t t;
+        if (!pthread_create(&t, NULL, pool_main, NULL)) {
+            pthread_detach(t);
+            k++;
+        }
+    }
+    return k;
+}
+
+static int pool_cpus(void)
+{
+    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+}
+
+static uint64_t pool_ram(void)
+{
+    long n = sysconf(_SC_PHYS_PAGES), s = sysconf(_SC_PAGESIZE);
+    return n > 0 && s > 0 ? (uint64_t)n * (uint64_t)s : 0;
+}
+
+static double pool_ms(void)
+{
+    return now_ms();
+}
+
+static uint64_t pool_stamp(const Replacement *r)
+{
+    struct stat st;
+    if (stat(r->path, &st))
+        return 0;
+    return (((uint64_t)st.st_mtim.tv_sec << 30 ^ (uint64_t)st.st_mtim.tv_nsec)
+            * 0x9E3779B97F4A7C15ull) ^ (uint64_t)st.st_size;
+}
+
+#define POOL_CHAR     char
+#define POOL_DUP(p)   strdup(p)
+#define POOL_LOCK()   pthread_mutex_lock(&s_pool_lock)
+#define POOL_UNLOCK() pthread_mutex_unlock(&s_pool_lock)
+#define POOL_WAIT(c)  pthread_cond_wait(&(c), &s_pool_lock)
+#define POOL_WAKE(c)  pthread_cond_broadcast(&(c))
+#define POOL_WAKE1(c) pthread_cond_signal(&(c))
+#define AHEAD_SET(v)  atomic_store(&s_ahead_new, (v))
+#define AHEAD_NEW()   (atomic_load(&s_ahead_new) != 0)
+#include "tex_replace_pool.inc"
+
 
 int tex_replace_dumping(void)
 {
