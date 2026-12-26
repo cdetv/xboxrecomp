@@ -638,6 +638,16 @@ typedef struct {
  *                     behind the title, so reading the clock from guest
  *                     memory there gives a later frame's). Kept until the
  *                     next; below 0 = not known. Draws nothing.
+ *   NV_HOST_FX_PROBE  what is at one pixel (pixel_probe.h, a debug tool): p0
+ *                     = 1 the draws that follow are tried at the guest pixel
+ *                     p1, p2 (floats, of the surface they go to), each once
+ *                     more into nothing: a slow frame; p0 = 0 done, what went
+ *                     to the current colour surface counts; p0 = 2 the answer
+ *                     fetched when the GPU has it (send it every frame until
+ *                     xbox_ProbeResult gives a new one). Changes no pixel.
+ *   NV_HOST_FX_WHO    p0, p1 the title's own two numbers for what the draws
+ *                     that follow belong to (a kind and a number; 0, 0 none),
+ *                     handed back by the probe. Draws nothing.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -677,6 +687,8 @@ typedef struct {
 #define NV_HOST_FX_CHAR_LOOK 19u
 #define NV_HOST_FX_CAUSTICS 20u
 #define NV_HOST_FX_CLOCK 23u            /* 21, 22: kept for Conker's plans */
+#define NV_HOST_FX_PROBE 24u
+#define NV_HOST_FX_WHO   25u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

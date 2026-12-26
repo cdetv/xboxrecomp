@@ -53,6 +53,7 @@
 #include "vsync_d3d11.h"
 #include "hdr_d3d11.h"
 #include "tex_replace.h"
+#include "pixel_probe.h"
 #include "water_flow.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -8669,6 +8670,94 @@ static void cutout_depth(GpuConsts *k, int c, uint32_t nidx)
                 s_cut[c].ref, 10);
 }
 
+/* "What is at this pixel" (pixel_probe.h, NV_HOST_FX_PROBE): the draws of one
+ * frame between the start and the end mark, each with its own query. */
+#define PROBE_DRAWS 8192
+typedef struct {
+    ID3D11Query *q;                     /* kept from probe to probe */
+    uint32_t seq, addr, who, num;       /* addr: the surface it drew into */
+    int solid;
+    char src[4];
+    Texture tex[4];
+} ProbeDraw;
+static ProbeDraw *s_probe;
+static int      s_probe_state;          /* 0 idle, 1 between the marks, 2 waiting for the GPU */
+static uint32_t s_probe_n, s_probe_seen, s_probe_addr;
+static float    s_probe_x, s_probe_y;   /* guest pixels */
+static uint32_t s_who_kind, s_who_num;  /* NV_HOST_FX_WHO */
+
+/* The batch d3d_draw is about to draw (everything bound), first into nothing
+ * at the probed pixel: before the real draw, so its own depth is not there
+ * yet. The state it changes is put back. A count the title has running may
+ * see one pixel more. */
+static void probe_draw(int si, uint32_t nidx, uint32_t bound,
+                       const D3D11_RECT *sc, ID3D11BlendState *bs,
+                       const float *bf, ID3D11DepthStencilState *ds)
+{
+    uint32_t mask = g_pb.depth_mask, wmask = g_pb.stencil_wmask;
+    ID3D11DepthStencilState *dsn;
+    D3D11_QUERY_DESC qd;
+    ProbeDraw *p;
+    D3D11_RECT r;
+    int st;
+
+    s_probe_seen++;
+    if (s_off.on || !(g_pb.color_mask & 0x00010101u)
+        || s_probe_n >= PROBE_DRAWS)
+        return;                         /* another picture's, or no colour */
+    r.left = (LONG)(s_probe_x * surf_sx(si));
+    r.top = (LONG)(s_probe_y * surf_sy(si));
+    r.right = r.left + 1;
+    r.bottom = r.top + 1;
+    if (r.left < sc->left || r.left >= sc->right || r.top < sc->top
+        || r.top >= sc->bottom)
+        return;
+    if (!s_bs_no_colour) {
+        D3D11_BLEND_DESC d;
+        memset(&d, 0, sizeof d);        /* blend off, write mask 0 */
+        if (FAILED(ID3D11Device_CreateBlendState(s_dev, &d, &s_bs_no_colour)))
+            return;
+    }
+    p = &s_probe[s_probe_n];
+    if (!p->q) {
+        qd.Query = D3D11_QUERY_OCCLUSION;
+        qd.MiscFlags = 0;
+        if (FAILED(ID3D11Device_CreateQuery(s_dev, &qd, &p->q))) {
+            p->q = NULL;
+            return;
+        }
+    }
+    g_pb.depth_mask = 0;
+    g_pb.stencil_wmask = 0;
+    dsn = ds_state();
+    g_pb.depth_mask = mask;
+    g_pb.stencil_wmask = wmask;
+    if (!dsn)
+        return;
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_bs_no_colour, NULL,
+                                        0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, dsn,
+            g_pb.stencil_ref & 0xFFu);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &r);
+    ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)p->q);
+    ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, 0, 0);
+    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)p->q);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, sc);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, bs, bf, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds,
+            g_pb.stencil_ref & 0xFFu);
+    p->seq = s_probe_seen;
+    p->addr = s_surf[si].addr;
+    p->who = s_who_kind;
+    p->num = s_who_num;
+    p->solid = !g_pb.blend_enable && g_pb.depth_mask;
+    for (st = 0; st < 4; st++) {
+        p->src[st] = (bound & (0x111u << st)) ? s_tex_src[st] : '-';
+        p->tex[st] = g_pb.texs[st];
+    }
+    s_probe_n++;
+}
+
 /* A merged batch (g_pb.merge_part) that gets the cut-out depth pass: each
  * part drawn and then drawn into depth before the next part's colour, as the
  * title's own batches were, so overlapping strands hide each other as they
@@ -9778,6 +9867,8 @@ static void d3d_draw(void)
     ID3D11DeviceContext_OMSetBlendState(s_ctx, bs, bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds,
             g_pb.stencil_ref & 0xFFu);
+    if (s_probe_state == 1)
+        probe_draw(si, nidx, bound, &sc, bs, bf, ds);
     cut = cutout_on() ? cutout_match(zi, bound) : -1;
     if (cut >= 0 && g_pb.merge_nparts > 1
         && cutout_parts(&k, cut, gvs ? g_pb.merge_part : s_part_out,
@@ -12116,6 +12207,138 @@ int xbox_GpuShownRect(float dst[4])
     return 1;
 }
 
+/* NV_HOST_FX_PROBE: the marks, and the answer once the GPU has it. The
+ * textures' names are worked out here, for the few draws that were seen:
+ * the title's bytes as they are now, a frame or two after the draw. */
+static volatile LONG s_probe_lk;
+static XboxProbeHit s_probe_out[XBOX_PROBE_HITS];
+static int      s_probe_nout;
+static uint32_t s_probe_serial, s_probe_tried;
+
+static void probe_lock(void)
+{
+    while (InterlockedExchange(&s_probe_lk, 1))
+        SwitchToThread();
+}
+
+static void probe_unlock(void)
+{
+    InterlockedExchange(&s_probe_lk, 0);
+}
+
+int xbox_ProbeResult(XboxProbeHit *out, int max, uint32_t *serial,
+                     uint32_t *draws)
+{
+    int n;
+
+    probe_lock();
+    n = s_probe_nout < max ? s_probe_nout : max;
+    if (n > 0)
+        memcpy(out, s_probe_out, (size_t)n * sizeof *out);
+    if (serial)
+        *serial = s_probe_serial;
+    if (draws)
+        *draws = s_probe_tried;
+    probe_unlock();
+    return n > 0 ? n : 0;
+}
+
+static uint64_t probe_tex_name(const Texture *t)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t bytes = t->cube || t->depth > 1 ? 0 : pb_tex_bytes(t);
+    uint64_t name;
+
+    if (!bytes || !t->offset)
+        return 0;
+    name = hash_bytes(mem + t->offset, bytes, 0xCBF29CE484222325ull);
+    if (t->color == 0x0B && t->palette)
+        name = hash_bytes(mem + t->palette, 256 * 4, name);
+    return name;
+}
+
+static void probe_poll(void)
+{
+    XboxProbeHit hit[XBOX_PROBE_HITS];
+    UINT64 count = 0;
+    uint32_t i;
+    int n = 0, st;
+
+    if (s_probe_state != 2)
+        return;
+    if (s_probe_n) {                    /* the last one answered: all are */
+        HRESULT hr = ID3D11DeviceContext_GetData(s_ctx,
+                (ID3D11Asynchronous *)s_probe[s_probe_n - 1].q, &count,
+                sizeof count, 0);
+        if (hr == S_FALSE)
+            return;
+    }
+    memset(hit, 0, sizeof hit);
+    for (i = s_probe_n; i-- > 0 && n < XBOX_PROBE_HITS;) {
+        const ProbeDraw *p = &s_probe[i];
+        XboxProbeHit *h = &hit[n];
+
+        count = 0;
+        if (p->addr != s_probe_addr
+            || ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)p->q,
+                                           &count, sizeof count, 0) != S_OK
+            || !count)
+            continue;
+        h->draw = p->seq;
+        h->who = p->who;
+        h->num = p->num;
+        h->solid = p->solid;
+        for (st = 0; st < 4; st++) {
+            const Texture *t = &p->tex[st];
+            h->tex[st].src = p->src[st];
+            if (p->src[st] == '-')
+                continue;
+            h->tex[st].w = t->width;
+            h->tex[st].h = t->height;
+            h->tex[st].fmt = t->color & 0xFF;
+            if (p->src[st] == 'G')
+                h->tex[st].name = probe_tex_name(t);
+        }
+        n++;
+    }
+    probe_lock();
+    memcpy(s_probe_out, hit, sizeof hit);
+    s_probe_nout = n;
+    s_probe_tried = s_probe_n;
+    s_probe_serial++;
+    probe_unlock();
+    s_probe_state = 0;
+}
+
+static void d3d_host_probe(const uint32_t *p)
+{
+    int si;
+
+    if (s_shadow)
+        return;
+    if (p[0] == 1u) {
+        if (s_probe_state == 2)
+            probe_poll();
+        if (s_probe_state == 2)
+            return;                     /* the last one is still on its way */
+        if (!s_probe && !(s_probe = calloc(PROBE_DRAWS, sizeof *s_probe)))
+            return;
+        s_probe_n = s_probe_seen = 0;
+        s_probe_x = host_float(p[1]);
+        s_probe_y = host_float(p[2]);
+        s_who_kind = s_who_num = 0;
+        s_probe_state = 1;
+    } else if (p[0] == 0u) {
+        if (s_probe_state != 1)
+            return;
+        si = surface_current();
+        s_probe_addr = si >= 0 ? s_surf[si].addr : 0;
+        s_probe_state = 2;
+    } else {
+        probe_poll();
+    }
+}
+
 static void d3d_host_effect(uint32_t id, const uint32_t *p)
 {
     DofParams dp;
@@ -12156,6 +12379,15 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_CLOCK) {
         s_title_clock = host_float(p[0]);
+        return;
+    }
+    if (id == NV_HOST_FX_PROBE) {
+        d3d_host_probe(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WHO) {
+        s_who_kind = p[0];
+        s_who_num = p[1];
         return;
     }
     if (id == NV_HOST_FX_WIRE) {
@@ -12533,6 +12765,17 @@ int xbox_GpuOffscreenImage(void **srv, float uv[4], float dst[4])
 int xbox_GpuShownRect(float dst[4])
 {
     (void)dst;
+    return 0;
+}
+
+#include "pixel_probe.h"
+
+int xbox_ProbeResult(XboxProbeHit *out, int max, uint32_t *serial,
+                     uint32_t *draws)
+{
+    (void)out; (void)max;
+    if (serial) *serial = 0;
+    if (draws) *draws = 0;
     return 0;
 }
 
