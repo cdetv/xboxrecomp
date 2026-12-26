@@ -28,13 +28,17 @@
  *   picture   black level, gamma, contrast, saturation, in that order
  *             (RECOMP_BLACK_LEVEL percent, xbox_SetBlackLevel, 0 =
  *             unchanged; RECOMP_GAMMA, RECOMP_CONTRAST, RECOMP_SATURATION,
- *             xbox_SetPicture, each 1.0 = unchanged)
+ *             xbox_SetPicture, each 1.0 = unchanged), then a colour look
+ *             (black and white, sepia ...; xbox_SetLook), off by default
  *   crt       scanlines, or a CRT look: scanlines plus a slight curve,
  *             glow and vignette (RECOMP_CRT=off|scanlines|crt,
  *             RECOMP_CRT_STRENGTH percent; xbox_SetCrt), off by default.
  *             The scanlines are the title's 480 lines over the target
  *             rectangle's height at any size; CRT's glow is three more
  *             small draws first (shrink to 240 lines, blur across, down)
+ *   film      colour fringing, then film grain (RECOMP_COLOUR_FRINGING,
+ *             RECOMP_FILM_GRAIN, percent; xbox_SetFringe, xbox_SetGrain),
+ *             both 0 = off; compiled the first time either is on
  *
  * Every stage but the last draws into an intermediate texture (s_mid[i]
  * for stage i, 16-bit float, the size that stage puts out: the source
@@ -104,6 +108,17 @@ static const char *const s_cvd_name[CVD_MODES] = { "off", "protanopia",
                                                    "tritanopia" };
 static volatile LONG s_cvd;           /* CVD_* */
 static volatile LONG s_cvd_strength;  /* a float: 0 .. 100 % of the shift */
+
+/* A colour look (xbox_SetLook), for a photo mode: a 3 x 4 colour matrix in the
+ * picture stage, mixed in by its strength. The matrices are s_hlsl's LOOKS, in
+ * this order. */
+enum { LOOK_OFF, LOOK_BW, LOOK_SEPIA, LOOK_WARM, LOOK_COOL, LOOK_FADED,
+       LOOK_CONTRAST, LOOK_MODES };
+static volatile LONG s_look;          /* LOOK_* */
+static volatile LONG s_look_strength; /* percent, float bits */
+/* The film stage: grain and colour fringing, percent as float bits; the grain's
+ * pattern number (the host counts it: the same number, the same grain). */
+static volatile LONG s_grain, s_fringe, s_grain_frame;
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 
 static LONG fbits(float f)
@@ -189,10 +204,14 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     int cvd = env_choice("RECOMP_COLOUR_BLIND", s_cvd_name, CVD_MODES,
                          "off, protanopia, deuteranopia or tritanopia");
     float cvs = env_float("RECOMP_COLOUR_BLIND_STRENGTH", 0.0f, 100.0f, 100.0f);
+    float gr = env_float("RECOMP_FILM_GRAIN", 0.0f, 100.0f, 0.0f);
+    float fr = env_float("RECOMP_COLOUR_FRINGING", 0.0f, 100.0f, 0.0f);
 
     (void)once; (void)p; (void)ctx;
     InterlockedExchange(&s_cvd, cvd);
     InterlockedExchange(&s_cvd_strength, fbits(cvs));
+    InterlockedExchange(&s_grain, fbits(gr));
+    InterlockedExchange(&s_fringe, fbits(fr));
     InterlockedExchange(&s_gamma, fbits(g));
     InterlockedExchange(&s_contrast, fbits(c));
     InterlockedExchange(&s_saturation, fbits(s));
@@ -219,6 +238,9 @@ static BOOL CALLBACK params_init(PINIT_ONCE once, PVOID p, PVOID *ctx)
     if (cvd != CVD_OFF)
         fprintf(stderr, "[GPU] postfx: colour-blind filter %s %.0f %%%c",
                 s_cvd_name[cvd], cvs, 10);
+    if (gr != 0.0f || fr != 0.0f)
+        fprintf(stderr, "[GPU] postfx: film grain %.0f %%, colour fringing"
+                " %.0f %%%c", gr, fr, 10);
     if (s_force)
         fprintf(stderr, "[GPU] postfx: RECOMP_POSTFX_FORCE: the chain runs"
                 " even when every filter is off%c", 10);
@@ -361,6 +383,70 @@ int xbox_SetColourBlind(int mode, float strength)
     return ok;
 }
 
+/* A colour look over the picture (a photo mode's): 0 = off, 1 = black and
+ * white, 2 = sepia, 3 = warm, 4 = cool, 5 = faded, 6 = high contrast; strength 0
+ * to 100 percent, how much of it is mixed in (0 = off too). Below 0 leaves
+ * either as it is. Applies from the next present. 1 = taken. */
+int xbox_SetLook(int look, float strength)
+{
+    int ok = 1;
+
+    params();
+    if (look >= LOOK_MODES)
+        ok = 0;
+    else if (look >= 0)
+        InterlockedExchange(&s_look, look);
+    if (strength >= 0.0f) {
+        if (in_range(strength, 0.0f, 100.0f))
+            InterlockedExchange(&s_look_strength, fbits(strength));
+        else
+            ok = 0;
+    }
+    return ok;
+}
+
+/* For a settings menu: film grain in percent, 0 = off. One grain is a 1080th
+ * of the picture's height (at least a pixel), so a picture looks the same at
+ * any size. Applies from the next present. 1 when taken. */
+int xbox_SetGrain(float percent)
+{
+    params();
+    if (!in_range(percent, 0.0f, 100.0f))
+        return 0;
+    InterlockedExchange(&s_grain, fbits(percent));
+    return 1;
+}
+
+/* The grain's pattern: a new number is a new pattern, the same one keeps it
+ * still (a frozen picture). */
+void xbox_SetGrainFrame(unsigned frame)
+{
+    InterlockedExchange(&s_grain_frame, (LONG)(frame & 0xFFFFu));
+}
+
+/* For a settings menu: colour fringing in percent, 0 = off: an old lens's red
+ * and blue edges, none in the middle and growing with the square of the
+ * distance from it; 100 = 0.4 % of the picture's width in the corners.
+ * Applies from the next present. 1 when taken. */
+int xbox_SetFringe(float percent)
+{
+    params();
+    if (!in_range(percent, 0.0f, 100.0f))
+        return 0;
+    InterlockedExchange(&s_fringe, fbits(percent));
+    return 1;
+}
+
+static int look_on(void)
+{
+    return s_look != LOOK_OFF && fval(&s_look_strength) > 0.0f;
+}
+
+static int film_on(void)
+{
+    return fval(&s_grain) > 0.0f || fval(&s_fringe) > 0.0f;
+}
+
 /* The filter for the picture stage's one free constant: the mode plus 0.4 of
  * the strength (1.0 .. 1.4 = protanopia, 0 .. 100 %), 0 = off. */
 static float cvd_const(void)
@@ -373,7 +459,7 @@ static int picture_on(void)
 {
     return fval(&s_gamma) != 1.0f || fval(&s_contrast) != 1.0f
         || fval(&s_saturation) != 1.0f || fval(&s_black) != 0.0f
-        || cvd_const() != 0.0f;
+        || cvd_const() != 0.0f || look_on();
 }
 
 /* The crt stage's mode, CRT_OFF at strength 0. */
@@ -386,7 +472,7 @@ int postfx_active(void)
 {
     params();
     return s_force || picture_on() || fval(&s_sharpen) != 0.0f
-        || s_aa != AA_OFF || crt_mode() != CRT_OFF;
+        || s_aa != AA_OFF || crt_mode() != CRT_OFF || film_on();
 }
 
 /* ---- the passes ----------------------------------------------------------- */
@@ -401,7 +487,10 @@ int postfx_active(void)
  *
  * pps, the picture stage, through pic_adjust: black level first (lifted:
  * v (1 - L) + L, deeper: (v + L) / (1 + L), both keep white at white),
- * then gamma, contrast and saturation. A value at 1 (black level at 0) is
+ * then gamma, contrast and saturation, then the look (pl.z its number, 0 =
+ * none, pl.w how much of it: 0..1; pps reads no far corner). Each look is
+ * three rows of LOOKS: red, green, blue out of (r, g, b, 1), on the picture's
+ * own gamma-encoded values. A value at 1 (black level at 0) is
  * skipped, so a neutral pass gives back exactly what it read. One function
  * so that a later output stage can apply the same four. Stretching (po.z
  * zero), it samples
@@ -465,6 +554,31 @@ static const char s_hlsl[] =
 "  float3 sim = mul(CVD_LMS2RGB, mul(s, mul(CVD_RGB2LMS, v)));\n"
 "  return saturate(v + mul(CVD_ERR, v - sim) * frac(m) * 2.5);\n"
 "}\n"
+"static const float4 LOOKS[18] = {\n"
+/* black and white (the film's luma: skin and leaves apart) */
+"  float4(0.299, 0.587, 0.114, 0), float4(0.299, 0.587, 0.114, 0),\n"
+"  float4(0.299, 0.587, 0.114, 0),\n"
+/* sepia: that, in brown (white = 1.0, 0.93, 0.76) */
+"  float4(0.3199, 0.6281, 0.1220, 0), float4(0.2781, 0.5459, 0.1060, 0),\n"
+"  float4(0.2272, 0.4461, 0.0866, 0),\n"
+/* warm, cool: red against blue */
+"  float4(1.08, 0, 0, 0), float4(0, 1.01, 0, 0), float4(0, 0, 0.84, 0),\n"
+"  float4(0.86, 0, 0, 0), float4(0, 0.99, 0, 0), float4(0, 0, 1.10, 0),\n"
+/* faded: 75 % of the colour, 80 % of the contrast, blacks lifted */
+"  float4(0.64252, 0.14304, 0.01444, 0.120),\n"
+"  float4(0.04252, 0.74304, 0.01444, 0.120),\n"
+"  float4(0.04252, 0.14304, 0.61444, 0.135),\n"
+/* high contrast: 135 % round the middle grey, 110 % of the colour */
+"  float4(1.45630, -0.09655, -0.00975, -0.175),\n"
+"  float4(-0.02870, 1.38845, -0.00975, -0.175),\n"
+"  float4(-0.02870, -0.09655, 1.47525, -0.175) };\n"
+"float3 look_fix(float3 v, float2 l) {\n"
+"  int i = (int(l.x + 0.5) - 1) * 3;\n"
+"  float4 c = float4(saturate(v), 1.0);\n"
+"  float3 o = float3(dot(LOOKS[i], c), dot(LOOKS[i + 1], c),\n"
+"                    dot(LOOKS[i + 2], c));\n"
+"  return lerp(c.rgb, saturate(o), l.y);\n"
+"}\n"
 "float3 pic_adjust(float3 v) {\n"
 "  [branch] if (pa.w != 0.0)\n"
 "    v = pa.w > 0.0 ? saturate(v) * (1.0 - pa.w) + pa.w\n"
@@ -474,6 +588,7 @@ static const char s_hlsl[] =
 "  [branch] if (pa.z != 1.0)\n"
 "    v = saturate(lerp(dot(v, float3(0.2126, 0.7152, 0.0722)).xxx, v,\n"
 "                      pa.z));\n"
+"  [branch] if (pl.z != 0.0) v = look_fix(v, pl.zw);\n"
 "  [branch] if (po.w != 0.0) v = cvd_fix(v, po.w);\n"
 "  return v;\n"
 "}\n"
@@ -578,6 +693,53 @@ static const char s_hlsl[] =
 "    n += w;\n"
 "  }\n"
 "  return s / n;\n"
+"}\n";
+
+/* nps, the film stage, the chain's last, pixel for pixel over po.zw (the
+ * viewport's size), the source rectangle pl, pk.xy one over the texture's
+ * size; pa: the fringing in the corners (target pixels, 0 = none), the grain
+ * (0 = none), one grain's size (target pixels, at least 1), the pattern's
+ * number. The fringing first: red read a little outwards and blue inwards on
+ * the line from the middle, the shift growing with the square of the distance;
+ * then the grain over it, so that the grain has no coloured edges. The grain is
+ * the same on all three channels, two hashes of the grain's place added (more
+ * small steps than big ones), a third as strong in black and white as in the
+ * middle greys. The result stays within 0..1: nothing for an HDR step to
+ * stretch beyond white. A source of its own: s_hlsl is in every anti-aliasing and
+ * upscaler shader too. */
+static const char s_film_hlsl[] =
+"cbuffer P : register(b0) {\n"
+"  float4 pk; float4 po; float4 pl; float4 pa; float4 pc;\n"
+"};\n"
+"Texture2D pt : register(t0); SamplerState psm : register(s0);\n"
+"float3 film_at(float2 q) {\n"
+"  return pt.SampleLevel(psm, clamp(pl.xy + q, pl.xy + 0.5, pl.zw - 0.5)\n"
+"                             * pk.xy, 0).rgb;\n"
+"}\n"
+"float film_hash(uint2 g, uint s) {\n"
+"  uint h = g.x * 374761393u + g.y * 668265263u + s * 2246822519u;\n"
+"  h = (h ^ (h >> 13)) * 1274126177u;\n"
+"  h = h ^ (h >> 16);\n"
+"  return float(h & 0xFFFFu) / 65535.0;\n"
+"}\n"
+"float4 nps(float4 p : SV_Position) : SV_Target {\n"
+"  float2 q = p.xy - po.xy;\n"
+"  float4 c = pt.Load(int3(q + pl.xy, 0));\n"
+"  [branch] if (pa.x != 0.0) {\n"
+"    float2 e = q - 0.5 * po.zw;\n"
+"    float hd = 0.5 * length(po.zw);\n"
+"    float2 s = e * (length(e) / (hd * hd)) * pa.x;\n"
+"    c.r = film_at(q + s).r;\n"
+"    c.b = film_at(q - s).b;\n"
+"  }\n"
+"  [branch] if (pa.y != 0.0) {\n"
+"    uint2 g = uint2(q / pa.z);\n"
+"    uint s = uint(pa.w) * 2u;\n"
+"    float n = film_hash(g, s) + film_hash(g, s + 1u) - 1.0;\n"
+"    float l = dot(saturate(c.rgb), float3(0.2126, 0.7152, 0.0722));\n"
+"    c.rgb = saturate(c.rgb + n * pa.y * (0.33 + 2.68 * l * (1.0 - l)));\n"
+"  }\n"
+"  return c;\n"
 "}\n";
 
 /* fps, the anti-aliasing stage: NVIDIA FXAA 3.11 (third_party/fxaa/
@@ -745,6 +907,8 @@ static ID3D11PixelShader     *s_cas;      /* sharpen */
 static ID3D11PixelShader     *s_shrink;   /* scale, bigger to smaller */
 static ID3D11PixelShader     *s_crtps;    /* crt */
 static ID3D11PixelShader     *s_blur;     /* crt's glow */
+static ID3D11PixelShader     *s_film;     /* film, made on first use */
+static int                    s_film_broken; /* not made, said once */
 static ID3D11PixelShader     *s_easu;     /* scale (FSR), made on first use */
 static ID3D11PixelShader     *s_rcas;     /* sharpen behind EASU, with it */
 static int                    s_fsr_broken;  /* not made, said once */
@@ -774,7 +938,7 @@ typedef struct {
     DXGI_FORMAT               fmt;
 } Surf;
 
-static Surf s_mid[4];   /* stage i's output, when not the last */
+static Surf s_mid[5];   /* stage i's output, when not the last */
 static Surf s_in;       /* the source rectangle alone, for anti-aliasing */
 static Surf s_edges;    /* SMAA's edges and blend weights */
 static Surf s_blend;
@@ -906,6 +1070,24 @@ static int fsr_setup(ID3D11Device *dev)
     }
     fprintf(stderr, "[GPU] postfx: fsr ready (%lu ms)%c",
             (unsigned long)(GetTickCount() - t0), 10);
+    return 1;
+}
+
+/* The film stage's shader, the first time grain or fringing is on. 0 (said
+ * once) when it cannot be made: the stage is then left out. */
+static int film_setup(ID3D11Device *dev)
+{
+    if (s_film)
+        return 1;
+    if (s_film_broken)
+        return 0;
+    if (FAILED(make_ps_from(dev, s_film_hlsl, sizeof s_film_hlsl - 1, "nps",
+                            "ps_4_0", &s_film))) {
+        fprintf(stderr, "[GPU] postfx: the film shader could not be made; no"
+                " grain or colour fringing%c", 10);
+        s_film_broken = 1;
+        return 0;
+    }
     return 1;
 }
 
@@ -1311,7 +1493,7 @@ static ID3D11ShaderResourceView *glow_make(ID3D11Device *dev,
     return s_glow[0].srv;
 }
 
-enum { ST_AA, ST_SCALE, ST_SHARPEN, ST_PICTURE, ST_CRT };
+enum { ST_AA, ST_SCALE, ST_SHARPEN, ST_PICTURE, ST_CRT, ST_FILM, ST_COUNT };
 enum { SC_NONE, SC_SHRINK, SC_BILINEAR, SC_FSR };
 
 /* pps's stretch (po.z zero) of the rectangle ix0,iy0 cw x ch of a tw x th
@@ -1324,6 +1506,7 @@ static void stretch_k(float *k, float ix0, float iy0, float cw, float ch,
     k[2] = ix0 / tw;
     k[3] = iy0 / th;
     k[6] = 0.0f;
+    k[10] = k[11] = 0.0f;               /* pl.zw: no look (the picture stage sets its own) */
     k[16] = (ix0 + 0.5f) / tw;
     k[17] = (iy0 + 0.5f) / th;
     k[18] = (ix0 + cw - 0.5f) / tw;
@@ -1341,7 +1524,8 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     float tw, th, ix0, iy0, cw, ch;
     UINT mw = (UINT)(sw + 0.5f), mh = (UINT)(sh + 0.5f);
     UINT ow = (UINT)(dw + 0.5f), oh = (UINT)(dh + 0.5f);
-    int aa, crt, scale = SC_NONE, whole, pic, stage[5], n = 0, i, ok = 1;
+    int aa, crt, scale = SC_NONE, whole, pic, film, n = 0, i, ok = 1;
+    int stage[ST_COUNT];
 
     /* The values, read here too: a frame of another size comes here
      * without postfx_active having been asked, and unread values are 0
@@ -1354,6 +1538,7 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     if (!src || !dst || dw < 1.0f || dh < 1.0f || sw <= 0.0f || sh <= 0.0f
         || !setup(dev))
         return 0;
+    film = film_on() && film_setup(dev);
     if (s_fsr_prepare && s_upscale == UP_FSR) {
         InterlockedExchange(&s_fsr_prepare, 0);
         fsr_setup(dev);
@@ -1413,7 +1598,7 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
      * bilinear stretch with nothing between it and the picture stage is
      * the picture stage's own. The crt stage reads its input at the
      * target's size: the stage before it, or the frame when it is that
-     * size already. */
+     * size already; the film stage likewise. */
     pic = picture_on();
     if (aa != AA_OFF)
         stage[n++] = ST_AA;
@@ -1423,10 +1608,12 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
         stage[n++] = ST_SCALE;
     if (sharpen != 0.0f)
         stage[n++] = ST_SHARPEN;
-    if (pic || (n == 0 && crt == CRT_OFF))
+    if (pic || (n == 0 && crt == CRT_OFF && !film))
         stage[n++] = ST_PICTURE;
     if (crt != CRT_OFF)
         stage[n++] = ST_CRT;
+    if (film)
+        stage[n++] = ST_FILM;
     for (i = 0; i < n - 1; i++) {
         /* Before the scale stage the source's size, from it on the
          * target's. */
@@ -1548,6 +1735,17 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
             ok = run_draw(ctx, NULL, s_crtps, t, 5, rtv, ox, oy, vw, vh, k);
             break;
         }
+        case ST_FILM:
+            k[0] = 1.0f / tw;
+            k[1] = 1.0f / th;
+            k[6] = vw;
+            k[7] = vh;
+            k[12] = 0.004f * vw * fval(&s_fringe) / 100.0f;
+            k[13] = 0.25f * fval(&s_grain) / 100.0f;
+            k[14] = vh > 1080.0f ? vh / 1080.0f : 1.0f;
+            k[15] = (float)s_grain_frame;
+            ok = run_pass(ctx, s_film, in, rtv, ox, oy, vw, vh, k);
+            break;
         default:
             if (cw == vw && ch == vh)
                 k[6] = 1.0f;            /* pixel for pixel */
@@ -1558,6 +1756,8 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
             k[14] = fval(&s_saturation);
             k[15] = fval(&s_black) / 100.0f;
             k[7] = cvd_const();         /* po.w: the colour-blind filter */
+            k[10] = look_on() ? (float)s_look : 0.0f;   /* pl.zw: the look */
+            k[11] = fval(&s_look_strength) / 100.0f;
             ok = run_pass(ctx, s_ps, in, rtv, ox, oy, vw, vh, k);
             break;
         }
@@ -1846,6 +2046,29 @@ int xbox_SetCrt(int mode, float strength)
 int xbox_SetColourBlind(int mode, float strength)
 {
     (void)mode; (void)strength;
+    return 0;
+}
+
+int xbox_SetLook(int look, float strength)
+{
+    (void)look; (void)strength;
+    return 0;
+}
+
+int xbox_SetGrain(float percent)
+{
+    (void)percent;
+    return 0;
+}
+
+void xbox_SetGrainFrame(unsigned frame)
+{
+    (void)frame;
+}
+
+int xbox_SetFringe(float percent)
+{
+    (void)percent;
     return 0;
 }
 

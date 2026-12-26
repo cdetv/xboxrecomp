@@ -400,7 +400,10 @@ typedef struct {
  *                     the depth distance from it to the most blur, p2/p3
  *                     the camera's near/far planes (for distances), p4 the
  *                     style (0 = blur with the square of the depth
- *                     distance, as Conker's; 1 = cinematic, as a lens), p5
+ *                     distance, as Conker's; 1 = cinematic, as a lens; 2 =
+ *                     tilt-shift: a sharp level band, p0 its middle and p1
+ *                     its height as shares of the picture, blurred above and
+ *                     below it whatever the depth), p5
  *                     the most blur in guest pixels (radius). All floats
  *                     but p4.
  *   NV_HOST_FX_WIRE   from here on the title's draws fill as lines (p0 != 0)
