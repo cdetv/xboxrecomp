@@ -119,6 +119,10 @@ enum {
     NV2A_LIT_VIEW_TERM,     /* key x (1 - blobs) x the key colour */
     NV2A_LIT_VIEW_FACE,     /* the side the title's culling keeps green,
                                the other red */
+    NV2A_LIT_VIEW_EDGE,     /* the rim light's edge: characters dark in the
+                               middle, white round the outline; other lit
+                               things blue; magenta while the eye
+                               (NV_HOST_FX_EYE) is not known */
     NV2A_LIT_VIEWS
 };
 void xbox_SetLitView(int view);
@@ -136,6 +140,12 @@ void nv2a_vsh_lit_soft(int *ramp, int *knee);
 /* The two as the lit shaders read them in zsc.w: ramp bits 8-15, knee
  * 16-23. */
 uint32_t nv2a_vsh_lit_soft_bits(void);
+
+/* Rim light (s_hlsl_lit): the key light's thin line at characters' outlines
+ * when it comes from behind them; strength 0..1, 0 (default) = none, the
+ * program's own picture. Needs per-pixel lighting and the title's eye. */
+void xbox_SetRimLight(float strength);
+float nv2a_vsh_lit_rim(void);
 
 /* The title's pattern (xbox_SetLitPattern), or NULL while none is set. */
 const Nv2aLitRegs *nv2a_vsh_lit_regs(void);
