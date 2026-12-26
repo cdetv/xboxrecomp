@@ -571,6 +571,7 @@ static struct {
     uint32_t movie_paired;              /*   of them with chroma rows in pairs */
     uint32_t layout_draws;              /* NV_HOST_FX_LAYOUT squeezes */
     uint32_t near_draws;                /* receiver_draw's two-pass draws */
+    uint32_t shine_draws;               /* lit draws with a wet shine */
     uint32_t eyes, rim_draws;           /* NV_HOST_FX_EYE; lit draws that
                                          * could take a rim light */
     uint32_t lit_draws, lit_waits;      /* per-pixel lit; lit programs drawn
@@ -7318,6 +7319,21 @@ static struct {
 static ID3D11Buffer *s_eye_cb;          /* cbuffer Eye (b7), made when a
                                          * shader first wants it */
 #define RIM_GAIN 2.0f                   /* the rim at 100 %, x the key light */
+/* NV_HOST_FX_CHAR_LOOK: the shine of the lit draws that follow, and its
+ * sharpness. */
+static float s_shine, s_shine_sharp = 24.0f;
+
+static void d3d_host_char_look(const uint32_t *p)
+{
+    const float s = host_float(p[0]), k = host_float(p[1]);
+
+    s_shine = s > 0.0f ? (s < 4.0f ? s : 4.0f) : 0.0f;
+    s_shine_sharp = k >= 1.0f ? (k <= 200.0f ? k : 200.0f) : 24.0f;
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host character look: shine %.2f,"
+                " sharpness %.0f%c", (double)s_shine, (double)s_shine_sharp,
+                10);
+}
 
 static void d3d_host_eye(const uint32_t *p)
 {
@@ -7353,10 +7369,11 @@ static void d3d_host_eye(const uint32_t *p)
 }
 
 /* cbuffer Eye for a draw on surface si, bound at b7: call it for a batch
- * whose shader declares it. rim: the rim light's strength, 0..1. A shader
+ * whose shader declares it. rim: the rim light's strength, 0..1; shine: the
+ * wet shine's (0 none; its sharpness is s_shine_sharp). A shader
  * that finds b7 not bound reads zeros: the eye not known, everything off;
  * so while nothing wants it nothing is made or bound. */
-static void eye_bind(int si, float rim, int want)
+static void eye_bind(int si, float rim, float shine, int want)
 {
     static float last[EYE_CB_FLOATS];
     static int valid;
@@ -7385,6 +7402,11 @@ static void eye_bind(int si, float rim, int want)
             c[EYE_PROJ + 3] = 1.0f / s_eye.m11;
             c[EYE_RIM] = rim * RIM_GAIN;
             c[EYE_KNOWN] = 1.0f;
+            if (shine > 0.0f) {
+                c[EYE_SHINE] = shine;
+                c[EYE_SHARP] = s_shine_sharp;
+                s_stat.shine_draws++;
+            }
             if (rim > 0.0f)
                 s_stat.rim_draws++;
         }
@@ -9606,7 +9628,7 @@ static void d3d_draw(void)
         if (lit_ps) {
             const float rim = nv2a_vsh_lit_rim();
             nv2a_vsh_gpu_bind_ps_constants();
-            eye_bind(si, rim, rim > 0.0f
+            eye_bind(si, rim, s_shine, rim > 0.0f || s_shine > 0.0f
                               || nv2a_vsh_lit_view() == NV2A_LIT_VIEW_EDGE);
         }
     }
@@ -11254,8 +11276,8 @@ static void d3d_report(void)
                 " shader not ready)%c", s_stat.lit_draws, s_stat.lit_waits, 10);
     if (s_stat.eyes)
         fprintf(stderr, "[GPU] d3d11: %u views with an eye (NV_HOST_FX_EYE),"
-                " %u lit draws with the rim light on%c", s_stat.eyes,
-                s_stat.rim_draws, 10);
+                " %u lit draws with the rim light on, %u with a wet shine%c",
+                s_stat.eyes, s_stat.rim_draws, s_stat.shine_draws, 10);
     if (s_dbgq) {
         d3d_debug_drain();
         fprintf(stderr, "[D3DDBG] %u debug layer messages of %u kinds%c",
@@ -12034,6 +12056,10 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
 
     if (id == NV_HOST_FX_EYE) {
         d3d_host_eye(p);
+        return;
+    }
+    if (id == NV_HOST_FX_CHAR_LOOK) {
+        d3d_host_char_look(p);
         return;
     }
     if (id == NV_HOST_FX_CLOCK) {

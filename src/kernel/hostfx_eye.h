@@ -29,8 +29,9 @@ enum {
     EYE_PROJ = 16,              /* near, far, 1 / |m00|, 1 / |m11| */
     EYE_RIM = 20,               /* eye_o.x: the rim light's strength, 0 off */
     EYE_KNOWN = 21,             /* eye_o.y */
-    EYE_FREE = 22               /* eye_o.zw: 0, for a character's shine and
-                                 * its sharpness (Conker's wet fur) */
+    EYE_SHINE = 22,             /* eye_o.z: a character's shine
+                                 * (NV_HOST_FX_CHAR_LOOK), 0 none */
+    EYE_SHARP = 23              /* eye_o.w: its sharpness */
 };
 
 #define HOSTFX_EYE_HLSL \

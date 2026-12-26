@@ -903,7 +903,13 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * (layouts A, B: oD1, which the title also dims by its light map; C, D:
  * oD0), cut at 1 as that is. Only for programs with all three blob groups:
  * those are the skinned characters; props have one or none. Strength 0 (or
- * the eye not known): the program's maths alone, to the bit. */
+ * the eye not known): the program's maths alone, to the bit.
+ *
+ * The shine (NV_HOST_FX_CHAR_LOOK; a wet character): lit_shine, the key
+ * light's highlight round the half-way direction between the light and the
+ * eye, none on the side away from the light nor in a blob shadow, in the key
+ * light's colour, added where the rim is. For every lit program: the title
+ * says which draws (what a wet character holds is wet too). */
 static const char s_hlsl_lit[] =
 "cbuffer VshC : register(b3) { float4 vc[193]; };\n"
 HOSTFX_EYE_HLSL
@@ -920,6 +926,15 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "  float side = saturate(0.35 - dot(n, l));\n"
 "  return max(vc[K_LIT_COLOUR].xyz, 0.0)\n"
 "         * (lit_edge(n, v) * back * side * saturate(1.0 - s));\n"
+"}\n"
+"float3 lit_shine(float3 n, float3 v, float k, float s) {\n"
+"  float3 l = vc[K_LIT_KEY].xyz;\n"
+"  l /= sqrt(max(dot(l, l), 1e-8));\n"
+"  float3 h = -(l + v);\n"
+"  h /= sqrt(max(dot(h, h), 1e-8));\n"
+"  float g = pow(max(saturate(dot(n, h)), 1e-4), k);\n"
+"  return max(vc[K_LIT_COLOUR].xyz, 0.0)\n"
+"         * (g * saturate(-4.0 * dot(n, l)) * saturate(1.0 - s));\n"
 "}\n"
 "struct VL {\n"
 "  float4 p : SV_Position;\n"
@@ -967,6 +982,13 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "          v.d1.rgb = saturate(v.d1.rgb + rim);\n"
 "        else v.d0.rgb = saturate(v.d0.rgb + rim);\n"
 "      }\n"
+"    }\n"
+"    [branch] if (eye_o.z > 0.0) {\n"
+"      float3 sh = eye_o.z * lit_shine(n, eye_dir(i.p.xy), eye_o.w,\n"
+"                    lit_knee(lit_blobs(i.lp.xyz, ramp), knee));\n"
+"      if (LIT_LAYOUT == 1u || LIT_LAYOUT == 2u)\n"
+"        v.d1.rgb = saturate(v.d1.rgb + sh);\n"
+"      else v.d0.rgb = saturate(v.d0.rgb + sh);\n"
 "    }\n"
 "  }\n"
 "  return ps(v);\n"

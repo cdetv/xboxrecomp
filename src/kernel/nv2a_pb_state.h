@@ -611,6 +611,13 @@ typedef struct {
  *                     or into an offscreen picture have none either, nor
  *                     has a new frame. One mark per view of a split screen.
  *                     Draws nothing.
+ *   NV_HOST_FX_CHAR_LOOK how the per-pixel lit draws that follow look, until
+ *                     the next one: p0 a shine (0 = none, the title's own
+ *                     look; 1 = a highlight as bright as the key light),
+ *                     p1 how small and hard it is (the power of the
+ *                     highlight, 1..200). Floats. For a wet character: send
+ *                     it ahead of his draws and p0 = 0 after them. Needs an
+ *                     eye (NV_HOST_FX_EYE); draws nothing itself.
  *   NV_HOST_FX_CLOCK  p0 (a float) the title's own clock in seconds, as it
  *                     recorded the draws that follow: what a hook of the
  *                     back end that works with time gets (the executor runs
@@ -653,7 +660,8 @@ typedef struct {
 #define NV_HOST_FX_OFFSCREEN 16u
 #define NV_HOST_FX_MIRROR 17u
 #define NV_HOST_FX_EYE   18u
-#define NV_HOST_FX_CLOCK 23u            /* 19-22: kept for Conker's plans */
+#define NV_HOST_FX_CHAR_LOOK 19u
+#define NV_HOST_FX_CLOCK 23u            /* 20-22: kept for Conker's plans */
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;
