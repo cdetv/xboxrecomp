@@ -48,6 +48,13 @@ enum {
 "  float3 v = float3(dot(eye_x.xyz, c), dot(eye_y.xyz, c), dot(eye_z.xyz, c));\n" \
 "  return v / sqrt(max(dot(v, v), 1e-12));\n" \
 "}\n" \
+"/* The same in the title's own view space, where its programs light: x\n" \
+"   right, y up, z the way its camera counts it (the rows' handedness). */\n" \
+"float3 eye_view(float2 px) {\n" \
+"  float3 c = eye_ray(px);\n" \
+"  c.z = dot(cross(eye_x.xyz, eye_y.xyz), eye_z.xyz) < 0.0 ? -1.0 : 1.0;\n" \
+"  return c / sqrt(dot(c, c));\n" \
+"}\n" \
 "float3 eye_world(float2 px, float dist) {\n" \
 "  float4 c = float4(eye_ray(px) * dist, 1.0);\n" \
 "  return float3(dot(eye_x, c), dot(eye_y, c), dot(eye_z, c));\n" \
