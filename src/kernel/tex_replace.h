@@ -14,6 +14,7 @@
 #ifndef TEX_REPLACE_H
 #define TEX_REPLACE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Pack folders, read after RECOMP_TEX_REPLACE's (its PNGs right in it):
@@ -31,6 +32,64 @@
 typedef uint64_t (*TexReplaceNamer)(const char *path_in_pack, void *ctx);
 void tex_replace_set_namer(TexReplaceNamer namer, void *ctx);
 int  tex_replace_set_packs(const char *const *dirs, int n);
+
+/* Single PNGs, each for one hash, above every pack: for a title that picks
+ * a picture itself (one of many in a folder, whatever its name). paths are
+ * UTF-8; n = 0 for none, at most 64 (the rest left out). Any time, any
+ * thread, switched as a pack list is (the folders listed again between two
+ * frames). A file that cannot be read is said once and its texture stays
+ * with the packs' or the title's own. */
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n);
+
+/* Layers: PNGs with alpha that are laid over a texture's own picture
+ * instead of replacing it, for a title that changes only a part of one (a
+ * sign's letter) and so ships nothing of the picture itself. Each is for
+ * one hash; several for one hash go on in the order given. The picture
+ * under them is a pack's or single file's when there is one for the hash,
+ * else the title's own, enlarged to the first layer's size (every layer of
+ * a hash has that size, or is left out). paths are UTF-8; n = 0 for none,
+ * at most 64. Any time, any thread, switched as tex_replace_set_files'. */
+void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, int n);
+
+/* An editor: for the hashes given (at most 16) the title's fn changes the
+ * texture's picture in place before it goes up (B8G8R8A8, w x h: the title's
+ * own level 0, or a pack's picture, with any layers already on it), for a
+ * fault in a picture that only a rule can describe (a light map's dark seam)
+ * and that must not ship as a changed copy. fn runs on the back end's
+ * thread; NULL or n = 0 for none. Any time, any thread, switched as
+ * tex_replace_set_files'. */
+typedef void (*TexReplaceEditor)(uint64_t hash, uint32_t *px, uint32_t w, uint32_t h, void *ctx);
+void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx);
+
+/* A source: files that are not on disk (inside an archive the title reads).
+ * Every path this file opens (a pack's PNG, a single file, a layer) is
+ * offered to read first, and every pack folder to list, as UTF-8 with the
+ * platform's separators.
+ *   read: 0 = not the source's, the file is read from disk; 1 = the
+ *     source's: *data is the whole file from malloc (freed here) and *size
+ *     its bytes, or *data NULL when it has no such file.
+ *   list: 0 = not the source's, a folder on disk; 1 = the source's: each
+ *     was called for every file below dir with its path inside dir ('/' or
+ *     '\' between the parts).
+ * Both run on the back end's thread. Set before the first list (the first
+ * texture), NULL for none. */
+typedef struct {
+    int (*read)(const char *path, void **data, size_t *size, void *ctx);
+    int (*list)(const char *dir, void (*each)(const char *rel, void *each_ctx),
+                void *each_ctx, void *ctx);
+    void *ctx;
+} TexReplaceSource;
+void tex_replace_set_source(const TexReplaceSource *src);
+
+/* For the back end: 1 when hash has layers or an editor. */
+int tex_replace_layered(uint64_t hash);
+
+/* For the back end: hash's finished picture (B8G8R8A8, *w x *h, kept until
+ * the next list): base (bw x bh, the picture under the layers) enlarged
+ * with the layers over it. With base NULL only a picture finished earlier
+ * is returned. NULL when there is none (no layer could be read). */
+const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,
+                                        uint32_t bh, uint32_t *w, uint32_t *h);
 
 /* 1 when there are replacements (RECOMP_TEX_REPLACE or packs) or
  * RECOMP_TEX_HASH_DUMP is set (read once). */

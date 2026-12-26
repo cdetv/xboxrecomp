@@ -47,6 +47,7 @@ typedef struct {
     BOOL          connected;
     XINPUT_STATE  state;
     char          name[96];
+    int           kind;         /* 0 Xbox, 1 PlayStation, 2 Switch, 3 another kind (xbox_SdlPadKind) */
     LONG          rumble_sent;  /* SDL thread only: last speeds given SDL */
     LONG          light_sent;   /* SDL thread only: the light last given SDL (LIGHT_ON | rgb), 0 = SDL's own */
     unsigned char trig_sent[11];  /* SDL thread only: the right trigger's effect last given SDL (all 0 = none sent) */
@@ -248,6 +249,14 @@ static void pad_added(SDL_JoystickID id)
     memset(&g_pads[n].state, 0, sizeof(g_pads[n].state));
     snprintf(g_pads[n].name, sizeof(g_pads[n].name), "%s",
              SDL_GetGamepadName(gp) ? SDL_GetGamepadName(gp) : "");
+    {
+        SDL_GamepadType t = SDL_GetGamepadType(gp);
+        g_pads[n].kind = t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ? 1
+            : t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR
+              || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
+              || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ? 2
+            : t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE ? 0 : 3;
+    }
     g_pads[n].gyro = g_pads[n].motion != NULL;
     g_pads[n].turn[0] = g_pads[n].turn[1] = 0.0;
     g_pads[n].speed[0] = g_pads[n].speed[1] = 0.0f;
@@ -736,6 +745,19 @@ int xbox_SdlPadName(int n, char *out, int size)
     return out[0] != '\0';
 }
 
+int xbox_SdlPadKind(int n)
+{
+    int k = 0;
+
+    if (n < 0 || n >= SDL_PADS_MAX)
+        return 0;
+    AcquireSRWLockShared(&g_lock);
+    if (g_pads[n].connected)
+        k = g_pads[n].kind;
+    ReleaseSRWLockShared(&g_lock);
+    return k;
+}
+
 void xbox_SdlPadRumble(int n, WORD low, WORD high)
 {
     if (n < 0 || n >= SDL_PADS_MAX)
@@ -850,6 +872,7 @@ int xbox_SdlPadName(int n, char *out, int size)
         out[0] = '\0';
     return 0;
 }
+int xbox_SdlPadKind(int n) { (void)n; return 0; }
 void xbox_SdlPadRumble(int n, WORD low, WORD high)
 {
     (void)n; (void)low; (void)high;
