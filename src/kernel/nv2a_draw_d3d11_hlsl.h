@@ -35,6 +35,7 @@
 
 #include "hostfx_view.h"                /* HOSTFX_VIEW_HLSL: better water's */
 #include "hostfx_eye.h"                 /* HOSTFX_EYE_HLSL: the rim light's */
+#include "hostfx_caustics.h"            /* HOSTFX_CAUSTICS_HLSL: light ripples */
 
 /* What both vertex shaders need -- this one (vs) and the one compiled per
  * vertex program (vs_gpu, s_hlsl_vsh_draw) -- and the pixel shader reads:
@@ -1052,6 +1053,14 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * which shows on deep water too) and sparkles (fd.z). Behind its own
  * #ifdef like the fluids': clear water without ripples keeps its text.
  *
+ * K_CAUS (light ripples on the bed, WATER_W_CAUS; hostfx_caustics.h, clear
+ * water only): the bed is lit by the net of light at its own place in the
+ * world, worked out from the spot that was really read (bent or not) and its
+ * distance, before clear water's lerp: so the lines lie on the ground, not on
+ * the surface, and fade where the water hides the bed. None at the bank (the
+ * first 40 world units of depth bring them in) and far away (wk.zw). Behind
+ * its own #ifdef too.
+ *
  * Every variant first asks w_below: where the eye is below the surface (a
  * free or photo camera under the water while the title still draws as if
  * above it) the title's look is kept (ps), as the copy behind the surface
@@ -1095,7 +1104,24 @@ HOSTFX_VIEW_HLSL
 "#ifdef K_FLUID\n"
 "  float4 wf;  /* fluids: 1 / depth, the least share, 0, 0 */\n"
 "#endif\n"
+"#ifdef K_CAUS\n"
+"  float4 wf0; /* wf's place: never both */\n"
+"  float4 wq; float4 wv;  /* cau_light's (wq.w: the debug view) */\n"
+"#endif\n"
 "};\n"
+"#ifdef K_CAUS\n"
+HOSTFX_EYE_HLSL
+HOSTFX_CAUSTICS_HLSL
+"/* What the bed read at px (host px), zb in front of the camera, is lit by\n"
+"   more (above 0) or less, under the surface at sp, zs; ff the far fade. */\n"
+"float w_caus(float2 px, float zb, float2 sp, float zs, float ff) {\n"
+"  if (eye_o.y == 0.0) return 0.0;\n"
+"  float3 b = eye_world(px, zb);\n"
+"  float d = eye_world(sp, zs).y - b.y;\n"
+"  return cau_light(b, d, cau_foot(b, zb), wq, wv) * wq.z\n"
+"         * smoothstep(0.0, 40.0, d) * (1.0 - ff);\n"
+"}\n"
+"#endif\n"
 "#define W_CS (K_WATER & 3u)\n"
 "float4 w_texel(uint st, float2 c, float4 g) {\n"
 "  if (st == 1) return texel(t1, s1, 1, c, g);\n"
@@ -1346,6 +1372,11 @@ HOSTFX_VIEW_HLSL
 "  if (wt.w == 3.0)\n"
 "    return float4(saturate(0.5 + 0.5 * rip / max(fd.x + fd.y, 0.01)),\n"
 "                  saturate(length(fv) * 20.0), o.a);\n"
+"#ifdef K_CAUS\n"
+"  float ca = w_caus(leak ? i.p.xy : wr.xy + ub * wr.zw, zb, i.p.xy, zs, ff);\n"
+"  if (wq.w != 0.0) return float4((float3)saturate(0.3 + ca), o.a);\n"
+"  bed.rgb *= max(1.0 + ca, 0.0);\n"
+"#endif\n"
 "  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
 "  /* The surface itself: a little lighter on the slopes that face a light\n"
 "     high up to one side, darker on the others (deep water too, where the\n"
@@ -1405,6 +1436,12 @@ HOSTFX_VIEW_HLSL
 "  if (tnear.x != 0.0) return o;\n"
 "  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
 "  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"#ifdef K_CAUS\n"
+"  float ca = w_caus(leak ? i.p.xy : wr.xy + ub * wr.zw, zb, i.p.xy, zs,\n"
+"                    saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)));\n"
+"  if (wq.w != 0.0) return float4((float3)saturate(0.3 + ca), o.a);\n"
+"  bed.rgb *= max(1.0 + ca, 0.0);\n"
+"#endif\n"
 "  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
 "#ifdef K_RING\n"
 "  o.rgb = saturate(w_ringshade(o.rgb, rg, wp,\n"

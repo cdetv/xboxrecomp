@@ -514,8 +514,13 @@ typedef struct {
  *                     under the surface's own plane, both by more than a
  *                     world unit) a water batch keeps the title's look: from
  *                     below, the copy behind the surface holds what is above
- *                     the water, not its bed. Floats: p2-p8, p10-p13,
- *                     p16-p18. The ripples drift along the current
+ *                     the water, not its bed. p19 light ripples on the bed
+ *                     under clear water (hostfx_caustics.h), 0..1 (0 =
+ *                     none; needs an eye, NV_HOST_FX_EYE), p20 the side of
+ *                     their tile in world units (0 = 240), p21 their speed
+ *                     (1 = our own), p22 bit 0 a debug view: they alone, in
+ *                     grey. Floats: p2-p8, p10-p13,
+ *                     p16-p21. The ripples drift along the current
  *                     the back end works out per water mesh from the
  *                     title's swirl and the mesh (water_flow.c), on the
  *                     title's clock (p6). Bit 4 of p1
@@ -618,6 +623,15 @@ typedef struct {
  *                     highlight, 1..200). Floats. For a wet character: send
  *                     it ahead of his draws and p0 = 0 after them. Needs an
  *                     eye (NV_HOST_FX_EYE); draws nothing itself.
+ *   NV_HOST_FX_CAUSTICS the camera is under water: light ripples
+ *                     (caustics_d3d11.c) now, on what the current colour
+ *                     surface's depth buffer holds under the water line and
+ *                     facing up, inside the eye's rectangle (NV_HOST_FX_EYE;
+ *                     none known: nothing). p0 the title's clock (seconds),
+ *                     p1 the strength 0..1, p2 the tile's side (world
+ *                     units), p3 the speed (1 = our own), p4 the water
+ *                     line (world height), p5 the world units after which
+ *                     they are weakened to a third. All floats.
  *   NV_HOST_FX_CLOCK  p0 (a float) the title's own clock in seconds, as it
  *                     recorded the draws that follow: what a hook of the
  *                     back end that works with time gets (the executor runs
@@ -661,7 +675,8 @@ typedef struct {
 #define NV_HOST_FX_MIRROR 17u
 #define NV_HOST_FX_EYE   18u
 #define NV_HOST_FX_CHAR_LOOK 19u
-#define NV_HOST_FX_CLOCK 23u            /* 20-22: kept for Conker's plans */
+#define NV_HOST_FX_CAUSTICS 20u
+#define NV_HOST_FX_CLOCK 23u            /* 21, 22: kept for Conker's plans */
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

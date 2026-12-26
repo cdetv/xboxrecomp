@@ -49,6 +49,7 @@
 #include "mirror_d3d11.h"
 #include "ao_d3d11.h"
 #include "mblur_d3d11.h"
+#include "caustics_d3d11.h"
 #include "vsync_d3d11.h"
 #include "hdr_d3d11.h"
 #include "tex_replace.h"
@@ -572,6 +573,8 @@ static struct {
     uint32_t layout_draws;              /* NV_HOST_FX_LAYOUT squeezes */
     uint32_t near_draws;                /* receiver_draw's two-pass draws */
     uint32_t shine_draws;               /* lit draws with a wet shine */
+    uint32_t caus_draws;                /* water batches with light ripples */
+    uint32_t caus_passes, caus_skipped; /* NV_HOST_FX_CAUSTICS */
     uint32_t eyes, rim_draws;           /* NV_HOST_FX_EYE; lit draws that
                                          * could take a rim light */
     uint32_t lit_draws, lit_waits;      /* per-pixel lit; lit programs drawn
@@ -2230,6 +2233,7 @@ typedef struct {
 #define WATER_W_DOT   0x40u             /* its copy read through DOT_ST */
 #define WATER_W_FLOW  0x80u             /* clear water's ripples (K_FLOW) */
 #define WATER_W_RING  0x100u            /* the rings' wave sheet (K_RING) */
+#define WATER_W_CAUS  0x200u            /* light ripples on the bed (K_CAUS) */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
@@ -2357,7 +2361,8 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
  * coloured fluid's word (WATER_W_FLUID) adds K_FLUID, one that reads the
  * copy through DOT_ST (WATER_W_DOT) K_WDOT, clear water with ripples
  * (WATER_W_FLOW) K_FLOW, any of them with the rings' wave sheet
- * (WATER_W_RING) K_RING: their code sits behind those, so clear water's
+ * (WATER_W_RING) K_RING, clear water with light ripples on its bed
+ * (WATER_W_CAUS) K_CAUS: their code sits behind those, so clear water's
  * text, as the preprocessor leaves it, and its shaders' names stay as they
  * were. */
 static char *ps_spec_source_water(const PsKey *k, uint32_t water)
@@ -2374,11 +2379,12 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
         free(base);
         return NULL;
     }
-    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s", water,
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s%s", water,
                   (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
                   (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "",
                   (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "",
-                  (water & WATER_W_RING) ? "#define K_RING 1\n" : "");
+                  (water & WATER_W_RING) ? "#define K_RING 1\n" : "",
+                  (water & WATER_W_CAUS) ? "#define K_CAUS 1\n" : "");
     memcpy(src + at, base, bn);
     memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
     free(base);
@@ -6087,8 +6093,10 @@ static int s_wmask_tried;
 /* Presents without a water batch after which a copy mark is held until a
  * water batch needs it (d3d_host_water_copy). */
 #define WATER_IDLE 120u
-/* cbuffer W's floats (s_hlsl_water): wr wc wk wt wu, then wf (fluids). */
-#define WATER_CB_FLOATS 24u
+/* cbuffer W's floats (s_hlsl_water): wr wc wk wt wu, then wf (fluids), wq
+ * and wv (light ripples). */
+#define WATER_CB_FLOATS 32u
+#define WATER_CB_CAUS   24u
 /* The view from under water (wu.w): the eye counts as below the surface
  * only when more than this many world units below it (and the pixel's spot
  * as many above the eye), so the eye at the surface's height keeps one look. */
@@ -6302,6 +6310,14 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     wk[20] = fd > 0.0f ? 1.0f / fd : 0.0f;
     wk[21] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
     wk[22] = wk[23] = 0.0f;
+    /* Light ripples on the bed (p19-p22; water_caus). */
+    memset(wk + WATER_CB_CAUS, 0, CAUSTICS_FLOATS * sizeof wk[0]);
+    if (host_float(s_water.p[19]) > 0.0f && caustics_setup(s_dev)) {
+        caustics_values(host_float(s_water.p[6]), host_float(s_water.p[19]),
+                        host_float(s_water.p[20]), host_float(s_water.p[21]),
+                        wk + WATER_CB_CAUS);
+        wk[WATER_CB_CAUS + 3u] = (s_water.p[22] & 1u) ? 1.0f : 0.0f;
+    }
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &map))) {
         s_stat.water_skipped++;
@@ -7435,6 +7451,58 @@ static void eye_bind(int si, float rim, float shine, int want)
         valid = 1;
     }
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 7, 1, &s_eye_cb);
+}
+
+/* A clear water batch on surface si gets the light ripples (WATER_W_CAUS):
+ * asked for by the copy mark, and the view's eye known. */
+static int water_caus(int si, uint32_t word)
+{
+    return word && !(word & WATER_W_FLUID)
+        && host_float(s_water.p[19]) > 0.0f && s_eye.on && !s_off.on
+        && s_surf[si].addr == s_eye.addr && s_eye.flips == g_pb.flips
+        && caustics_setup(s_dev);
+}
+
+/* NV_HOST_FX_CAUSTICS: light ripples for a camera under water, in the eye's
+ * rectangle; like the ambient occlusion, only on a frame-sized surface with
+ * a depth buffer. */
+static void d3d_host_caustics(const uint32_t *p)
+{
+    CausticsParams cp;
+    const int si = surface_current();
+    int zi;
+
+    if (si < 0 || s_surf[si].w < 320 || s_off.on || !s_eye.on
+        || s_surf[si].addr != s_eye.addr || s_eye.flips != g_pb.flips
+        || !(host_float(p[1]) > 0.0f) || !caustics_setup(s_dev)) {
+        s_stat.caus_skipped++;
+        return;
+    }
+    zi = zeta_current(0, s_surf[si].scaled, s_surf[si].boost, s_surf[si].tw,
+                      s_surf[si].th);
+    if (zi < 0) {
+        s_stat.caus_skipped++;
+        return;
+    }
+    caustics_values(host_float(p[0]), host_float(p[1]), host_float(p[2]),
+                    host_float(p[3]), cp.q);
+    cp.line = host_float(p[4]);
+    cp.reach = host_float(p[5]);
+    eye_bind(si, 0.0f, 0.0f, 1);
+    if (!caustics_draw(s_dev, s_ctx, s_surf[si].rtv, s_zeta[zi].srv_z,
+                       to_host(s_eye.clip[0], surf_sx(si)),
+                       to_host(s_eye.clip[1], surf_sy(si)),
+                       to_host(s_eye.clip[2], surf_sx(si)),
+                       to_host(s_eye.clip[3], surf_sy(si)), &cp)) {
+        s_stat.caus_skipped++;
+        return;
+    }
+    s_stat.caus_passes++;
+    gt_mark(GT_WATER, GT_KEYS);
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host light ripples under water on %08X"
+                " (line %.0f, strength %.2f)%c", s_surf[si].addr,
+                (double)cp.line, (double)host_float(p[1]), 10);
 }
 
 static ID3D11SamplerState *sampler_stage(int st, int combiners)
@@ -8826,6 +8894,7 @@ static void d3d_draw(void)
     int water_cs = -1;                  /* the stage reading the copy then */
     WFlowState *wflow = NULL;           /* its ripples' flow (K_FLOW) */
     RipView *wrip = NULL;               /* its view's ring sheet (K_RING) */
+    int wcaus = 0;                      /* light ripples on its bed (K_CAUS) */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -9468,12 +9537,18 @@ static void d3d_draw(void)
                 && !(s_water.p[1] & NV_HOST_WATER_MASK)
                 && s_rip[s_rip_view].have && s_rip_cb)
                 word |= WATER_W_RING;
+            if (!(s_water.p[1] & NV_HOST_WATER_MASK) && water_caus(si, word))
+                word |= WATER_W_CAUS;
             if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
                 mask_ps = water_mask_ps(wk);
                 if (mask_ps)
                     s_stat.water_masked++;
             } else if (word) {
                 water_ps = ps_spec_water(&k, word);
+                if (!water_ps && (word & WATER_W_CAUS)) {
+                    word &= ~WATER_W_CAUS;      /* still being made */
+                    water_ps = ps_spec_water(&k, word);
+                }
                 if (!water_ps && (word & WATER_W_RING)) {
                     word &= ~WATER_W_RING;      /* still being made */
                     water_ps = ps_spec_water(&k, word);
@@ -9488,6 +9563,8 @@ static void d3d_draw(void)
                 if (!water_ps)
                     wrip = NULL;
                 if (water_ps) {
+                    wcaus = (word & WATER_W_CAUS) != 0;
+                    s_stat.caus_draws += (uint32_t)wcaus;
                     if (wflow)
                         s_stat.water_flow++;
                     if (wrip)
@@ -9677,6 +9754,12 @@ static void d3d_draw(void)
                                                      &wrip->srv[wrip->cur]);
             ID3D11DeviceContext_PSSetSamplers(s_ctx, 6, 1, &s_bsamp);
             ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 6, 1, &s_rip_cb);
+        }
+        if (wcaus) {
+            /* Light ripples (K_CAUS): the net at t23 (wrapping, s7), the
+             * view's eye at b7. */
+            caustics_bind(s_ctx);
+            eye_bind(si, 0.0f, 0.0f, 1);
         }
     }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
@@ -11274,6 +11357,11 @@ static void d3d_report(void)
     if (s_stat.lit_draws || s_stat.lit_waits)
         fprintf(stderr, "[GPU] d3d11: per-pixel lit draws: %u (%u per vertex:"
                 " shader not ready)%c", s_stat.lit_draws, s_stat.lit_waits, 10);
+    if (s_stat.caus_draws || s_stat.caus_passes || s_stat.caus_skipped)
+        fprintf(stderr, "[GPU] d3d11: light ripples: %u water batches with"
+                " them on the bed, %u passes under water (%u skipped)%c",
+                s_stat.caus_draws, s_stat.caus_passes, s_stat.caus_skipped,
+                10);
     if (s_stat.eyes)
         fprintf(stderr, "[GPU] d3d11: %u views with an eye (NV_HOST_FX_EYE),"
                 " %u lit draws with the rim light on, %u with a wet shine%c",
@@ -12056,6 +12144,10 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
 
     if (id == NV_HOST_FX_EYE) {
         d3d_host_eye(p);
+        return;
+    }
+    if (id == NV_HOST_FX_CAUSTICS) {
+        d3d_host_caustics(p);
         return;
     }
     if (id == NV_HOST_FX_CHAR_LOOK) {

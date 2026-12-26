@@ -33,6 +33,7 @@ set(KERNEL_SOURCES
     mirror_d3d11.c
     ao_d3d11.c
     mblur_d3d11.c
+    caustics_d3d11.c
     vsync_d3d11.c
     hdr_d3d11.c
     tex_replace.c
