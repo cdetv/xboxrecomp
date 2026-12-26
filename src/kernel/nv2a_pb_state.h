@@ -592,6 +592,12 @@ typedef struct {
  *                     far mirrored, what comes after not (a mirror mode's
  *                     quick look: send it where the 3D picture is done).
  *                     No params.
+ *   NV_HOST_FX_CLOCK  p0 (a float) the title's own clock in seconds, as it
+ *                     recorded the draws that follow: what a hook of the
+ *                     back end that works with time gets (the executor runs
+ *                     behind the title, so reading the clock from guest
+ *                     memory there gives a later frame's). Kept until the
+ *                     next; below 0 = not known. Draws nothing.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -627,6 +633,7 @@ typedef struct {
 #define NV_HOST_FX_WATER_RINGS 15u
 #define NV_HOST_FX_OFFSCREEN 16u
 #define NV_HOST_FX_MIRROR 17u
+#define NV_HOST_FX_CLOCK 23u            /* 19-22: kept for Conker's plans */
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

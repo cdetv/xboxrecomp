@@ -532,6 +532,7 @@ static struct {
     uint32_t rtt_filled;                /* RTT_FILL stage binds */
     uint32_t tex_smooth;                /* stages read smoothly */
     uint32_t lm_deep;                   /* light maps read with a depth */
+    uint32_t lm_mixed;                  /*   mixed with the picture before */
     uint32_t movie_43;                  /* movie batches drawn in 4:3 */
     uint32_t movie_fill;                /* movie batches zoomed to the window's width */
     uint32_t movie_part;                /* movie batches in part of the frame,
@@ -5920,7 +5921,8 @@ typedef int (*xbox_LightmapFn)(uint32_t addr, uint32_t format, uint32_t w,
                                float *share);
 static volatile xbox_LightmapFn s_lightmap_fn;
 static int s_smooth_alt = -1;
-static float s_title_clock = -1.0f;     /* seconds; -1 = not known */
+static float s_title_clock = -1.0f;     /* seconds; -1 = not known
+                                         * (NV_HOST_FX_CLOCK) */
 
 void xbox_SetLightmaps(xbox_LightmapFn fn)
 {
@@ -7197,10 +7199,40 @@ static ID3D11PixelShader *water_mask_ps(uint32_t kind)
     return kind < 4 ? s_wmask_ps[kind] : NULL;
 }
 
+/* Another picture of stage st's animated light map, at guest address addr:
+ * the same size and format, so only the offset differs. From the texture
+ * cache (the title showed it a moment ago), as the present one; the stage's
+ * own notes stay the present one's. NULL when it can't be read alike (a
+ * texture pack that replaces only one of the two). */
+static ID3D11ShaderResourceView *lightmap_prev(int st, uint32_t addr)
+{
+    Texture *t = &g_pb.texs[st];
+    const uint32_t offset = t->offset, levels = s_tex_levels[st],
+                   shift = s_tex_shift[st], sgn = s_tex_sgn[st];
+    const char src = s_tex_src[st];
+    const int slot = s_tex_slot[st];
+    ID3D11ShaderResourceView *srv;
+    uint32_t flags = 0;
+
+    t->offset = addr;
+    srv = texture_stage(st, &flags, 0);
+    t->offset = offset;
+    if (flags || s_tex_src[st] != 'G' || s_tex_levels[st] != levels
+        || s_tex_shift[st] != shift || s_tex_sgn[st] != sgn)
+        srv = NULL;
+    s_tex_levels[st] = levels;
+    s_tex_shift[st] = shift;
+    s_tex_sgn[st] = sgn;
+    s_tex_src[st] = src;
+    s_tex_slot[st] = slot;
+    return srv;
+}
+
 /* Stage st's texture asked about (xbox_SetLightmaps) and the answer put in
  * cbuffer D: how the shader reads this stage. For a texture from guest
- * memory only; volumes too (their depth: the smooth read is 2D). */
-static void stage_lightmap(int st)
+ * memory only; volumes too (their depth: the smooth read is 2D). *mix: the
+ * other picture to bind for it (t19 + st), when there is one. */
+static void stage_lightmap(int st, ID3D11ShaderResourceView **mix)
 {
     const Texture *t = &g_pb.texs[st];
     xbox_LightmapFn fn = s_lightmap_fn;
@@ -7223,6 +7255,11 @@ static void stage_lightmap(int st)
         && !(s_smooth_alt && (g_pb.flips & 1))) {
         s_cbd.tsmooth[st][0] = 1.0f;
         s_stat.tex_smooth++;
+        if (share > 0.0f && share <= 1.0f
+            && (*mix = lightmap_prev(st, prev)) != NULL) {
+            s_cbd.tsmooth[st][1] = share;
+            s_stat.lm_mixed++;
+        }
     }
     if (depth != 1.0f) {
         s_cbd.tsmooth[st][2] = depth - 1.0f;
@@ -8606,6 +8643,8 @@ static void d3d_draw(void)
     ID3D11ShaderResourceView *vsrv[4] = {NULL, NULL, NULL, NULL};
     ID3D11ShaderResourceView *csrv[4] = {NULL, NULL, NULL, NULL};
     ID3D11SamplerState *samp[4] = {NULL, NULL, NULL, NULL};
+    /* Animated light maps' other pictures (stage_lightmap), t19-t22. */
+    ID3D11ShaderResourceView *lmix[4] = {NULL, NULL, NULL, NULL};
     const Nv2aVshOutput *verts = s_bv;
     float bf[4];
     uint32_t n, i, nidx, bpp, bound = 0, stride = sizeof(Nv2aVshOutput);
@@ -8774,7 +8813,7 @@ static void d3d_draw(void)
                 memcpy(s_cbd.tfill[st], s_rtt_fill[st],
                        sizeof s_cbd.tfill[st]);
             if (combiners && !(rtt & ~(uint32_t)TEX_VOLUME))
-                stage_lightmap(st);
+                stage_lightmap(st, &lmix[st]);
         }
         ct_add(CT_TEXTURES, ct0);
         if (g_pb.alpha_test) {
@@ -9474,6 +9513,8 @@ static void d3d_draw(void)
         }
     }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
+    if (lmix[0] || lmix[1] || lmix[2] || lmix[3])
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 19, 4, lmix);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, vsrv);
     if (bound & 0xF00u)
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 11, 4, csrv);
@@ -10862,6 +10903,9 @@ static void d3d_report(void)
     if (s_stat.lm_deep)
         fprintf(stderr, "[GPU] d3d11: %u light map reads deepened or"
                 " lightened (xbox_SetLightmapDepth)%c", s_stat.lm_deep, 10);
+    if (s_stat.lm_mixed)
+        fprintf(stderr, "[GPU] d3d11: %u light map reads mixed with the"
+                " picture before%c", s_stat.lm_mixed, 10);
     if (s_stat.lit_draws || s_stat.lit_waits)
         fprintf(stderr, "[GPU] d3d11: per-pixel lit draws: %u (%u per vertex:"
                 " shader not ready)%c", s_stat.lit_draws, s_stat.lit_waits, 10);
@@ -11641,6 +11685,10 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
         return;
     }
 
+    if (id == NV_HOST_FX_CLOCK) {
+        s_title_clock = host_float(p[0]);
+        return;
+    }
     if (id == NV_HOST_FX_WIRE) {
         s_wire = p[0] != 0;
         return;
