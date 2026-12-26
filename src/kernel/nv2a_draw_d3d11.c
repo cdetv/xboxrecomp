@@ -8727,13 +8727,18 @@ static void probe_draw(int si, uint32_t nidx, uint32_t bound,
             return;
         }
     }
+    if (ds)                             /* ds_state may drop its oldest */
+        ID3D11DepthStencilState_AddRef(ds);
     g_pb.depth_mask = 0;
     g_pb.stencil_wmask = 0;
     dsn = ds_state();
     g_pb.depth_mask = mask;
     g_pb.stencil_wmask = wmask;
-    if (!dsn)
+    if (!dsn) {
+        if (ds)
+            ID3D11DepthStencilState_Release(ds);
         return;
+    }
     ID3D11DeviceContext_OMSetBlendState(s_ctx, s_bs_no_colour, NULL,
                                         0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, dsn,
@@ -8746,6 +8751,8 @@ static void probe_draw(int si, uint32_t nidx, uint32_t bound,
     ID3D11DeviceContext_OMSetBlendState(s_ctx, bs, bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds,
             g_pb.stencil_ref & 0xFFu);
+    if (ds)
+        ID3D11DepthStencilState_Release(ds);
     p->seq = s_probe_seen;
     p->addr = s_surf[si].addr;
     p->who = s_who_kind;
