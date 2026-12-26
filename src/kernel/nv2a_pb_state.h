@@ -592,6 +592,22 @@ typedef struct {
  *                     far mirrored, what comes after not (a mirror mode's
  *                     quick look: send it where the 3D picture is done).
  *                     No params.
+ *   NV_HOST_FX_EYE    the view the draws that follow belong to, for host
+ *                     shaders that need a pixel's place or view direction in
+ *                     the world (hostfx_eye.h): p0-p3, p4-p7, p8-p11 the
+ *                     rows to world x, y, z: x = p0 X + p1 Y + p2 Z + p3 and
+ *                     so on for the camera-space point as hostfx_view.h's
+ *                     (x right, y up, z the distance in front, from the
+ *                     projection's x / y scale without their signs), so
+ *                     (p3, p7, p11) is the camera's own place; p12 / p13 the
+ *                     near / far plane, p14 / p15 the projection's x / y
+ *                     scale (m00, m11). All floats but p16: 1 = these hold
+ *                     from here on, for the current colour surface and its
+ *                     clip (the view's rectangle); 0 = no eye from here on
+ *                     (the view's world is done). Draws on another surface
+ *                     or into an offscreen picture have none either, nor
+ *                     has a new frame. One mark per view of a split screen.
+ *                     Draws nothing.
  *   NV_HOST_FX_CLOCK  p0 (a float) the title's own clock in seconds, as it
  *                     recorded the draws that follow: what a hook of the
  *                     back end that works with time gets (the executor runs
@@ -633,6 +649,7 @@ typedef struct {
 #define NV_HOST_FX_WATER_RINGS 15u
 #define NV_HOST_FX_OFFSCREEN 16u
 #define NV_HOST_FX_MIRROR 17u
+#define NV_HOST_FX_EYE   18u
 #define NV_HOST_FX_CLOCK 23u            /* 19-22: kept for Conker's plans */
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 

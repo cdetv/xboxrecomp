@@ -541,6 +541,8 @@ static struct {
     uint32_t movie_paired;              /*   of them with chroma rows in pairs */
     uint32_t layout_draws;              /* NV_HOST_FX_LAYOUT squeezes */
     uint32_t near_draws;                /* receiver_draw's two-pass draws */
+    uint32_t eyes, rim_draws;           /* NV_HOST_FX_EYE; lit draws that
+                                         * could take a rim light */
     uint32_t lit_draws, lit_waits;      /* per-pixel lit; lit programs drawn
                                          * per vertex (a shader not ready) */
     uint32_t rtt_binds, rtt_unhandled, rtt_made;
@@ -1827,6 +1829,7 @@ static void d3d_clear(uint32_t param)
 #include "nv2a_vsh_gpu.h"
 #include "shader_pack.h"
 #include "nv2a_vsh_hlsl.h"
+#include "nv2a_vsh_lit.h"
 
 #define NV_CLIP_W 1e-3f                 /* as in nv2a_draw_sw.c */
 enum { BV_OK = 1, BV_CLIP = 2 };        /* s_bv_ok; 0: not usable */
@@ -7274,6 +7277,114 @@ static void stage_lightmap(int st, ID3D11ShaderResourceView **mix)
     }
 }
 
+/* The eye (NV_HOST_FX_EYE): the view being drawn, as the title sent it. */
+static struct {
+    int on;
+    uint32_t addr;                      /* its colour surface */
+    uint32_t clip[4];                   /* guest pixels: x, y, w, h */
+    uint32_t flips;                     /* the frame it was sent in */
+    float row[12], zn, zf, m00, m11;
+} s_eye;
+static ID3D11Buffer *s_eye_cb;          /* cbuffer Eye (b7), made when a
+                                         * shader first wants it */
+#define RIM_GAIN 2.0f                   /* the rim at 100 %, x the key light */
+
+static void d3d_host_eye(const uint32_t *p)
+{
+    int si, i;
+
+    s_eye.on = 0;
+    if (!p[16] || (si = surface_current()) < 0 || !g_pb.clip_w
+        || !g_pb.clip_h)
+        return;
+    for (i = 0; i < 12; i++)
+        s_eye.row[i] = host_float(p[i]);
+    s_eye.zn = host_float(p[12]);
+    s_eye.zf = host_float(p[13]);
+    s_eye.m00 = fabsf(host_float(p[14]));
+    s_eye.m11 = fabsf(host_float(p[15]));
+    if (!(s_eye.m00 > 0.0f && s_eye.m11 > 0.0f))
+        return;
+    s_eye.addr = s_surf[si].addr;
+    s_eye.clip[0] = g_pb.clip_x;
+    s_eye.clip[1] = g_pb.clip_y;
+    s_eye.clip[2] = g_pb.clip_w;
+    s_eye.clip[3] = g_pb.clip_h;
+    s_eye.flips = g_pb.flips;
+    s_eye.on = 1;
+    s_stat.eyes++;
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host eye on %08X, %u,%u %ux%u: at %.0f"
+                " %.0f %.0f, looking %.3f %.3f %.3f%c", s_eye.addr,
+                s_eye.clip[0], s_eye.clip[1], s_eye.clip[2], s_eye.clip[3],
+                (double)s_eye.row[3], (double)s_eye.row[7],
+                (double)s_eye.row[11], (double)s_eye.row[2],
+                (double)s_eye.row[6], (double)s_eye.row[10], 10);
+}
+
+/* cbuffer Eye for a draw on surface si, bound at b7: call it for a batch
+ * whose shader declares it. rim: the rim light's strength, 0..1. A shader
+ * that finds b7 not bound reads zeros: the eye not known, everything off;
+ * so while nothing wants it nothing is made or bound. */
+static void eye_bind(int si, float rim, int want)
+{
+    static float last[EYE_CB_FLOATS];
+    static int valid;
+    float c[EYE_CB_FLOATS];
+
+    if (!s_eye_cb && !want)
+        return;
+    memset(c, 0, sizeof c);
+    if (want && s_eye.on && !s_off.on && s_surf[si].addr == s_eye.addr
+        && s_eye.flips == g_pb.flips) {
+        const float x0 = (float)to_host(s_eye.clip[0], surf_sx(si));
+        const float y0 = (float)to_host(s_eye.clip[1], surf_sy(si));
+        const float w = (float)to_host(s_eye.clip[0] + s_eye.clip[2],
+                                       surf_sx(si)) - x0;
+        const float h = (float)to_host(s_eye.clip[1] + s_eye.clip[3],
+                                       surf_sy(si)) - y0;
+        if (w >= 1.0f && h >= 1.0f) {
+            memcpy(c + EYE_ROW_X, s_eye.row, sizeof s_eye.row);
+            c[EYE_RECT + 0] = x0;
+            c[EYE_RECT + 1] = y0;
+            c[EYE_RECT + 2] = 1.0f / w;
+            c[EYE_RECT + 3] = 1.0f / h;
+            c[EYE_PROJ + 0] = s_eye.zn;
+            c[EYE_PROJ + 1] = s_eye.zf;
+            c[EYE_PROJ + 2] = 1.0f / s_eye.m00;
+            c[EYE_PROJ + 3] = 1.0f / s_eye.m11;
+            c[EYE_RIM] = rim * RIM_GAIN;
+            c[EYE_KNOWN] = 1.0f;
+            if (rim > 0.0f)
+                s_stat.rim_draws++;
+        }
+    }
+    if (!s_eye_cb) {
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = EYE_CB_FLOATS * 4u;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_eye_cb))) {
+            s_eye_cb = NULL;
+            return;
+        }
+        valid = 0;
+    }
+    if (!valid || memcmp(last, c, sizeof c)) {
+        if (!buf_fill(s_eye_cb, c, sizeof c)) {
+            ID3D11Buffer *none = NULL;
+            valid = 0;
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 7, 1, &none);
+            return;
+        }
+        memcpy(last, c, sizeof c);
+        valid = 1;
+    }
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 7, 1, &s_eye_cb);
+}
+
 static ID3D11SamplerState *sampler_stage(int st, int combiners)
 {
     const Texture *t = &g_pb.texs[st];
@@ -9462,8 +9573,12 @@ static void d3d_draw(void)
                                                : gvs ? gvs : s_vs, NULL, 0);
         consts_bind_vs();
         ID3D11DeviceContext_PSSetShader(s_ctx, sp ? sp : s_ps, NULL, 0);
-        if (lit_ps)
+        if (lit_ps) {
+            const float rim = nv2a_vsh_lit_rim();
             nv2a_vsh_gpu_bind_ps_constants();
+            eye_bind(si, rim, rim > 0.0f
+                              || nv2a_vsh_lit_view() == NV2A_LIT_VIEW_EDGE);
+        }
     }
     consts_bind_ps();
     {
@@ -10909,6 +11024,10 @@ static void d3d_report(void)
     if (s_stat.lit_draws || s_stat.lit_waits)
         fprintf(stderr, "[GPU] d3d11: per-pixel lit draws: %u (%u per vertex:"
                 " shader not ready)%c", s_stat.lit_draws, s_stat.lit_waits, 10);
+    if (s_stat.eyes)
+        fprintf(stderr, "[GPU] d3d11: %u views with an eye (NV_HOST_FX_EYE),"
+                " %u lit draws with the rim light on%c", s_stat.eyes,
+                s_stat.rim_draws, 10);
     if (s_dbgq) {
         d3d_debug_drain();
         fprintf(stderr, "[D3DDBG] %u debug layer messages of %u kinds%c",
@@ -11685,6 +11804,10 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
         return;
     }
 
+    if (id == NV_HOST_FX_EYE) {
+        d3d_host_eye(p);
+        return;
+    }
     if (id == NV_HOST_FX_CLOCK) {
         s_title_clock = host_float(p[0]);
         return;

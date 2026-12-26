@@ -34,6 +34,7 @@
 #define NV2A_DRAW_D3D11_HLSL_H
 
 #include "hostfx_view.h"                /* HOSTFX_VIEW_HLSL: better water's */
+#include "hostfx_eye.h"                 /* HOSTFX_EYE_HLSL: the rim light's */
 
 /* What both vertex shaders need -- this one (vs) and the one compiled per
  * vertex program (vs_gpu, s_hlsl_vsh_draw) -- and the pixel shader reads:
@@ -890,10 +891,36 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * (nv2a_vsh_gpu_bind_ps_constants). zsc.w (d3d_draw): bits 0-3 the debug
  * view (NV2A_LIT_VIEW_*), bit 4 culling is off, bit 5 the side the title's
  * culling keeps is D3D's front. With culling off the other side (the
- * inside of a sleeve through a stump) keeps the vertex colours. */
+ * inside of a sleeve through a stump) keeps the vertex colours.
+ *
+ * The rim light (xbox_SetRimLight; a host's extra, the program has none):
+ * a thin line of the key light at a character's outline when the light
+ * comes from behind him. lit_rim: how nearly edge-on the surface is
+ * (1 - |n . v|, cubed), times how far the light travels towards the camera
+ * (none from the camera's own side), times the side that faces the light
+ * (soft: past the terminator it is gone), times (1 - the blob shadows), in
+ * the key light's colour. It is added where the program puts its key light
+ * (layouts A, B: oD1, which the title also dims by its light map; C, D:
+ * oD0), cut at 1 as that is. Only for programs with all three blob groups:
+ * those are the skinned characters; props have one or none. Strength 0 (or
+ * the eye not known): the program's maths alone, to the bit. */
 static const char s_hlsl_lit[] =
 "cbuffer VshC : register(b3) { float4 vc[193]; };\n"
+HOSTFX_EYE_HLSL
 NV2A_D3D11_HLSL_LIT_MATHS
+"#define LIT_CHARACTER (LIT_GROUPS == 7u)\n"
+"float lit_edge(float3 n, float3 v) {\n"
+"  float e = 1.0 - saturate(lit_abs(dot(n, v)));\n"
+"  return e * e * e;\n"
+"}\n"
+"float3 lit_rim(float3 n, float3 v, float s) {\n"
+"  float3 l = vc[K_LIT_KEY].xyz;\n"
+"  l /= sqrt(max(dot(l, l), 1e-8));\n"
+"  float back = smoothstep(0.0, 0.6, -dot(l, v));\n"
+"  float side = saturate(0.35 - dot(n, l));\n"
+"  return max(vc[K_LIT_COLOUR].xyz, 0.0)\n"
+"         * (lit_edge(n, v) * back * side * saturate(1.0 - s));\n"
+"}\n"
 "struct VL {\n"
 "  float4 p : SV_Position;\n"
 "  nointerpolation float4 cf : COLOR0;\n"
@@ -926,7 +953,21 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "                                      lit_knee(lit_blobs(i.lp.xyz, ramp),\n"
 "                                               knee))\n"
 "                             * vc[K_LIT_COLOUR].xyz), 1);\n"
+"    if (view == 7u) {\n"
+"      if (eye_o.y == 0.0) return float4(1, 0, 1, 1);\n"
+"      if (!LIT_CHARACTER) return float4(0, 0, 0.35, 1);\n"
+"      return float4(lit_edge(n, eye_dir(i.p.xy)).xxx, 1);\n"
+"    }\n"
 "    lit_colours(n, i.lp.xyz, i.lf, ramp, knee, v.d0, v.d1);\n"
+"    if (LIT_CHARACTER) {\n"
+"      [branch] if (eye_o.x > 0.0) {\n"
+"        float3 rim = eye_o.x * lit_rim(n, eye_dir(i.p.xy),\n"
+"                       lit_knee(lit_blobs(i.lp.xyz, ramp), knee));\n"
+"        if (LIT_LAYOUT == 1u || LIT_LAYOUT == 2u)\n"
+"          v.d1.rgb = saturate(v.d1.rgb + rim);\n"
+"        else v.d0.rgb = saturate(v.d0.rgb + rim);\n"
+"      }\n"
+"    }\n"
 "  }\n"
 "  return ps(v);\n"
 "}\n";
