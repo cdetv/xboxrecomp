@@ -272,6 +272,36 @@ int xbox_RenderScaleSize(unsigned *w, unsigned *h)
     return (int)(100.0 * dw / bw + 0.5);
 }
 
+/* The size the frame would be drawn at with a render scale of percent, which
+ * may be above what xbox_SetRenderScale takes (it is cut to that). *limit says
+ * what held it below percent: 0 nothing, 1 the largest texture Direct3D 11
+ * makes, 2 the video memory, 3 the render scale's own end. The percent it is.
+ * Changes nothing. */
+int xbox_RenderScaleSizeAt(int percent, unsigned *w, unsigned *h, int *limit)
+{
+    unsigned bw = 0, bh = 0;
+    uint32_t dw, dh;
+    double want = percent / 100.0, tex, mem;
+
+    if (!xbox_RenderRes(&bw, &bh) || !bw || !bh) {
+        bw = SC_W;
+        bh = SC_H;
+    }
+    draw_size(bw, bh, percent < RS_MIN ? RS_MIN : percent > RS_MAX ? RS_MAX
+                                                                   : percent,
+              &dw, &dh);
+    *w = dw;
+    *h = dh;
+    if (limit) {
+        tex = 10240.0 / bw < 7680.0 / bh ? 10240.0 / bw : 7680.0 / bh;
+        mem = sqrt(s_rs_max_px / ((double)bw * bh));
+        *limit = (double)dw / bw > want * 0.995 ? 0
+               : RS_MAX / 100.0 <= tex && RS_MAX / 100.0 <= mem ? 3
+               : mem < tex ? 2 : 1;
+    }
+    return (int)(100.0 * dw / bw + 0.5);
+}
+
 /* The render scale for a w x h picture (0 x 0: the title's own size). */
 static void set_render_scale(uint32_t w, uint32_t h)
 {
@@ -10455,6 +10485,166 @@ static void shown_to_back(ID3D11RenderTargetView *dst)
     }
 }
 
+/* A picture of the shown frame at the size it is drawn at, not the window's
+ * (a photo mode's big photo: render scale up, grab, render scale back). Asked
+ * from the overlay hook; done in a later present, on this thread, before that
+ * present's overlay. A scale change reaches the frame only when the title
+ * draws again, so it waits for a shown surface at the scale in force, and for
+ * the frame after that one: the first may still read textures stretched over
+ * from the old size. */
+typedef void (*xbox_FrameGrabFn)(void *user, const void *bgra, unsigned w,
+                                 unsigned h, unsigned pitch, const char *why);
+#define GRAB_PRESENTS 60
+static xbox_FrameGrabFn s_grab_fn;      /* one waits */
+static void    *s_grab_user;
+static uint32_t s_grab_w, s_grab_h;     /* at most this big; 0 = the frame's */
+static uint32_t s_grab_tries, s_grab_good, s_grab_flip;
+
+/* The next frame drawn at the render scale set now, through the filter chain
+ * without anti-aliasing (the size does that), shrunk to max_w x max_h when it is
+ * bigger (0 x 0: as it is), with the shape and bars the window shows. fn gets
+ * its rows (8-bit B G R A, top to bottom, valid only during the call), or bgra NULL and
+ * the reason in why, after GRAB_PRESENTS presents at the latest; it may
+ * change the render scale and ask for another. 1 when taken, 0 when one waits
+ * already. */
+int xbox_GrabFrame(unsigned max_w, unsigned max_h, xbox_FrameGrabFn fn,
+                   void *user)
+{
+    if (!fn || s_grab_fn)
+        return 0;
+    s_grab_user = user;
+    s_grab_w = max_w;
+    s_grab_h = max_h;
+    s_grab_tries = s_grab_good = 0;
+    s_grab_flip = g_pb.flips;
+    s_grab_fn = fn;
+    return 1;
+}
+
+/* No longer wanted: fn is not called. */
+void xbox_GrabCancel(void)
+{
+    s_grab_fn = NULL;
+}
+
+static void grab_done(const void *bgra, unsigned w, unsigned h,
+                      unsigned pitch, const char *why)
+{
+    xbox_FrameGrabFn fn = s_grab_fn;
+
+    s_grab_fn = NULL;                   /* first: fn may ask again */
+    if (fn)
+        fn(s_grab_user, bgra, w, h, pitch, why);
+}
+
+/* The shown rectangle, as shown_to_back just drew it (s_map_*), at the grab's
+ * size, and handed over. Everything made here is let go again. */
+static void grab_draw(void)
+{
+    static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *tex = NULL, *stage = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    const char *why = NULL;
+    uint32_t tw = s_sc_w, th = s_sc_h;
+    float fx, fy, x, y, w, h;
+    HRESULT hr;
+
+    if (s_grab_w && s_grab_h && (tw > s_grab_w || th > s_grab_h)) {
+        tw = s_grab_w;
+        th = s_grab_h;
+    }
+    fx = (float)tw / (float)s_bb_w;
+    fy = (float)th / (float)s_bb_h;
+    x = floorf(s_map_dst[0] * fx + 0.5f);
+    y = floorf(s_map_dst[1] * fy + 0.5f);
+    w = floorf(s_map_dst[2] * fx + 0.5f);
+    h = floorf(s_map_dst[3] * fy + 0.5f);
+    memset(&td, 0, sizeof td);
+    td.Width = tw;
+    td.Height = th;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex);
+    if (SUCCEEDED(hr))
+        hr = ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)tex,
+                                                 NULL, &rtv);
+    if (FAILED(hr)) {
+        why = "no texture of that size";
+    } else {
+        int drawn;
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rtv, black);
+        postfx_skip_aa(1);
+        drawn = postfx_draw(s_dev, s_ctx, s_surf[s_shown].tex, s_map_src[0],
+                            s_map_src[1], s_map_src[2], s_map_src[3], rtv, x,
+                            y, w, h);
+        postfx_skip_aa(0);
+        if (!drawn)
+            blit_stretch(s_surf[s_shown].tex, s_map_src[0], s_map_src[1],
+                         s_map_src[2], s_map_src[3], rtv, x, y, w, h);
+        /* The chain's own textures are as big: let go before the copy. */
+        postfx_trim();
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &stage);
+        if (FAILED(hr)) {
+            why = "no memory for the copy";
+        } else {
+            ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)stage,
+                                             (ID3D11Resource *)tex);
+            hr = ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stage, 0,
+                                         D3D11_MAP_READ, 0, &m);
+            if (FAILED(hr))
+                why = "the copy could not be read";
+        }
+    }
+    if (rtv)
+        ID3D11RenderTargetView_Release(rtv);
+    if (tex)
+        ID3D11Texture2D_Release(tex);
+    if (why) {
+        fprintf(stderr, "[GPU] d3d11: no frame grab at %ux%u: %s (hr"
+                " 0x%08lX)%c", tw, th, why, (unsigned long)hr, 10);
+        if (stage)
+            ID3D11Texture2D_Release(stage);
+        grab_done(NULL, 0, 0, 0, why);
+        return;
+    }
+    fprintf(stderr, "[GPU] d3d11: frame grabbed at %ux%u (drawn at %ux%u)%c",
+            tw, th, s_sc_w, s_sc_h, 10);
+    grab_done(m.pData, tw, th, m.RowPitch, NULL);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stage, 0);
+    ID3D11Texture2D_Release(stage);
+    ID3D11DeviceContext_Flush(s_ctx);   /* what was let go really goes */
+}
+
+/* Each present, after shown_to_back. */
+static void grab_step(void)
+{
+    if (!s_grab_fn)
+        return;
+    if (s_shown >= 0 && s_surf[s_shown].tex && s_map_ok
+        && surf_sx(s_shown) == s_rsx && surf_sy(s_shown) == s_rsy
+        && g_pb.flips != s_grab_flip) {
+        s_grab_flip = g_pb.flips;
+        if (++s_grab_good >= 2) {
+            grab_draw();
+            return;
+        }
+    }
+    if (++s_grab_tries >= GRAB_PRESENTS) {
+        fprintf(stderr, "[GPU] d3d11: no frame grab: no frame at %ux%u came in"
+                " %u presents%c", s_sc_w, s_sc_h, s_grab_tries, 10);
+        grab_done(NULL, 0, 0, 0, "no frame of that size came");
+    }
+}
+
 /* RECOMP_RES_FILE=<path> (debug): about once a second the present looks for
  * that file; when it is there, its first line ("WxH", or "off" for the
  * title's own size) goes to xbox_SetRenderRes, or ("scale N") N to
@@ -10604,7 +10794,16 @@ static void rs_cap_from_memory(void)
 {
     uint64_t used, budget;
     double px;
+    const char *e = getenv("RECOMP_RENDER_SCALE_MPX");
 
+    /* RECOMP_RENDER_SCALE_MPX=<million pixels a frame> (tests): the cap itself,
+     * as if on a card with less memory. */
+    if (e && atof(e) > 0.0) {
+        s_rs_max_px = atof(e) * 1e6;
+        fprintf(stderr, "[GPU] d3d11: render scale up to %.1f Mpx a frame"
+                " (RECOMP_RENDER_SCALE_MPX)%c", s_rs_max_px / 1e6, 10);
+        return;
+    }
     if (!gpu_mem(&used, &budget) || !budget)
         return;
     px = ((double)budget * 0.75 - RS_BASE_MB * 1048576.0) / RS_BYTES_PX;
@@ -10627,6 +10826,30 @@ static int gpu_mem(uint64_t *used, uint64_t *budget)
     *used = mi.CurrentUsage;
     *budget = mi.Budget;
     return 1;
+}
+
+/* Whether a render scale of percent fits in the video memory now free for this
+ * process: RS_BYTES_PX for every frame pixel more than now, and 24 bytes a
+ * pixel for a grab of it (its target and the filter chain's). Against the
+ * least memory seen in use at such a question, not what is in use now: a
+ * driver may keep what an earlier big frame gave back. 1 = it fits, or the
+ * adapter cannot say. Executor thread. */
+int xbox_RenderScaleFits(int percent)
+{
+    static uint64_t least;
+    uint64_t used, budget;
+    unsigned w, h;
+    double now, want;
+
+    xbox_RenderScaleSizeAt(percent, &w, &h, NULL);
+    now = (double)s_sc_w * s_sc_h;
+    want = (double)w * h;
+    if (want <= now || !gpu_mem(&used, &budget) || !budget)
+        return 1;
+    if (!least || used < least)
+        least = used;
+    return (double)least + (want - now) * RS_BYTES_PX + want * 24.0
+           <= (double)budget;
 }
 
 /* RECOMP_GPU_MEM_LOG=1: every 5 s, [GPUMEM] video memory used / budget and
@@ -10886,6 +11109,7 @@ static void d3d_present(void)
             gt_frame_begin();
             shown_to_back(s_hdr_step ? s_hdr_in.rtv : s_back_rtv);
             gt_mark(GT_POST, GT_KEYS);
+            grab_step();
             if (!s_hdr_step) {
                 dump_back(seq);
                 seq = -1;               /* not again for a held frame */
@@ -10921,6 +11145,10 @@ static void d3d_present(void)
                 xbox_Nv2aIdle(16);
         } while (hold);
     }
+    /* No swap chain any more (the device lost, the window gone): no present
+     * will bring the frame. Said now, so the asker puts its scale back. */
+    if (s_grab_fn && !s_swap)
+        grab_done(NULL, 0, 0, 0, "the picture's window is gone");
     s_shown_stale = 1;
     s_scene_valid = 0;                  /* the next frame marks its own */
     s_water.valid = 0;                  /* and copies its own water */
@@ -12142,6 +12370,35 @@ int xbox_RenderScaleSize(unsigned *w, unsigned *h)
     *w = 640;
     *h = 480;
     return 100;
+}
+
+int xbox_RenderScaleSizeAt(int percent, unsigned *w, unsigned *h, int *limit)
+{
+    (void)percent;
+    *w = 640;
+    *h = 480;
+    if (limit)
+        *limit = 0;
+    return 100;
+}
+
+int xbox_RenderScaleFits(int percent)
+{
+    (void)percent;
+    return 1;
+}
+
+int xbox_GrabFrame(unsigned max_w, unsigned max_h,
+                   void (*fn)(void *user, const void *bgra, unsigned w,
+                              unsigned h, unsigned pitch, const char *why),
+                   void *user)
+{
+    (void)max_w; (void)max_h; (void)fn; (void)user;
+    return 0;
+}
+
+void xbox_GrabCancel(void)
+{
 }
 
 void *xbox_GpuOverlayTarget(void)

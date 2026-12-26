@@ -28,6 +28,14 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
                 float sh, ID3D11RenderTargetView *dst, float dx0, float dy0,
                 float dw, float dh);
 
+/* Nonzero: postfx_draw leaves the anti-aliasing stage out, until set back to
+ * 0 (a frame grab at several times the window's size, xbox_GrabFrame). */
+void postfx_skip_aa(int on);
+
+/* Give back every texture the chain draws into; the next postfx_draw makes
+ * those it needs again (after a grab: they are as big as its picture). */
+void postfx_trim(void);
+
 /* A movie frame for the texture stage that samples it (nv2a_draw_d3d11.c
  * movie_stage): yuv holds its raw 4:2:2 words as an R8G8B8A8_UINT texture,
  * one texel per pixel pair (YUY2, or UYVY with POSTFX_MOVIE_UYVY), the

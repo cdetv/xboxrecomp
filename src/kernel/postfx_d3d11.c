@@ -1513,6 +1513,26 @@ static void stretch_k(float *k, float ix0, float iy0, float cw, float ch,
     k[19] = (iy0 + ch - 0.5f) / th;
 }
 
+static int s_skip_aa;       /* postfx_skip_aa; the executor's own */
+
+void postfx_skip_aa(int on)
+{
+    s_skip_aa = on;
+}
+
+void postfx_trim(void)
+{
+    int i;
+
+    for (i = 0; i < (int)(sizeof s_mid / sizeof s_mid[0]); i++)
+        surf_free(&s_mid[i]);
+    surf_free(&s_in);
+    surf_free(&s_edges);
+    surf_free(&s_blend);
+    surf_free(&s_glow[0]);
+    surf_free(&s_glow[1]);
+}
+
 int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
                 ID3D11Texture2D *src, float sx0, float sy0, float sw,
                 float sh, ID3D11RenderTargetView *dst, float dx0, float dy0,
@@ -1532,7 +1552,7 @@ int postfx_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
      * (contrast 0 is a flat grey). */
     params();
     sharpen = fval(&s_sharpen);
-    aa = s_aa;
+    aa = s_skip_aa ? AA_OFF : (int)s_aa;
     crt = crt_mode();
     crt_s = fval(&s_crt_strength) / 100.0f;
     if (!src || !dst || dw < 1.0f || dh < 1.0f || sw <= 0.0f || sh <= 0.0f
