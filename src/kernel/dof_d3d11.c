@@ -37,7 +37,10 @@
  * distance over the range, the most blur at the range; style 1 (cinematic)
  * as a lens would, |1/z_focus - 1/z| with z the distance, which grows
  * without bound in front and up to 2.5 times the most behind, with bright
- * samples weighted up so highlights open into round bokeh.
+ * samples weighted up so highlights open into round bokeh. Style 2
+ * (tilt-shift, the "toy town" look) takes no notice of the depth: a level
+ * band of the picture is sharp and the blur grows above and below it, so no
+ * blurred thing in front spreads over what is behind it either.
  */
 #include <math.h>
 #include <stdio.h>
@@ -54,7 +57,8 @@ static const char s_hlsl[] =
 "cbuffer C : register(b0) {\n"
 "    float4 rect;   /* frame rectangle: x0, y0, w, h (host pixels) */\n"
 "    float4 work;   /* working size: w, h, 1/w, 1/h */\n"
-"    float4 dep;    /* focus depth, range (depth 0..1), zn, zf */\n"
+"    float4 dep;    /* focus depth, range (depth 0..1), zn, zf; style 2: the\n"
+"                    * band's middle and height, shares of the picture */\n"
 "    float4 blur;   /* max blur (working px), style, working/frame, rad step */\n"
 "};\n"
 "Texture2D<float4> t_src  : register(t0);\n"
@@ -78,10 +82,14 @@ static const char s_hlsl[] =
 /* Blur radius in working pixels at depth d. Style 0: the square of the
  * depth's distance from the focus over the range, at most 1 (Conker's own
  * curve). Style 1: the circle of confusion of a lens focused there,
- * |1/z_focus - 1/z|, 1 at the range's far end, at most 2.5. */
-"float size_of(float d) {\n"
+ * |1/z_focus - 1/z|, 1 at the range's far end, at most 2.5. Style 2: by
+ * y, the place in the picture (0 top, 1 bottom): none in the band, 1 from a
+ * third of the picture beyond it. */
+"float size_of(float d, float y) {\n"
 "    float k;\n"
-"    if (blur.y < 0.5) {\n"
+"    if (blur.y > 1.5) {\n"
+"        k = smoothstep(0.0, 0.33, abs(y - dep.x) - 0.5 * dep.y);\n"
+"    } else if (blur.y < 0.5) {\n"
 "        float t = (d - dep.x) / dep.y;\n"
 "        k = min(t * t, 1.0);\n"
 "    } else {\n"
@@ -106,7 +114,8 @@ static const char s_hlsl[] =
 "    d = min(d, t_z.Load(int3(rect.xy + int2(b.x, a.y), 0)));\n"
 "    d = min(d, t_z.Load(int3(rect.xy + int2(a.x, b.y), 0)));\n"
 "    d = min(d, t_z.Load(int3(rect.xy + b, 0)));\n"
-"    o.c = float4(lin(t_src.SampleLevel(s_lin, i.uv, 0).rgb), size_of(d));\n"
+"    o.c = float4(lin(t_src.SampleLevel(s_lin, i.uv, 0).rgb),\n"
+"                 size_of(d, i.uv.y));\n"
 "    o.z = dist_of(d);\n"
 "    return o;\n"
 "}\n"
@@ -122,7 +131,7 @@ static const char s_hlsl[] =
 "        float4 s = t_prep.SampleLevel(s_pt, uv, 0);\n"
 "        float sz = t_dist.SampleLevel(s_pt, uv, 0);\n"
 "        float ss = s.a;\n"
-"        if (sz > cz) ss = min(ss, cs * 2.0);\n"
+"        if (sz > cz && blur.y < 1.5) ss = min(ss, cs * 2.0);\n"
 "        float m = smoothstep(r - 0.5, r + 0.5, ss);\n"
 "        float w = 1.0;\n"
 "        if (blur.y > 0.5) {\n"
@@ -131,7 +140,7 @@ static const char s_hlsl[] =
 "        }\n"
 "        acc += (acc / tot) * (1.0 - m) + s.rgb * w * m;\n"
 "        tot += (1.0 - m) + w * m;\n"
-"        if (sz < cz) front += m;\n"
+"        if (sz < cz && blur.y < 1.5) front += m;\n"
 "        n += 1.0;\n"
 "        r += blur.w / r;\n"
 "        ang += 2.39996323;\n"
@@ -141,7 +150,7 @@ static const char s_hlsl[] =
 "float4 ps_comp(V i) : SV_Target {\n"
 "    int2 px = int2(i.pos.xy);\n"
 "    float4 sharp = t_src.Load(int3(px - int2(rect.xy), 0));\n"
-"    float own = size_of(t_z.Load(int3(px, 0)));\n"
+"    float own = size_of(t_z.Load(int3(px, 0)), i.uv.y);\n"
 "    float4 b = t_blur.SampleLevel(s_lin, i.uv, 0);\n"
 "    float k = max(smoothstep(0.15, 0.9, own), b.a);\n"
 "    return float4(lerp(sharp.rgb, gam(b.rgb), k), sharp.a);\n"

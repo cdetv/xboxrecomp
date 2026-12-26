@@ -101,7 +101,7 @@ static volatile int s_view;
 void xbox_SetLitView(int view)
 {
     static const char *const k[NV2A_LIT_VIEWS] = {
-        "off", "vertex", "key", "ambient", "blobs", "term", "face"
+        "off", "vertex", "key", "ambient", "blobs", "term", "face", "edge"
     };
     if (view < 0 || view >= NV2A_LIT_VIEWS)
         view = 0;
@@ -112,6 +112,18 @@ void xbox_SetLitView(int view)
 int nv2a_vsh_lit_view(void)
 {
     return s_view;
+}
+
+static volatile float s_rim;
+
+void xbox_SetRimLight(float strength)
+{
+    s_rim = strength > 0.0f ? strength < 1.0f ? strength : 1.0f : 0.0f;
+}
+
+float nv2a_vsh_lit_rim(void)
+{
+    return s_rim;
 }
 
 static volatile int s_soft_ramp, s_soft_knee;

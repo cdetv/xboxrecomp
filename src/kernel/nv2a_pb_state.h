@@ -451,7 +451,10 @@ int nv2a_interp_mem_is_off(void);
  *                     the depth distance from it to the most blur, p2/p3
  *                     the camera's near/far planes (for distances), p4 the
  *                     style (0 = blur with the square of the depth
- *                     distance, as Conker's; 1 = cinematic, as a lens), p5
+ *                     distance, as Conker's; 1 = cinematic, as a lens; 2 =
+ *                     tilt-shift: a sharp level band, p0 its middle and p1
+ *                     its height as shares of the picture, blurred above and
+ *                     below it whatever the depth), p5
  *                     the most blur in guest pixels (radius). All floats
  *                     but p4.
  *   NV_HOST_FX_WIRE   from here on the title's draws fill as lines (p0 != 0)
@@ -562,8 +565,13 @@ int nv2a_interp_mem_is_off(void);
  *                     under the surface's own plane, both by more than a
  *                     world unit) a water batch keeps the title's look: from
  *                     below, the copy behind the surface holds what is above
- *                     the water, not its bed. Floats: p2-p8, p10-p13,
- *                     p16-p18. The ripples drift along the current
+ *                     the water, not its bed. p19 light ripples on the bed
+ *                     under clear water (hostfx_caustics.h), 0..1 (0 =
+ *                     none; needs an eye, NV_HOST_FX_EYE), p20 the side of
+ *                     their tile in world units (0 = 240), p21 their speed
+ *                     (1 = our own), p22 bit 0 a debug view: they alone, in
+ *                     grey. Floats: p2-p8, p10-p13,
+ *                     p16-p21. The ripples drift along the current
  *                     the back end works out per water mesh from the
  *                     title's swirl and the mesh (water_flow.c), on the
  *                     title's clock (p6). Bit 4 of p1
@@ -643,6 +651,54 @@ int nv2a_interp_mem_is_off(void);
  *                     far mirrored, what comes after not (a mirror mode's
  *                     quick look: send it where the 3D picture is done).
  *                     No params.
+ *   NV_HOST_FX_EYE    the view the draws that follow belong to, for host
+ *                     shaders that need a pixel's place or view direction in
+ *                     the world (hostfx_eye.h): p0-p3, p4-p7, p8-p11 the
+ *                     rows to world x, y, z: x = p0 X + p1 Y + p2 Z + p3 and
+ *                     so on for the camera-space point as hostfx_view.h's
+ *                     (x right, y up, z the distance in front, from the
+ *                     projection's x / y scale without their signs), so
+ *                     (p3, p7, p11) is the camera's own place; p12 / p13 the
+ *                     near / far plane, p14 / p15 the projection's x / y
+ *                     scale (m00, m11). All floats but p16: 1 = these hold
+ *                     from here on, for the current colour surface and its
+ *                     clip (the view's rectangle); 0 = no eye from here on
+ *                     (the view's world is done). Draws on another surface
+ *                     or into an offscreen picture have none either, nor
+ *                     has a new frame. One mark per view of a split screen.
+ *                     Draws nothing.
+ *   NV_HOST_FX_CHAR_LOOK how the per-pixel lit draws that follow look, until
+ *                     the next one: p0 a shine (0 = none, the title's own
+ *                     look; 1 = a highlight as bright as the key light),
+ *                     p1 how small and hard it is (the power of the
+ *                     highlight, 1..200). Floats. For a wet character: send
+ *                     it ahead of his draws and p0 = 0 after them. Needs an
+ *                     eye (NV_HOST_FX_EYE); draws nothing itself.
+ *   NV_HOST_FX_CAUSTICS the camera is under water: light ripples
+ *                     (caustics_d3d11.c) now, on what the current colour
+ *                     surface's depth buffer holds under the water line and
+ *                     facing up, inside the eye's rectangle (NV_HOST_FX_EYE;
+ *                     none known: nothing). p0 the title's clock (seconds),
+ *                     p1 the strength 0..1, p2 the tile's side (world
+ *                     units), p3 the speed (1 = our own), p4 the water
+ *                     line (world height), p5 the world units after which
+ *                     they are weakened to a third. All floats.
+ *   NV_HOST_FX_CLOCK  p0 (a float) the title's own clock in seconds, as it
+ *                     recorded the draws that follow: what a hook of the
+ *                     back end that works with time gets (the executor runs
+ *                     behind the title, so reading the clock from guest
+ *                     memory there gives a later frame's). Kept until the
+ *                     next; below 0 = not known. Draws nothing.
+ *   NV_HOST_FX_PROBE  what is at one pixel (pixel_probe.h, a debug tool): p0
+ *                     = 1 the draws that follow are tried at the guest pixel
+ *                     p1, p2 (floats, of the surface they go to), each once
+ *                     more into nothing: a slow frame; p0 = 0 done, what went
+ *                     to the current colour surface counts; p0 = 2 the answer
+ *                     fetched when the GPU has it (send it every frame until
+ *                     xbox_ProbeResult gives a new one). Changes no pixel.
+ *   NV_HOST_FX_WHO    p0, p1 the title's own two numbers for what the draws
+ *                     that follow belong to (a kind and a number; 0, 0 none),
+ *                     handed back by the probe. Draws nothing.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -689,6 +745,12 @@ int nv2a_interp_mem_is_off(void);
 #define NV_HOST_FX_WATER_RINGS 15u
 #define NV_HOST_FX_OFFSCREEN 16u
 #define NV_HOST_FX_MIRROR 17u
+#define NV_HOST_FX_EYE   18u
+#define NV_HOST_FX_CHAR_LOOK 19u
+#define NV_HOST_FX_CAUSTICS 20u
+#define NV_HOST_FX_CLOCK 23u            /* 21, 22: kept for Conker's plans */
+#define NV_HOST_FX_PROBE 24u
+#define NV_HOST_FX_WHO   25u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

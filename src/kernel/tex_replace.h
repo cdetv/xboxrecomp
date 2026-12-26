@@ -71,8 +71,9 @@ void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, 
  *   list: 0 = not the source's, a folder on disk; 1 = the source's: each
  *     was called for every file below dir with its path inside dir ('/' or
  *     '\' between the parts).
- * Both run on the back end's thread. Set before the first list (the first
- * texture), NULL for none. */
+ * list runs on the back end's thread, read on any (several at once: the
+ * pictures decoded ahead). Set before the first list (the first texture),
+ * NULL for none. */
 typedef struct {
     int (*read)(const char *path, void **data, size_t *size, void *ctx);
     int (*list)(const char *dir, void (*each)(const char *rel, void *each_ctx),
@@ -80,6 +81,16 @@ typedef struct {
     void *ctx;
 } TexReplaceSource;
 void tex_replace_set_source(const TexReplaceSource *src);
+
+/* Textures the title will want soon (a level's, as it starts to load): the
+ * packs' pictures for these hashes are decoded ahead on threads of their
+ * own, first in the list first, so the first frames that draw them don't
+ * wait for them one by one. Only a hint: a hash nothing replaces, or more
+ * than is kept in memory, does no harm, and tex_replace_find gives the same
+ * pictures with or without it. A new list takes the place of what is left of
+ * the last one, and stays wanted when the packs change; n = 0 for none. Any
+ * time, any thread (the hashes are copied). */
+void tex_replace_prefetch(const uint64_t *hashes, int n);
 
 /* For the back end: 1 when hash has layers or an editor. */
 int tex_replace_layered(uint64_t hash);
@@ -97,14 +108,27 @@ int tex_replace_active(void);
 
 /* For the back end, between two frames on its own thread: when
  * tex_replace_set_packs gave a new list since the folders were listed, they
- * are listed again (every decoded picture of the old list freed) and this
- * returns 1: every texture made from the old list must go, as must every one
- * a new pack may now replace. 0 otherwise (cheap: a flag). */
+ * are listed again (a decoded picture whose file is the same stays) and this
+ * returns 1: every texture whose tex_replace_id is another one now must go.
+ * 0 otherwise (cheap: a flag). */
 int tex_replace_reload(void);
 
-/* The replacement for hash: its pixels (B8G8R8A8, w x h, decoded on first
- * use and kept), or NULL when there is none or it could not be read. */
+/* The replacement for hash: its pixels (B8G8R8A8, w x h, decoded ahead or
+ * on first use), or NULL when there is none or it could not be read. They
+ * stay until the next call; on the back end's thread. */
 const uint32_t *tex_replace_find(uint64_t hash, uint32_t *w, uint32_t *h);
+
+/* For the back end, on its own thread: 1 once after each new list of
+ * tex_replace_prefetch, so the pictures of the level before can leave the
+ * GPU. */
+int tex_replace_moved_on(void);
+
+/* Which picture tex_replace_find would give for hash now: 0 = none, a number
+ * that stays the same as long as the file does (over a new pack list too),
+ * or TEX_REPLACE_ID_LAYERED for one with layers or an editor (never taken
+ * for the same). So a new list changes only what it changes. */
+#define TEX_REPLACE_ID_LAYERED UINT64_MAX
+uint64_t tex_replace_id(uint64_t hash);
 
 /* 1 when RECOMP_TEX_HASH_DUMP is set. */
 int tex_replace_dumping(void);

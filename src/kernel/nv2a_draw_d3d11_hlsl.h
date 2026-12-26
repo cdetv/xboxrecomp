@@ -34,6 +34,8 @@
 #define NV2A_DRAW_D3D11_HLSL_H
 
 #include "hostfx_view.h"                /* HOSTFX_VIEW_HLSL: better water's */
+#include "hostfx_eye.h"                 /* HOSTFX_EYE_HLSL: the rim light's */
+#include "hostfx_caustics.h"            /* HOSTFX_CAUSTICS_HLSL: light ripples */
 
 /* What both vertex shaders need -- this one (vs) and the one compiled per
  * vertex program (vs_gpu, s_hlsl_vsh_draw) -- and the pixel shader reads:
@@ -109,6 +111,9 @@ static const char s_hlsl[] =
 "   +X -X +Y -Y +Z -Z as slices, picked as rc_stage_fetch picks them. */\n"
 "Texture2DArray c0 : register(t11); Texture2DArray c1 : register(t12);\n"
 "Texture2DArray c2 : register(t13); Texture2DArray c3 : register(t14);\n"
+"/* Per stage: the picture an animated light map showed before (tsmooth.y). */\n"
+"Texture2D lmp0 : register(t19); Texture2D lmp1 : register(t20);\n"
+"Texture2D lmp2 : register(t21); Texture2D lmp3 : register(t22);\n"
 "SamplerState s0 : register(s0); SamplerState s1 : register(s1);\n"
 "SamplerState s2 : register(s2); SamplerState s3 : register(s3);\n"
 NV2A_D3D11_HLSL_COMMON
@@ -116,10 +121,16 @@ NV2A_D3D11_HLSL_COMMON
 "   sampled at (RECOMP_RTT_DIRECT: its copy's clamped edge); 0 = none.\n"
 "   tfill: a boosted surface read by a pass drawing into itself (a blur in\n"
 "   place, RECOMP_BOOST_FILL): x samples a side per tap, yz 1 / the copy's\n"
-"   size; x 0 = a plain tap. tsmooth.x: read as a B-spline (bspline).\n"
+"   size; x 0 = a plain tap. tsmooth: the title's light maps\n"
+"   (xbox_SetLightmaps): x read as a B-spline (bspline), y the share of the\n"
+"   picture before (lm_prev; only with x), z and w its depth\n"
+"   (lm_curve: the exponent less 1, 0 = as it is; the neutral value).\n"
 "   tnear (RECOMP_BOOST_NEAREST, receiver_draw): x 1 = this pass only\n"
 "   writes its depth (into an R32F target, blend MIN); y 1 = only the\n"
-"   fragment at the depth nearz holds for this pixel is drawn. */\n"
+"   fragment at the depth nearz holds for this pixel is drawn. z, w: a\n"
+"   batch lit through the characters' light map while the depth is set: how\n"
+"   much of the first colour (the ambient) is left in full shade, and the\n"
+"   stage that map is on; z 0 = as it is. */\n"
 "/* tdot: x SET_DOT_RGBMAPPING (4 bits a stage from stage 1), y 1 = the\n"
 "   dot-product modes are drawn (RECOMP_DOT_MODES). */\n"
 "cbuffer D : register(b1) { float4 tclamp[4]; float4 tfill[4];\n"
@@ -147,7 +158,7 @@ NV2A_D3D11_HLSL_COMMON
 "   g: the coordinates' screen derivatives (ddx in xy, ddy in zw), which\n"
 "   pick the mip level; taken in ps, as a derivative inside a branch is\n"
 "   not defined for every pixel. */\n"
-"/* A texture the title wants read smoothly (xbox_SetTextureSmooth, a baked\n"
+"/* A texture the title wants read smoothly (xbox_SetLightmaps, a baked\n"
 "   light map): a cubic B-spline over the 4 x 4 texels round c, as four\n"
 "   bilinear reads that each blend their 2 x 2 in the right proportions,\n"
 "   at the level the gradients pick. Bilinear shows a stretched low-\n"
@@ -169,6 +180,15 @@ NV2A_D3D11_HLSL_COMMON
 "               + g1.x * t.SampleGrad(s, h1, gx, gy));\n"
 "}\n"
 "\n"
+"/* The picture stage st's animated light map showed before, read as its\n"
+"   present one is. */\n"
+"float4 lm_prev(SamplerState s, uint st, float2 c, float2 gx, float2 gy) {\n"
+"  if (st == 0) return bspline(lmp0, s, c, gx, gy);\n"
+"  if (st == 1) return bspline(lmp1, s, c, gx, gy);\n"
+"  if (st == 2) return bspline(lmp2, s, c, gx, gy);\n"
+"  return bspline(lmp3, s, c, gx, gy);\n"
+"}\n"
+"\n"
 "float4 texel(Texture2D t, SamplerState s, uint st, float2 c, float4 g) {\n"
 "  float4 x; float2 k = tscale[st].xy;\n"
 "  if (!((K_BOUND >> st) & 1)) return float4(1, 1, 1, 1);\n"
@@ -181,9 +201,11 @@ NV2A_D3D11_HLSL_COMMON
 "       at the middle of pixel o and tap is that square's average: no\n"
 "       band of flat steps at the blurred edge. */\n"
 "    x = t.SampleLevel(s, (PIX * tfill[st].yz + u) * 0.5, 0);\n"
-"  else if (tsmooth[st].x != 0.0)\n"
+"  else if (tsmooth[st].x != 0.0) {\n"
 "    x = bspline(t, s, u, g.xy * k, g.zw * k);\n"
-"  else\n"
+"    [branch] if (tsmooth[st].y != 0.0)\n"
+"      x = lerp(x, lm_prev(s, st, u, g.xy * k, g.zw * k), tsmooth[st].y);\n"
+"  } else\n"
 "  x = t.SampleGrad(s, u, g.xy * k, g.zw * k);\n"
 "  if (tscale[st].z != 0.0) x.a = 1.0;\n"
 "  if (tscale[st].w != 0.0) x = x.bgra;\n"
@@ -316,10 +338,28 @@ NV2A_D3D11_HLSL_COMMON
 "  }\n"
 "  return float4(0, 0, 0, 0);\n"
 "}\n"
+"/* A light map's value deeper or lighter (xbox_SetLightmapDepth): below\n"
+"   its neutral value m (shade) m x (v / m) ^ (z + 1), from m up (lamp\n"
+"   light) as it is, so the curve has no step at m. By the brightest\n"
+"   channel, the three in proportion: each on its own turned a coloured\n"
+"   shadow's hue. Next to black there is no hue to keep: grey; made\n"
+"   lighter (z < 0), the compressed map's dark texels showed as green and\n"
+"   orange blotches up to about 0.1: grey further up there. */\n"
+"float3 lm_curve(float3 v, float z, float m) {\n"
+"  float b = max(v.r, max(v.g, v.b));\n"
+"  float3 d = lerp(1.0, v / max(b, 1e-4), \n"
+"                  z < 0.0 ? saturate((b - 0.03) * 8.0) : saturate(b * 50.0));\n"
+"  return b < m ? d * m * pow(max(b / m, 1e-6), z + 1.0) : v;\n"
+"}\n"
 "float4 stage_fetch(Texture2D t, Texture3D v, Texture2DArray cu,\n"
 "                   SamplerState s, uint st, float4 c, float4 g,\n"
 "                   float4 P[4]) {\n"
-"  return sgn_conv(st, stage_fetch0(t, v, cu, s, st, c, g, P));\n"
+"  float4 x = stage_fetch0(t, v, cu, s, st, c, g, P);\n"
+"  if ((K_BOUND >> st) & 1) {\n"
+"    [branch] if (tsmooth[st].z != 0.0)\n"
+"      x.rgb = lm_curve(x.rgb, tsmooth[st].z, tsmooth[st].w);\n"
+"  }\n"
+"  return sgn_conv(st, x);\n"
 "}\n"
 "\n"
 "/* map_in / map_out (nv2a_combiner.c). Every selector here is the same\n"
@@ -512,7 +552,15 @@ NV2A_D3D11_HLSL_COMMON
 "    T[1] = stage_fetch(t1, v1, c1, s1, 1, i.t1, g1, T);\n"
 "    T[2] = stage_fetch(t2, v2, c2, s2, 2, i.t2, g2, T);\n"
 "    T[3] = stage_fetch(t3, v3, c3, s3, 3, i.t3, g3, T);\n"
-"    o = combine(i.d0, i.d1, i.fog, T);\n"
+"    /* The light-map depth on a character: its map only dims the key\n"
+"       light, so in shade the ambient goes with it. */\n"
+"    float4 v0 = i.d0;\n"
+"    [branch] if (tnear.z != 0.0) {\n"
+"      float lm = tnear.w < 1.5 ? (tnear.w < 0.5 ? T[0].g : T[1].g)\n"
+"                               : (tnear.w < 2.5 ? T[2].g : T[3].g);\n"
+"      v0.rgb = saturate(v0.rgb * lerp(tnear.z, 1.0, saturate(lm)));\n"
+"    }\n"
+"    o = combine(v0, i.d1, i.fog, T);\n"
 "  } else {\n"
 "    float4 t = sgn_conv(0, texel(t0, s0, 0, i.t0.xy, g0));\n"
 "    if (K_PATH == 1) o = t * i.d0;\n"
@@ -850,10 +898,51 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * (nv2a_vsh_gpu_bind_ps_constants). zsc.w (d3d_draw): bits 0-3 the debug
  * view (NV2A_LIT_VIEW_*), bit 4 culling is off, bit 5 the side the title's
  * culling keeps is D3D's front. With culling off the other side (the
- * inside of a sleeve through a stump) keeps the vertex colours. */
+ * inside of a sleeve through a stump) keeps the vertex colours.
+ *
+ * The rim light (xbox_SetRimLight; a host's extra, the program has none):
+ * a thin line of the key light at a character's outline when the light
+ * comes from behind him. lit_rim: how nearly edge-on the surface is
+ * (1 - |n . v|, cubed), times how far the light travels towards the camera
+ * (none from the camera's own side), times the side that faces the light
+ * (soft: past the terminator it is gone), times (1 - the blob shadows), in
+ * the key light's colour. It is added where the program puts its key light
+ * (layouts A, B: oD1, which the title also dims by its light map; C, D:
+ * oD0), cut at 1 as that is. Only for programs with all three blob groups:
+ * those are the skinned characters; props have one or none. Strength 0 (or
+ * the eye not known): the program's maths alone, to the bit.
+ *
+ * The shine (NV_HOST_FX_CHAR_LOOK; a wet character): lit_shine, the key
+ * light's highlight round the half-way direction between the light and the
+ * eye, none on the side away from the light nor in a blob shadow, in the key
+ * light's colour, added where the rim is. For every lit program: the title
+ * says which draws (what a wet character holds is wet too). */
 static const char s_hlsl_lit[] =
 "cbuffer VshC : register(b3) { float4 vc[193]; };\n"
+HOSTFX_EYE_HLSL
 NV2A_D3D11_HLSL_LIT_MATHS
+"#define LIT_CHARACTER (LIT_GROUPS == 7u)\n"
+"float lit_edge(float3 n, float3 v) {\n"
+"  float e = 1.0 - saturate(lit_abs(dot(n, v)));\n"
+"  return e * e * e;\n"
+"}\n"
+"float3 lit_rim(float3 n, float3 v, float s) {\n"
+"  float3 l = vc[K_LIT_KEY].xyz;\n"
+"  l /= sqrt(max(dot(l, l), 1e-8));\n"
+"  float back = smoothstep(0.0, 0.6, -dot(l, v));\n"
+"  float side = saturate(0.35 - dot(n, l));\n"
+"  return max(vc[K_LIT_COLOUR].xyz, 0.0)\n"
+"         * (lit_edge(n, v) * back * side * saturate(1.0 - s));\n"
+"}\n"
+"float3 lit_shine(float3 n, float3 v, float k, float s) {\n"
+"  float3 l = vc[K_LIT_KEY].xyz;\n"
+"  l /= sqrt(max(dot(l, l), 1e-8));\n"
+"  float3 h = -(l + v);\n"
+"  h /= sqrt(max(dot(h, h), 1e-8));\n"
+"  float g = pow(max(saturate(dot(n, h)), 1e-4), k);\n"
+"  return max(vc[K_LIT_COLOUR].xyz, 0.0)\n"
+"         * (g * saturate(-4.0 * dot(n, l)) * saturate(1.0 - s));\n"
+"}\n"
 "struct VL {\n"
 "  float4 p : SV_Position;\n"
 "  nointerpolation float4 cf : COLOR0;\n"
@@ -886,7 +975,28 @@ NV2A_D3D11_HLSL_LIT_MATHS
 "                                      lit_knee(lit_blobs(i.lp.xyz, ramp),\n"
 "                                               knee))\n"
 "                             * vc[K_LIT_COLOUR].xyz), 1);\n"
+"    if (view == 7u) {\n"
+"      if (eye_o.y == 0.0) return float4(1, 0, 1, 1);\n"
+"      if (!LIT_CHARACTER) return float4(0, 0, 0.35, 1);\n"
+"      return float4(lit_edge(n, eye_view(i.p.xy)).xxx, 1);\n"
+"    }\n"
 "    lit_colours(n, i.lp.xyz, i.lf, ramp, knee, v.d0, v.d1);\n"
+"    if (LIT_CHARACTER) {\n"
+"      [branch] if (eye_o.x > 0.0) {\n"
+"        float3 rim = eye_o.x * lit_rim(n, eye_view(i.p.xy),\n"
+"                       lit_knee(lit_blobs(i.lp.xyz, ramp), knee));\n"
+"        if (LIT_LAYOUT == 1u || LIT_LAYOUT == 2u)\n"
+"          v.d1.rgb = saturate(v.d1.rgb + rim);\n"
+"        else v.d0.rgb = saturate(v.d0.rgb + rim);\n"
+"      }\n"
+"    }\n"
+"    [branch] if (eye_o.z > 0.0) {\n"
+"      float3 sh = eye_o.z * lit_shine(n, eye_view(i.p.xy), eye_o.w,\n"
+"                    lit_knee(lit_blobs(i.lp.xyz, ramp), knee));\n"
+"      if (LIT_LAYOUT == 1u || LIT_LAYOUT == 2u)\n"
+"        v.d1.rgb = saturate(v.d1.rgb + sh);\n"
+"      else v.d0.rgb = saturate(v.d0.rgb + sh);\n"
+"    }\n"
 "  }\n"
 "  return ps(v);\n"
 "}\n";
@@ -949,6 +1059,14 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * which shows on deep water too) and sparkles (fd.z). Behind its own
  * #ifdef like the fluids': clear water without ripples keeps its text.
  *
+ * K_CAUS (light ripples on the bed, WATER_W_CAUS; hostfx_caustics.h, clear
+ * water only): the bed is lit by the net of light at its own place in the
+ * world, worked out from the spot that was really read (bent or not) and its
+ * distance, before clear water's lerp: so the lines lie on the ground, not on
+ * the surface, and fade where the water hides the bed. None at the bank (the
+ * first 40 world units of depth bring them in) and far away (wk.zw). Behind
+ * its own #ifdef too.
+ *
  * Every variant first asks w_below: where the eye is below the surface (a
  * free or photo camera under the water while the title still draws as if
  * above it) the title's look is kept (ps), as the copy behind the surface
@@ -992,7 +1110,24 @@ HOSTFX_VIEW_HLSL
 "#ifdef K_FLUID\n"
 "  float4 wf;  /* fluids: 1 / depth, the least share, 0, 0 */\n"
 "#endif\n"
+"#ifdef K_CAUS\n"
+"  float4 wf0; /* wf's place: never both */\n"
+"  float4 wq; float4 wv;  /* cau_light's (wq.w: the debug view) */\n"
+"#endif\n"
 "};\n"
+"#ifdef K_CAUS\n"
+HOSTFX_EYE_HLSL
+HOSTFX_CAUSTICS_HLSL
+"/* What the bed read at px (host px), zb in front of the camera, is lit by\n"
+"   more (above 0) or less, under the surface at sp, zs; ff the far fade. */\n"
+"float w_caus(float2 px, float zb, float2 sp, float zs, float ff) {\n"
+"  if (eye_o.y == 0.0) return 0.0;\n"
+"  float3 b = eye_world(px, zb);\n"
+"  float d = eye_world(sp, zs).y - b.y;\n"
+"  return cau_light(b, d, cau_foot(b, zb), wq, wv) * wq.z\n"
+"         * smoothstep(0.0, 40.0, d) * (1.0 - ff);\n"
+"}\n"
+"#endif\n"
 "#define W_CS (K_WATER & 3u)\n"
 "float4 w_texel(uint st, float2 c, float4 g) {\n"
 "  if (st == 1) return texel(t1, s1, 1, c, g);\n"
@@ -1243,6 +1378,11 @@ HOSTFX_VIEW_HLSL
 "  if (wt.w == 3.0)\n"
 "    return float4(saturate(0.5 + 0.5 * rip / max(fd.x + fd.y, 0.01)),\n"
 "                  saturate(length(fv) * 20.0), o.a);\n"
+"#ifdef K_CAUS\n"
+"  float ca = w_caus(leak ? i.p.xy : wr.xy + ub * wr.zw, zb, i.p.xy, zs, ff);\n"
+"  if (wq.w != 0.0) return float4((float3)saturate(0.3 + ca), o.a);\n"
+"  bed.rgb *= max(1.0 + ca, 0.0);\n"
+"#endif\n"
 "  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
 "  /* The surface itself: a little lighter on the slopes that face a light\n"
 "     high up to one side, darker on the others (deep water too, where the\n"
@@ -1302,6 +1442,12 @@ HOSTFX_VIEW_HLSL
 "  if (tnear.x != 0.0) return o;\n"
 "  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
 "  if (wt.w == 2.0) return float4(leak ? 1.0 : 0.0, f, 0.0, o.a);\n"
+"#ifdef K_CAUS\n"
+"  float ca = w_caus(leak ? i.p.xy : wr.xy + ub * wr.zw, zb, i.p.xy, zs,\n"
+"                    saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)));\n"
+"  if (wq.w != 0.0) return float4((float3)saturate(0.3 + ca), o.a);\n"
+"  bed.rgb *= max(1.0 + ca, 0.0);\n"
+"#endif\n"
 "  o.rgb = lerp(bed.rgb, o.rgb, f);\n"
 "#ifdef K_RING\n"
 "  o.rgb = saturate(w_ringshade(o.rgb, rg, wp,\n"

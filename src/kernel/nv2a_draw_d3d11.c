@@ -49,9 +49,11 @@
 #include "mirror_d3d11.h"
 #include "ao_d3d11.h"
 #include "mblur_d3d11.h"
+#include "caustics_d3d11.h"
 #include "vsync_d3d11.h"
 #include "hdr_d3d11.h"
 #include "tex_replace.h"
+#include "pixel_probe.h"
 #include "water_flow.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -273,6 +275,36 @@ int xbox_RenderScaleSize(unsigned *w, unsigned *h)
     draw_size(bw, bh, render_scale_pct(), &dw, &dh);
     *w = dw;
     *h = dh;
+    return (int)(100.0 * dw / bw + 0.5);
+}
+
+/* The size the frame would be drawn at with a render scale of percent, which
+ * may be above what xbox_SetRenderScale takes (it is cut to that). *limit says
+ * what held it below percent: 0 nothing, 1 the largest texture Direct3D 11
+ * makes, 2 the video memory, 3 the render scale's own end. The percent it is.
+ * Changes nothing. */
+int xbox_RenderScaleSizeAt(int percent, unsigned *w, unsigned *h, int *limit)
+{
+    unsigned bw = 0, bh = 0;
+    uint32_t dw, dh;
+    double want = percent / 100.0, tex, mem;
+
+    if (!xbox_RenderRes(&bw, &bh) || !bw || !bh) {
+        bw = SC_W;
+        bh = SC_H;
+    }
+    draw_size(bw, bh, percent < RS_MIN ? RS_MIN : percent > RS_MAX ? RS_MAX
+                                                                   : percent,
+              &dw, &dh);
+    *w = dw;
+    *h = dh;
+    if (limit) {
+        tex = 10240.0 / bw < 7680.0 / bh ? 10240.0 / bw : 7680.0 / bh;
+        mem = sqrt(s_rs_max_px / ((double)bw * bh));
+        *limit = (double)dw / bw > want * 0.995 ? 0
+               : RS_MAX / 100.0 <= tex && RS_MAX / 100.0 <= mem ? 3
+               : mem < tex ? 2 : 1;
+    }
     return (int)(100.0 * dw / bw + 0.5);
 }
 
@@ -535,6 +567,8 @@ static struct {
     uint32_t boosted;                   /* surfaces made boosted */
     uint32_t rtt_filled;                /* RTT_FILL stage binds */
     uint32_t tex_smooth;                /* stages read smoothly */
+    uint32_t lm_deep;                   /* light maps read with a depth */
+    uint32_t lm_mixed;                  /*   mixed with the picture before */
     uint32_t movie_43;                  /* movie batches drawn in 4:3 */
     uint32_t movie_fill;                /* movie batches zoomed to the window's width */
     uint32_t movie_part;                /* movie batches in part of the frame,
@@ -543,6 +577,11 @@ static struct {
     uint32_t movie_paired;              /*   of them with chroma rows in pairs */
     uint32_t layout_draws;              /* NV_HOST_FX_LAYOUT squeezes */
     uint32_t near_draws;                /* receiver_draw's two-pass draws */
+    uint32_t shine_draws;               /* lit draws with a wet shine */
+    uint32_t caus_draws;                /* water batches with light ripples */
+    uint32_t caus_passes, caus_skipped; /* NV_HOST_FX_CAUSTICS */
+    uint32_t eyes, rim_draws;           /* NV_HOST_FX_EYE; lit draws that
+                                         * could take a rim light */
     uint32_t lit_draws, lit_waits;      /* per-pixel lit; lit programs drawn
                                          * per vertex (a shader not ready) */
     uint32_t rtt_binds, rtt_unhandled, rtt_made;
@@ -1866,6 +1905,7 @@ static void d3d_clear(uint32_t param)
 #include "nv2a_vsh_gpu.h"
 #include "shader_pack.h"
 #include "nv2a_vsh_hlsl.h"
+#include "nv2a_vsh_lit.h"
 
 #define NV_CLIP_W 1e-3f                 /* as in nv2a_draw_sw.c */
 enum { BV_OK = 1, BV_CLIP = 2 };        /* s_bv_ok; 0: not usable */
@@ -1889,8 +1929,9 @@ static ID3D11Buffer       *s_cb1;
 static struct {
     float tclamp[4][4];
     float tfill[4][4];                  /* RECOMP_BOOST_FILL, see rtt_fill */
-    float tsmooth[4][4];                /* x: xbox_SetTextureSmooth's */
-    float tnear[4];                     /* receiver_draw's passes */
+    float tsmooth[4][4];                /* the title's light maps: stage_lightmap */
+    float tnear[4];                     /* x y receiver_draw's passes,
+                                         * z w stage_lightmap's ambient */
     uint32_t tdot[4];                   /* x: SET_DOT_RGBMAPPING, y: dot-product
                                          * modes drawn (pb_dot_modes_on) */
 } s_cbd;
@@ -2234,6 +2275,7 @@ typedef struct {
 #define WATER_W_DOT   0x40u             /* its copy read through DOT_ST */
 #define WATER_W_FLOW  0x80u             /* clear water's ripples (K_FLOW) */
 #define WATER_W_RING  0x100u            /* the rings' wave sheet (K_RING) */
+#define WATER_W_CAUS  0x200u            /* light ripples on the bed (K_CAUS) */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
@@ -2361,7 +2403,8 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
  * coloured fluid's word (WATER_W_FLUID) adds K_FLUID, one that reads the
  * copy through DOT_ST (WATER_W_DOT) K_WDOT, clear water with ripples
  * (WATER_W_FLOW) K_FLOW, any of them with the rings' wave sheet
- * (WATER_W_RING) K_RING: their code sits behind those, so clear water's
+ * (WATER_W_RING) K_RING, clear water with light ripples on its bed
+ * (WATER_W_CAUS) K_CAUS: their code sits behind those, so clear water's
  * text, as the preprocessor leaves it, and its shaders' names stay as they
  * were. */
 static char *ps_spec_source_water(const PsKey *k, uint32_t water)
@@ -2378,11 +2421,12 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
         free(base);
         return NULL;
     }
-    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s", water,
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s%s", water,
                   (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
                   (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "",
                   (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "",
-                  (water & WATER_W_RING) ? "#define K_RING 1\n" : "");
+                  (water & WATER_W_RING) ? "#define K_RING 1\n" : "",
+                  (water & WATER_W_CAUS) ? "#define K_CAUS 1\n" : "");
     memcpy(src + at, base, bn);
     memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
     free(base);
@@ -3645,6 +3689,8 @@ typedef struct {
     uint32_t replaced;                  /* a replacement PNG (tex_replace.h): its levels */
     uint32_t rep_shift;                 /* how much bigger the PNG is, log2, 1/16 levels */
     uint32_t list;                      /* s_tex_list when it was made: the pack list it was looked up in */
+    uint32_t rep_seen;                  /* TEX_REP_*: whether it was looked up there */
+    uint64_t rep_name, rep_id;          /* its name in the packs, the picture found (tex_replace_id) */
     uint32_t sgn;                       /* channels uploaded signed (tex_signed_mask) */
     uint64_t hash;
     uint32_t used;                      /* s_tex_tick at the last bind */
@@ -3661,6 +3707,17 @@ static uint16_t   s_tex_head[TEX_BUCKETS];  /* entry index + 1, 0 = none */
 static uint16_t   s_tex_next[GPU_TEXTURES]; /* same, next in the bucket */
 static uint32_t   s_tex_tick;
 static uint32_t   s_tex_list;           /* one more for every new pack list (tex_replace_reload) */
+enum { TEX_REP_UNKNOWN, TEX_REP_NEVER, TEX_REP_LOOKED };        /* no packs then; a kind packs can't change; rep_id */
+
+/* t's row length as the cache knows it: 0 for a swizzled or compressed
+ * texture. Its rows have no pitch, the title leaves the last linear
+ * texture's in the register, so the same texture came with 2560 in one draw
+ * and 256 in the next and was made (and kept) twice: a third of all in a new
+ * level of Conker's. */
+static uint32_t tex_key_pitch(const Texture *t)
+{
+    return tex_size_from_format(t->color) ? 0 : t->pitch;
+}
 
 static uint32_t tex_bucket(uint32_t addr)
 {
@@ -3710,21 +3767,80 @@ static void tex_link(GpuTexture *e)
     s_tex_head[tex_bucket(e->addr)] = (uint16_t)(i + 1);
 }
 
-/* Every texture dropped, between two frames: the replacement textures
- * changed (tex_replace_reload), so each one is made again from the guest's
- * bytes at its next bind and looked up in the new list. A short hitch, only
- * on a switch: as a level load, everything in view goes up again. A texture
- * still bound to the context keeps its own reference until it is unbound. */
-static void tex_drop_all(void)
+/* A new pack list was taken up (tex_replace_reload): the textures whose
+ * picture it doesn't change move on to it. The others are made again from
+ * the guest's bytes at their next bind and looked up in the new list. */
+static void tex_relisted(void)
 {
+    int i;
+    s_tex_list++;
+    s_tex_drop_due = 1;
+    for (i = 0; i < GPU_TEXTURES; i++) {
+        GpuTexture *e = &s_tex[i];
+        if (e->tex && e->list == s_tex_list - 1
+            && (e->rep_seen == TEX_REP_NEVER
+                || (e->rep_seen == TEX_REP_LOOKED && e->rep_id != TEX_REPLACE_ID_LAYERED
+                    && tex_replace_id(e->rep_name) == e->rep_id)))
+            e->list = s_tex_list;
+    }
+}
+
+/* A new level (tex_replace_moved_on): the replacements of the one before
+ * leave the GPU, or a pack of big pictures fills the whole cache with levels
+ * left long ago (9 GB with every texture four times as big). Not at once: the last frames
+ * of the old level may still be drawn. What was not bound between a mark
+ * 100 ms on and a present 150 ms later goes. Between two frames. */
+static void tex_level_change(void)
+{
+    static ULONGLONG at;
+    static uint32_t mark;
+    static int step;
+    const ULONGLONG ms = GetTickCount64() - at;
     int i, n = 0;
+
+    if (tex_replace_moved_on()) {
+        step = 1;
+        at = GetTickCount64();
+        return;
+    }
+    if (!step)
+        return;
+    if (step == 1) {
+        if (ms >= 100) {
+            mark = s_tex_tick;
+            step = 2;
+        }
+        return;
+    }
+    if (ms < 250)
+        return;
+    step = 0;
+    for (i = 0; i < GPU_TEXTURES; i++)
+        if (s_tex[i].tex && s_tex[i].replaced && s_tex[i].used <= mark) {
+            tex_drop(&s_tex[i]);
+            n++;
+        }
+    if (n)
+        fprintf(stderr, "[GPU] d3d11: a new level: %d replacement texture(s) of the last one"
+                " let go%c", n, 10);
+}
+
+/* The textures of an older list dropped, between two frames. One still bound
+ * to the context keeps its own reference until it is unbound. */
+static void tex_drop_old(void)
+{
+    int i, n = 0, kept = 0;
     for (i = 0; i < GPU_TEXTURES; i++)
         if (s_tex[i].tex) {
+            if (s_tex[i].list == s_tex_list) {
+                kept++;
+                continue;
+            }
             tex_drop(&s_tex[i]);
             n++;
         }
     fprintf(stderr, "[GPU] d3d11: the replacement textures changed: %d texture(s)"
-            " dropped, made again at their next draw%c", n, 10);
+            " dropped, made again at their next draw; %d the same%c", n, kept, 10);
 }
 static uint32_t  *s_texels;             /* decode scratch */
 static size_t     s_texels_cap;
@@ -5272,6 +5388,228 @@ static int tex_replace_mips(void)
     return on;
 }
 
+/* A replacement's smaller levels are averages of the picture (GenerateMips),
+ * which loses two things the title's own texture does with distance:
+ *
+ * MIPS_FADE: a detail overlay (sand, mud, paint) whose own levels get more
+ * see-through step by step, so it is gone far away. Averaged it never fades
+ * and tiles over the ground. Known by the title's levels alone: each one's
+ * alpha is the averaged level 0's times one factor over the whole picture
+ * (its mean and its most opaque tenth fall by the same share), never rising,
+ * down to 0.6 or less. Of the 853 textures with alpha and levels in Conker
+ * 21 do, and none comes near the line by chance. Ours then get the factor of
+ * the title's level of the same size.
+ *
+ * MIPS_CUT: a cut-out (alpha test, depth written) with one level: thin parts
+ * of the picture (barbed wire) sink under the test in the averages. Each
+ * level's alpha is raised until as much of it passes as of the full picture
+ * (coverage), measured between the texels too: a line raised only just above
+ * the test breaks up in the bilinear filter. Blended pictures (text, buttons, the HUD) never write depth,
+ * so they stay averages. RECOMP_TEX_DISTANCE=0 = averages for all. */
+enum { MIPS_PLAIN, MIPS_FADE, MIPS_CUT };
+#define FADE_LEVELS 13
+
+static uint32_t guest_alpha(const Texture *t, uint32_t x, uint32_t y)
+{
+    uint32_t c;
+    return pb_tex_texel(t, x, y, &c) ? c >> 24 : 255u;
+}
+
+/* Mean of a, and of its most opaque tenth. */
+static void alpha_means(const float *a, uint32_t n, float *mean, float *top)
+{
+    uint32_t hist[256] = { 0 }, i, k = n / 10 ? n / 10 : 1, left = k;
+    double sum = 0.0, high = 0.0;
+    for (i = 0; i < n; i++) {
+        sum += a[i];
+        hist[(uint32_t)(a[i] + 0.5f) & 255u]++;
+    }
+    for (i = 256; i-- && left;) {
+        uint32_t c = hist[i] < left ? hist[i] : left;
+        high += (double)c * i;
+        left -= c;
+    }
+    *mean = (float)(sum / n);
+    *top = (float)(high / k);
+}
+
+/* t's levels fade out: f[k] = level k's share of level 0's alpha. */
+static int guest_fades(const Texture *t, uint32_t lv, float *f)
+{
+    Texture m;
+    uint32_t k, last = 0, x, y, w = t->width, h = t->height;
+    float *a, m0 = 0.0f, ms = 0.0f, mean, top, gm, gt;
+
+    for (k = 1; k < lv && k < FADE_LEVELS && (w >> k) >= 4 && (h >> k) >= 4; k++)
+        last = k;
+    if (!last || !pb_tex_level(t, last, &m))
+        return 0;
+    /* Most textures leave here: the smallest level against a few texels. */
+    for (y = 0; y < m.height; y++)
+        for (x = 0; x < m.width; x++)
+            ms += (float)guest_alpha(&m, x, y);
+    ms /= (float)(m.width * m.height);
+    if (ms >= 254.5f)
+        return 0;
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 32; x++)
+            m0 += (float)guest_alpha(t, (x * 2 + 1) * w / 64, (y * 2 + 1) * h / 64);
+    m0 /= 1024.0f;
+    if (m0 < 8.0f || ms > m0 * 0.7f)
+        return 0;
+    if (!(a = (float *)malloc((size_t)w * h * 2 * sizeof *a)))
+        return 0;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            a[(size_t)y * w + x] = (float)guest_alpha(t, x, y);
+    f[0] = 1.0f;
+    for (k = 1; k <= last; k++) {
+        float *own = a + (size_t)t->width * t->height;
+        uint32_t nw = w / 2, nh = h / 2;
+        for (y = 0; y < nh; y++)            /* level 0 averaged down, in place */
+            for (x = 0; x < nw; x++) {
+                const float *r = a + (size_t)y * 2 * w + x * 2;
+                a[(size_t)y * nw + x] = (r[0] + r[1] + r[w] + r[w + 1]) * 0.25f;
+            }
+        w = nw;
+        h = nh;
+        if (!pb_tex_level(t, k, &m) || m.width != w || m.height != h)
+            break;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                own[(size_t)y * w + x] = (float)guest_alpha(&m, x, y);
+        alpha_means(a, w * h, &mean, &top);
+        alpha_means(own, w * h, &gm, &gt);
+        if (mean < 2.0f || top < 2.0f)
+            break;
+        f[k] = gm / mean;
+        if (fabsf(f[k] - gt / top) > 0.05f || f[k] > f[k - 1] + 0.02f)
+            break;
+    }
+    free(a);
+    if (k <= last || f[last] > 0.6f)
+        return 0;
+    for (k = last + 1; k < FADE_LEVELS; k++)
+        f[k] = f[last];
+    return 1;
+}
+
+static int rep_mips_kind(const Texture *t, uint32_t lv, uint32_t shift, float *f)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TEX_DISTANCE");
+        on = !(v && v[0] == '0');
+    }
+    if (!on)
+        return MIPS_PLAIN;
+    if (lv > 1)
+        return guest_fades(t, lv, f) ? MIPS_FADE : MIPS_PLAIN;
+    return shift && g_pb.alpha_test && (g_pb.alpha_func == 0x204 || g_pb.alpha_func == 0x206)
+           && (g_pb.alpha_ref & 0xFFu) >= 32 && g_pb.depth_test && g_pb.depth_mask
+           ? MIPS_CUT : MIPS_PLAIN;
+}
+
+/* The share of a (w x h) that a bilinear sampler sees pass, alpha times
+ * (pass + 1) / den: four points between each four texels, wrapped. At most
+ * some 60,000 texels are looked at, whole rows evenly over the picture. */
+static double cut_cover(const uint32_t *a, uint32_t w, uint32_t h, uint32_t pass, uint32_t den)
+{
+    const uint32_t step = (w * h) / 60000u + 1, lim = pass * 16u;
+    uint32_t up[256], x, y, i, rows = 0;
+    size_t n = 0;
+
+    for (i = 0; i < 256; i++) {
+        up[i] = i * (pass + 1) / den;
+        if (up[i] > 255u)
+            up[i] = 255u;
+    }
+    for (y = 0; y < h; y += step, rows++) {
+        const uint32_t *r = a + (size_t)y * w, *s = a + (size_t)((y + 1) % h) * w;
+        uint32_t p = up[r[0] >> 24], q = up[s[0] >> 24];
+        for (x = 0; x < w; x++) {
+            const uint32_t x1 = x + 1 < w ? x + 1 : 0, p1 = up[r[x1] >> 24], q1 = up[s[x1] >> 24];
+            if (p | q | p1 | q1)
+                n += (9 * p + 3 * p1 + 3 * q + q1 > lim) + (3 * p + 9 * p1 + q + 3 * q1 > lim)
+                     + (3 * p + p1 + 9 * q + 3 * q1 > lim) + (p + 3 * p1 + 3 * q + 9 * q1 > lim);
+            p = p1;
+            q = q1;
+        }
+    }
+    return (double)n / (4.0 * w * rows);
+}
+
+/* Levels 1.. of px (w x h) made here and put into tex. */
+static void rep_mips(ID3D11Resource *tex, const uint32_t *px, uint32_t w, uint32_t h,
+                     uint32_t levels, uint32_t shift, int kind, const float *f)
+{
+    const uint32_t pass = (g_pb.alpha_ref & 0xFFu) - (g_pb.alpha_func == 0x206); /* alpha above it is drawn */
+    const size_t most = (size_t)(w > 1 ? w / 2 : 1) * (h > 1 ? h / 2 : 1);      /* level 1's texels */
+    uint32_t *a = (uint32_t *)malloc(most * 2 * sizeof *a), *out, l, x, y, c;
+    const uint32_t *src = px;
+    double want = 0.0;
+
+    if (!a)
+        return;
+    out = a + most;
+    if (kind == MIPS_CUT)
+        want = cut_cover(px, w, h, pass, pass + 1);
+    for (l = 1; l < levels; l++) {
+        uint32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+        uint32_t dx = w > 1, dy = h > 1 ? w : 0, num = 256, den = 256;
+        size_t n = (size_t)nw * nh, i;
+        for (y = 0; y < nh; y++)
+            for (x = 0; x < nw; x++) {
+                const uint32_t *r = src + (size_t)y * (h > 1 ? 2 : 1) * w + x * (w > 1 ? 2 : 1);
+                uint32_t p[4], k, v, sa = 0;
+                p[0] = r[0]; p[1] = r[dx]; p[2] = r[dy]; p[3] = r[dy + dx];
+                for (k = 0; k < 4; k++)
+                    sa += p[k] >> 24;
+                v = (sa + 2) / 4 << 24;
+                for (c = 0; c < 24; c += 8) {
+                    uint32_t sc = 0;
+                    /* A cut-out's colour from its visible texels: raised,
+                     * its rim would show what lies under the clear ones. */
+                    for (k = 0; k < 4; k++)
+                        sc += ((p[k] >> c) & 255u) * (kind == MIPS_CUT ? (p[k] >> 24) * 4 + 1 : 1);
+                    k = kind == MIPS_CUT ? sa * 4 + 4 : 4;
+                    v |= (sc + k / 2) / k << c;
+                }
+                a[(size_t)y * nw + x] = v;
+            }
+        if (kind == MIPS_CUT) {
+            uint32_t lo = 1, hi = pass + 1;     /* the least raise that keeps it */
+            while (lo < hi) {
+                uint32_t mid = (lo + hi + 1) / 2;
+                if (cut_cover(a, nw, nh, pass, mid) >= want)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+            num = pass + 1;
+            den = lo;
+        } else {
+            double g = (double)l - (double)shift / 16.0, fr;
+            uint32_t k = g > 0.0 ? (uint32_t)g : 0;
+            fr = g > 0.0 ? g - k : 0.0;
+            if (k > FADE_LEVELS - 2) {
+                k = FADE_LEVELS - 2;
+                fr = 1.0;
+            }
+            num = (uint32_t)((f[k] + (f[k + 1] - f[k]) * fr) * 256.0 + 0.5);
+        }
+        for (i = 0; i < n; i++) {
+            uint32_t v = ((a[i] >> 24) * num + (kind == MIPS_CUT ? 0 : den / 2)) / den;
+            out[i] = (a[i] & 0xFFFFFFu) | (v > 255u ? 255u : v) << 24;
+        }
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, tex, l, NULL, out, nw * 4, nw * nh * 4);
+        src = a;                        /* the averages, not what was drawn from them */
+        w = nw;
+        h = nh;
+    }
+    free(a);
+}
+
 static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
                                               GpuTexture *e, uint64_t hash,
                                               uint32_t palette, uint32_t lv,
@@ -5280,6 +5618,8 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
 {
     D3D11_TEXTURE2D_DESC d;
     uint32_t levels = 1, shift = 0;
+    float fade[FADE_LEVELS];
+    int kind;
     double ratio = (double)w / t->width > (double)h / t->height
                    ? (double)w / t->width : (double)h / t->height;
 
@@ -5314,13 +5654,20 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
     }
     ID3D11DeviceContext_UpdateSubresource(s_ctx, e->tex, 0, NULL, px, w * 4,
                                           w * h * 4);
-    if (levels > 1)
+    kind = levels > 1 ? rep_mips_kind(t, lv, shift, fade) : MIPS_PLAIN;
+    if (kind != MIPS_PLAIN) {
+        rep_mips(e->tex, px, w, h, levels, shift, kind, fade);
+        fprintf(stderr, "[TEXREP] a %s at 0x%08X (%ux%u for %ux%u): its smaller sizes %s%c",
+                kind == MIPS_FADE ? "texture that fades out" : "cut-out", t->offset, w, h, t->width, t->height,
+                kind == MIPS_FADE ? "fade as the title's own" : "keep its thin parts", 10);
+    } else if (levels > 1) {
         ID3D11DeviceContext_GenerateMips(s_ctx, e->srv);
+    }
     e->addr = t->offset;
     e->fmt = t->color;
     e->w = t->width;
     e->h = t->height;
-    e->pitch = t->pitch;
+    e->pitch = tex_key_pitch(t);
     e->palette = palette;
     e->d = 1;
     e->lv = lv;
@@ -5694,6 +6041,8 @@ static ID3D11ShaderResourceView *texture_stage(int st, uint32_t *flags,
     size_t slice = (size_t)t->width * t->height;
 
     uint32_t lv = 1, total, sgn;
+    uint32_t rep_seen = TEX_REP_UNKNOWN;
+    uint64_t rep_name = 0, rep_id = 0;
     DXGI_FORMAT bc;
 
     *flags = 0;
@@ -5761,14 +6110,12 @@ guest:
      * cache is asked: the picture may have been drawn already with the old list (a menu's button), so an entry
      * made from an older list is made again below. The rest are dropped at the present, as ever. A flag's test
      * when there is no new list. */
-    if (tex_replace_reload()) {
-        s_tex_drop_due = 1;
-        s_tex_list++;
-    }
+    if (tex_replace_reload())
+        tex_relisted();
     for (i = s_tex_head[tex_bucket(t->offset)]; i; i = s_tex_next[i - 1]) {
         GpuTexture *c = &s_tex[i - 1];
         if (c->addr == t->offset && c->fmt == t->color
-            && c->w == t->width && c->h == t->height && c->pitch == t->pitch
+            && c->w == t->width && c->h == t->height && c->pitch == tex_key_pitch(t)
             && c->palette == palette && c->d == d3 && c->cube == cube
             && c->lv == lv && c->sgn == sgn) {
             e = c;
@@ -5885,7 +6232,9 @@ guest:
     }
 
     /* New or changed: a replacement PNG for these bytes goes up instead. */
-    if (d3 == 1 && !cube && !sgn && tex_replace_active()) {
+    if (d3 != 1 || cube || sgn) {
+        rep_seen = TEX_REP_NEVER;
+    } else if (tex_replace_active()) {
         uint32_t rw, rh;
         const uint32_t *px;
         uint64_t name = hash_bytes(mem + t->offset, bytes,
@@ -5894,11 +6243,22 @@ guest:
             name = hash_bytes(mem + palette, 256 * 4, name);
         if (tex_replace_dumping() && tex_replace_dump_new(name))
             dump_guest_tex(t, name);
+        rep_seen = TEX_REP_LOOKED;
+        rep_name = name;
+        rep_id = tex_replace_id(name);
         px = tex_replace_find(name, &rw, &rh);
         if (tex_replace_layered(name))
             px = layered_px(t, name, px, &rw, &rh);
-        if (px)
-            return replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
+        if (px) {
+            ID3D11ShaderResourceView *v = replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
+            GpuTexture *m = v ? &s_tex[s_tex_head[tex_bucket(t->offset)] - 1] : NULL;
+            if (m) {                    /* the one just linked: the bucket's first */
+                m->rep_seen = rep_seen;
+                m->rep_name = rep_name;
+                m->rep_id = rep_id;
+            }
+            return v;
+        }
     }
     if (e && e->replaced) {
         tex_drop(e);                    /* its texture is the PNG's size */
@@ -6016,7 +6376,7 @@ make:
         e->fmt = t->color;
         e->w = t->width;
         e->h = t->height;
-        e->pitch = t->pitch;
+        e->pitch = tex_key_pitch(t);
         e->palette = palette;
         e->d = d3;
         e->cube = cube;
@@ -6068,6 +6428,9 @@ make:
         }
     }
     e->hash = hash;
+    e->rep_seen = rep_seen;
+    e->rep_name = rep_name;
+    e->rep_id = rep_id;
     e->hashed_flip = g_pb.flips;
     e->sample_ok = 0;                   /* new bytes: full hashes until calm */
     e->calm_at = tex_now();
@@ -6158,28 +6521,51 @@ typedef struct {
 static SampEntry s_samp[SAMP_CACHE];
 static int s_nsamp;
 
-/* Textures a title wants read smoothly (xbox_SetTextureSmooth): fn(addr,
- * format, w, h) is asked for each 2D texture a combiner stage reads with
- * bilinear magnification (addr: the stage's offset as programmed, format
- * the NV097 colour code, w x h level 0) and answers nonzero for one to read
- * as a cubic B-spline over the 4 x 4 texels round the point (four bilinear
- * reads, shader bspline) instead of one bilinear read. Meant for baked
- * light maps: a low-resolution picture of the light stretched over a whole
- * level, where bilinear shows the texel grid as steps along every shadow
- * edge (Conker's fence shadows, to-do 106). The B-spline is a little
- * softer than bilinear and has no steps or overshoot. Runs on the executor
- * thread, per draw and stage; NULL (default): none. RECOMP_TEX_SMOOTH=2:
+/* A title's baked light maps (xbox_SetLightmaps): low-resolution pictures
+ * of the light stretched over a whole level. fn(addr, format, w, h, clock,
+ * prev, share) is asked for each 2D or volume texture a combiner stage
+ * reads from guest memory (addr: the stage's offset as programmed, format
+ * the NV097 colour code, w x h level 0) and answers bits (LIGHTMAP_*):
+ *   1  it is a light map: xbox_SetLightmapDepth applies to it;
+ *   2  read it smoothly, where the title reads it with bilinear
+ *      magnification: as a cubic B-spline over the 4 x 4 texels round the
+ *      point (four bilinear reads, shader bspline) instead of one bilinear
+ *      read, which shows the texel grid as steps along every shadow edge
+ *      (Conker's fence shadows, to-do 106). A little softer than bilinear,
+ *      no steps or overshoot;
+ *   4  it is the characters' light map: white where the key light reaches a
+ *      character, so its neutral value is 1, and the ambient goes with it.
+ * clock: the title's clock (-1: not known); *prev, *share: another picture
+ * of the same light map to mix in and its share (0..1), left alone for
+ * none. Runs on the executor thread, per draw and stage; NULL (default):
+ * no light maps, every stage as the title reads it. RECOMP_TEX_SMOOTH=2:
  * on even frames only, for the held-picture check (as RECOMP_DRAW_MERGE=2:
  * photo mode's held picture, RECOMP_FB_DUMP, neighbours differ only by
  * this). */
-typedef int (*xbox_TextureSmoothFn)(uint32_t addr, uint32_t format,
-                                    uint32_t w, uint32_t h);
-static volatile xbox_TextureSmoothFn s_smooth_fn;
+enum { LIGHTMAP_IS = 1, LIGHTMAP_SMOOTH = 2, LIGHTMAP_CHARACTERS = 4 };
+typedef int (*xbox_LightmapFn)(uint32_t addr, uint32_t format, uint32_t w,
+                               uint32_t h, float clock, uint32_t *prev,
+                               float *share);
+static volatile xbox_LightmapFn s_lightmap_fn;
 static int s_smooth_alt = -1;
+static float s_title_clock = -1.0f;     /* seconds; -1 = not known
+                                         * (NV_HOST_FX_CLOCK) */
 
-void xbox_SetTextureSmooth(xbox_TextureSmoothFn fn)
+void xbox_SetLightmaps(xbox_LightmapFn fn)
 {
-    s_smooth_fn = fn;
+    s_lightmap_fn = fn;
+}
+
+/* How deep the light maps' shade is drawn: an exponent on the part below
+ * the neutral value (shader lm_curve). 1 (default) = as it is, nothing is
+ * worked out; 2 = a half shade becomes a quarter, 0.5 the other way. */
+static volatile float s_lightmap_depth = 1.0f;
+
+void xbox_SetLightmapDepth(float depth)
+{
+    if (!(depth >= 0.25f && depth <= 4.0f))
+        depth = 1.0f;
+    s_lightmap_depth = depth;
 }
 
 /* Movies in 4:3 (xbox_SetMovieStretch). A full-motion video frame is a
@@ -6294,8 +6680,10 @@ static int s_wmask_tried;
 /* Presents without a water batch after which a copy mark is held until a
  * water batch needs it (d3d_host_water_copy). */
 #define WATER_IDLE 120u
-/* cbuffer W's floats (s_hlsl_water): wr wc wk wt wu, then wf (fluids). */
-#define WATER_CB_FLOATS 24u
+/* cbuffer W's floats (s_hlsl_water): wr wc wk wt wu, then wf (fluids), wq
+ * and wv (light ripples). */
+#define WATER_CB_FLOATS 32u
+#define WATER_CB_CAUS   24u
 /* The view from under water (wu.w): the eye counts as below the surface
  * only when more than this many world units below it (and the pixel's spot
  * as many above the eye), so the eye at the surface's height keeps one look. */
@@ -6509,6 +6897,14 @@ static void water_take(int si, int zi, const uint32_t clip[4], int late)
     wk[20] = fd > 0.0f ? 1.0f / fd : 0.0f;
     wk[21] = fl > 0.0f ? (fl < 1.0f ? fl : 1.0f) : 0.0f;
     wk[22] = wk[23] = 0.0f;
+    /* Light ripples on the bed (p19-p22; water_caus). */
+    memset(wk + WATER_CB_CAUS, 0, CAUSTICS_FLOATS * sizeof wk[0]);
+    if (host_float(s_water.p[19]) > 0.0f && caustics_setup(s_dev)) {
+        caustics_values(host_float(s_water.p[6]), host_float(s_water.p[19]),
+                        host_float(s_water.p[20]), host_float(s_water.p[21]),
+                        wk + WATER_CB_CAUS);
+        wk[WATER_CB_CAUS + 3u] = (s_water.p[22] & 1u) ? 1.0f : 0.0f;
+    }
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_water.cb, 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &map))) {
         s_stat.water_skipped++;
@@ -7440,21 +7836,260 @@ static ID3D11PixelShader *water_mask_ps(uint32_t kind)
     return kind < 4 ? s_wmask_ps[kind] : NULL;
 }
 
-static int texture_smooth(int st)
+/* Another picture of stage st's animated light map, at guest address addr:
+ * the same size and format, so only the offset differs. From the texture
+ * cache (the title showed it a moment ago), as the present one; the stage's
+ * own notes stay the present one's. NULL when it can't be read alike (a
+ * texture pack that replaces only one of the two). */
+static ID3D11ShaderResourceView *lightmap_prev(int st, uint32_t addr)
+{
+    Texture *t = &g_pb.texs[st];
+    const uint32_t offset = t->offset, levels = s_tex_levels[st],
+                   shift = s_tex_shift[st], sgn = s_tex_sgn[st];
+    const char src = s_tex_src[st];
+    const int slot = s_tex_slot[st];
+    ID3D11ShaderResourceView *srv;
+    uint32_t flags = 0;
+
+    t->offset = addr;
+    srv = texture_stage(st, &flags, 0);
+    t->offset = offset;
+    if (flags || s_tex_src[st] != 'G' || s_tex_levels[st] != levels
+        || s_tex_shift[st] != shift || s_tex_sgn[st] != sgn)
+        srv = NULL;
+    s_tex_levels[st] = levels;
+    s_tex_shift[st] = shift;
+    s_tex_sgn[st] = sgn;
+    s_tex_src[st] = src;
+    s_tex_slot[st] = slot;
+    return srv;
+}
+
+/* Stage st's texture asked about (xbox_SetLightmaps) and the answer put in
+ * cbuffer D: how the shader reads this stage. For a texture from guest
+ * memory only; volumes too (their depth: the smooth read is 2D). *mix: the
+ * other picture to bind for it (t19 + st), when there is one. */
+static void stage_lightmap(int st, ID3D11ShaderResourceView **mix)
 {
     const Texture *t = &g_pb.texs[st];
-    xbox_TextureSmoothFn fn = s_smooth_fn;
+    xbox_LightmapFn fn = s_lightmap_fn;
+    float depth = s_lightmap_depth, share = 0.0f;
+    uint32_t prev = 0;
+    int what;
+
     if (s_smooth_alt < 0) {
         const char *e = getenv("RECOMP_TEX_SMOOTH");
         s_smooth_alt = e && e[0] == '2';
     }
-    if (!fn || ((t->filter >> 24) & 0xF) != 2 || tex_filter() == 0
-        || t->cube || t->depth > 1 || (s_smooth_alt && (g_pb.flips & 1)))
-        return 0;
-    if (!fn(t->offset, t->color, t->width, t->height))
-        return 0;
-    s_stat.tex_smooth++;
-    return 1;
+    if (!fn || t->cube)
+        return;
+    what = fn(t->offset, t->color, t->width, t->height, s_title_clock,
+              &prev, &share);
+    if (!(what & LIGHTMAP_IS))
+        return;
+    if ((what & LIGHTMAP_SMOOTH) && ((t->filter >> 24) & 0xF) == 2
+        && tex_filter() != 0 && t->depth <= 1
+        && !(s_smooth_alt && (g_pb.flips & 1))) {
+        s_cbd.tsmooth[st][0] = 1.0f;
+        s_stat.tex_smooth++;
+        if (share > 0.0f && share <= 1.0f
+            && (*mix = lightmap_prev(st, prev)) != NULL) {
+            s_cbd.tsmooth[st][1] = share;
+            s_stat.lm_mixed++;
+        }
+    }
+    if (depth != 1.0f) {
+        s_cbd.tsmooth[st][2] = depth - 1.0f;
+        s_cbd.tsmooth[st][3] = (what & LIGHTMAP_CHARACTERS) ? 1.0f : 0.5f;
+        if (what & LIGHTMAP_CHARACTERS) {
+            /* What a half shade (a quarter where a half is neutral) on the
+             * ground beside him is multiplied by. */
+            s_cbd.tnear[2] = powf(0.5f, depth - 1.0f);
+            s_cbd.tnear[3] = (float)st;
+        }
+        s_stat.lm_deep++;
+    }
+}
+
+/* The eye (NV_HOST_FX_EYE): the view being drawn, as the title sent it. */
+static struct {
+    int on;
+    uint32_t addr;                      /* its colour surface */
+    uint32_t clip[4];                   /* guest pixels: x, y, w, h */
+    uint32_t flips;                     /* the frame it was sent in */
+    float row[12], zn, zf, m00, m11;
+} s_eye;
+static ID3D11Buffer *s_eye_cb;          /* cbuffer Eye (b7), made when a
+                                         * shader first wants it */
+#define RIM_GAIN 2.0f                   /* the rim at 100 %, x the key light */
+/* NV_HOST_FX_CHAR_LOOK: the shine of the lit draws that follow, and its
+ * sharpness. */
+static float s_shine, s_shine_sharp = 24.0f;
+
+static void d3d_host_char_look(const uint32_t *p)
+{
+    const float s = host_float(p[0]), k = host_float(p[1]);
+
+    s_shine = s > 0.0f ? (s < 4.0f ? s : 4.0f) : 0.0f;
+    s_shine_sharp = k >= 1.0f ? (k <= 200.0f ? k : 200.0f) : 24.0f;
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host character look: shine %.2f,"
+                " sharpness %.0f%c", (double)s_shine, (double)s_shine_sharp,
+                10);
+}
+
+static void d3d_host_eye(const uint32_t *p)
+{
+    int si, i;
+
+    s_eye.on = 0;
+    if (!p[16] || (si = surface_current()) < 0 || !g_pb.clip_w
+        || !g_pb.clip_h)
+        return;
+    for (i = 0; i < 12; i++)
+        s_eye.row[i] = host_float(p[i]);
+    s_eye.zn = host_float(p[12]);
+    s_eye.zf = host_float(p[13]);
+    s_eye.m00 = fabsf(host_float(p[14]));
+    s_eye.m11 = fabsf(host_float(p[15]));
+    if (!(s_eye.m00 > 0.0f && s_eye.m11 > 0.0f))
+        return;
+    s_eye.addr = s_surf[si].addr;
+    s_eye.clip[0] = g_pb.clip_x;
+    s_eye.clip[1] = g_pb.clip_y;
+    s_eye.clip[2] = g_pb.clip_w;
+    s_eye.clip[3] = g_pb.clip_h;
+    s_eye.flips = g_pb.flips;
+    s_eye.on = 1;
+    s_stat.eyes++;
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host eye on %08X, %u,%u %ux%u: at %.0f"
+                " %.0f %.0f, looking %.3f %.3f %.3f%c", s_eye.addr,
+                s_eye.clip[0], s_eye.clip[1], s_eye.clip[2], s_eye.clip[3],
+                (double)s_eye.row[3], (double)s_eye.row[7],
+                (double)s_eye.row[11], (double)s_eye.row[2],
+                (double)s_eye.row[6], (double)s_eye.row[10], 10);
+}
+
+/* cbuffer Eye for a draw on surface si, bound at b7: call it for a batch
+ * whose shader declares it. rim: the rim light's strength, 0..1; shine: the
+ * wet shine's (0 none; its sharpness is s_shine_sharp). A shader
+ * that finds b7 not bound reads zeros: the eye not known, everything off;
+ * so while nothing wants it nothing is made or bound. */
+static void eye_bind(int si, float rim, float shine, int want)
+{
+    static float last[EYE_CB_FLOATS];
+    static int valid;
+    float c[EYE_CB_FLOATS];
+
+    if (!s_eye_cb && !want)
+        return;
+    memset(c, 0, sizeof c);
+    if (want && s_eye.on && !s_off.on && s_surf[si].addr == s_eye.addr
+        && s_eye.flips == g_pb.flips) {
+        const float x0 = (float)to_host(s_eye.clip[0], surf_sx(si));
+        const float y0 = (float)to_host(s_eye.clip[1], surf_sy(si));
+        const float w = (float)to_host(s_eye.clip[0] + s_eye.clip[2],
+                                       surf_sx(si)) - x0;
+        const float h = (float)to_host(s_eye.clip[1] + s_eye.clip[3],
+                                       surf_sy(si)) - y0;
+        if (w >= 1.0f && h >= 1.0f) {
+            memcpy(c + EYE_ROW_X, s_eye.row, sizeof s_eye.row);
+            c[EYE_RECT + 0] = x0;
+            c[EYE_RECT + 1] = y0;
+            c[EYE_RECT + 2] = 1.0f / w;
+            c[EYE_RECT + 3] = 1.0f / h;
+            c[EYE_PROJ + 0] = s_eye.zn;
+            c[EYE_PROJ + 1] = s_eye.zf;
+            c[EYE_PROJ + 2] = 1.0f / s_eye.m00;
+            c[EYE_PROJ + 3] = 1.0f / s_eye.m11;
+            c[EYE_RIM] = rim * RIM_GAIN;
+            c[EYE_KNOWN] = 1.0f;
+            if (shine > 0.0f) {
+                c[EYE_SHINE] = shine;
+                c[EYE_SHARP] = s_shine_sharp;
+                s_stat.shine_draws++;
+            }
+            if (rim > 0.0f)
+                s_stat.rim_draws++;
+        }
+    }
+    if (!s_eye_cb) {
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = EYE_CB_FLOATS * 4u;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_eye_cb))) {
+            s_eye_cb = NULL;
+            return;
+        }
+        valid = 0;
+    }
+    if (!valid || memcmp(last, c, sizeof c)) {
+        if (!buf_fill(s_eye_cb, c, sizeof c)) {
+            ID3D11Buffer *none = NULL;
+            valid = 0;
+            ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 7, 1, &none);
+            return;
+        }
+        memcpy(last, c, sizeof c);
+        valid = 1;
+    }
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 7, 1, &s_eye_cb);
+}
+
+/* A clear water batch on surface si gets the light ripples (WATER_W_CAUS):
+ * asked for by the copy mark, and the view's eye known. */
+static int water_caus(int si, uint32_t word)
+{
+    return word && !(word & WATER_W_FLUID)
+        && host_float(s_water.p[19]) > 0.0f && s_eye.on && !s_off.on
+        && s_surf[si].addr == s_eye.addr && s_eye.flips == g_pb.flips
+        && caustics_setup(s_dev);
+}
+
+/* NV_HOST_FX_CAUSTICS: light ripples for a camera under water, in the eye's
+ * rectangle; like the ambient occlusion, only on a frame-sized surface with
+ * a depth buffer. */
+static void d3d_host_caustics(const uint32_t *p)
+{
+    CausticsParams cp;
+    const int si = surface_current();
+    int zi;
+
+    if (si < 0 || s_surf[si].w < 320 || s_off.on || !s_eye.on
+        || s_surf[si].addr != s_eye.addr || s_eye.flips != g_pb.flips
+        || !(host_float(p[1]) > 0.0f) || !caustics_setup(s_dev)) {
+        s_stat.caus_skipped++;
+        return;
+    }
+    zi = zeta_current(0, s_surf[si].scaled, s_surf[si].boost, s_surf[si].tw,
+                      s_surf[si].th);
+    if (zi < 0) {
+        s_stat.caus_skipped++;
+        return;
+    }
+    caustics_values(host_float(p[0]), host_float(p[1]), host_float(p[2]),
+                    host_float(p[3]), cp.q);
+    cp.line = host_float(p[4]);
+    cp.reach = host_float(p[5]);
+    eye_bind(si, 0.0f, 0.0f, 1);
+    if (!caustics_draw(s_dev, s_ctx, s_surf[si].rtv, s_zeta[zi].srv_z,
+                       to_host(s_eye.clip[0], surf_sx(si)),
+                       to_host(s_eye.clip[1], surf_sy(si)),
+                       to_host(s_eye.clip[2], surf_sx(si)),
+                       to_host(s_eye.clip[3], surf_sy(si)), &cp)) {
+        s_stat.caus_skipped++;
+        return;
+    }
+    s_stat.caus_passes++;
+    gt_mark(GT_WATER, GT_KEYS);
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host light ripples under water on %08X"
+                " (line %.0f, strength %.2f)%c", s_surf[si].addr,
+                (double)cp.line, (double)host_float(p[1]), 10);
 }
 
 static ID3D11SamplerState *sampler_stage(int st, int combiners)
@@ -8636,6 +9271,101 @@ static void cutout_depth(GpuConsts *k, int c, uint32_t nidx)
                 s_cut[c].ref, 10);
 }
 
+/* "What is at this pixel" (pixel_probe.h, NV_HOST_FX_PROBE): the draws of one
+ * frame between the start and the end mark, each with its own query. */
+#define PROBE_DRAWS 8192
+typedef struct {
+    ID3D11Query *q;                     /* kept from probe to probe */
+    uint32_t seq, addr, who, num;       /* addr: the surface it drew into */
+    int solid;
+    char src[4];
+    Texture tex[4];
+} ProbeDraw;
+static ProbeDraw *s_probe;
+static int      s_probe_state;          /* 0 idle, 1 between the marks, 2 waiting for the GPU */
+static uint32_t s_probe_n, s_probe_seen, s_probe_addr;
+static float    s_probe_x, s_probe_y;   /* guest pixels */
+static uint32_t s_who_kind, s_who_num;  /* NV_HOST_FX_WHO */
+
+/* The batch d3d_draw is about to draw (everything bound), first into nothing
+ * at the probed pixel: before the real draw, so its own depth is not there
+ * yet. The state it changes is put back. A count the title has running may
+ * see one pixel more. */
+static void probe_draw(int si, uint32_t nidx, uint32_t bound,
+                       const D3D11_RECT *sc, ID3D11BlendState *bs,
+                       const float *bf, ID3D11DepthStencilState *ds)
+{
+    uint32_t mask = g_pb.depth_mask, wmask = g_pb.stencil_wmask;
+    ID3D11DepthStencilState *dsn;
+    D3D11_QUERY_DESC qd;
+    ProbeDraw *p;
+    D3D11_RECT r;
+    int st;
+
+    s_probe_seen++;
+    if (s_off.on || !(g_pb.color_mask & 0x00010101u)
+        || s_probe_n >= PROBE_DRAWS)
+        return;                         /* another picture's, or no colour */
+    r.left = (LONG)(s_probe_x * surf_sx(si));
+    r.top = (LONG)(s_probe_y * surf_sy(si));
+    r.right = r.left + 1;
+    r.bottom = r.top + 1;
+    if (r.left < sc->left || r.left >= sc->right || r.top < sc->top
+        || r.top >= sc->bottom)
+        return;
+    if (!s_bs_no_colour) {
+        D3D11_BLEND_DESC d;
+        memset(&d, 0, sizeof d);        /* blend off, write mask 0 */
+        if (FAILED(ID3D11Device_CreateBlendState(s_dev, &d, &s_bs_no_colour)))
+            return;
+    }
+    p = &s_probe[s_probe_n];
+    if (!p->q) {
+        qd.Query = D3D11_QUERY_OCCLUSION;
+        qd.MiscFlags = 0;
+        if (FAILED(ID3D11Device_CreateQuery(s_dev, &qd, &p->q))) {
+            p->q = NULL;
+            return;
+        }
+    }
+    if (ds)                             /* ds_state may drop its oldest */
+        ID3D11DepthStencilState_AddRef(ds);
+    g_pb.depth_mask = 0;
+    g_pb.stencil_wmask = 0;
+    dsn = ds_state();
+    g_pb.depth_mask = mask;
+    g_pb.stencil_wmask = wmask;
+    if (!dsn) {
+        if (ds)
+            ID3D11DepthStencilState_Release(ds);
+        return;
+    }
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_bs_no_colour, NULL,
+                                        0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, dsn,
+            g_pb.stencil_ref & 0xFFu);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &r);
+    ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)p->q);
+    ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, 0, 0);
+    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)p->q);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, sc);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, bs, bf, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds,
+            g_pb.stencil_ref & 0xFFu);
+    if (ds)
+        ID3D11DepthStencilState_Release(ds);
+    p->seq = s_probe_seen;
+    p->addr = s_surf[si].addr;
+    p->who = s_who_kind;
+    p->num = s_who_num;
+    p->solid = !g_pb.blend_enable && g_pb.depth_mask;
+    for (st = 0; st < 4; st++) {
+        p->src[st] = (bound & (0x111u << st)) ? s_tex_src[st] : '-';
+        p->tex[st] = g_pb.texs[st];
+    }
+    s_probe_n++;
+}
+
 /* A merged batch (g_pb.merge_part) that gets the cut-out depth pass: each
  * part drawn and then drawn into depth before the next part's colour, as the
  * title's own batches were, so overlapping strands hide each other as they
@@ -8841,6 +9571,8 @@ static void d3d_draw(void)
     ID3D11ShaderResourceView *vsrv[4] = {NULL, NULL, NULL, NULL};
     ID3D11ShaderResourceView *csrv[4] = {NULL, NULL, NULL, NULL};
     ID3D11SamplerState *samp[4] = {NULL, NULL, NULL, NULL};
+    /* Animated light maps' other pictures (stage_lightmap), t19-t22. */
+    ID3D11ShaderResourceView *lmix[4] = {NULL, NULL, NULL, NULL};
     const Nv2aVshOutput *verts = s_bv;
     float bf[4];
     uint32_t n, i, nidx, bpp, bound = 0, stride = sizeof(Nv2aVshOutput);
@@ -8859,6 +9591,7 @@ static void d3d_draw(void)
     int water_cs = -1;                  /* the stage reading the copy then */
     WFlowState *wflow = NULL;           /* its ripples' flow (K_FLOW) */
     RipView *wrip = NULL;               /* its view's ring sheet (K_RING) */
+    int wcaus = 0;                      /* light ripples on its bed (K_CAUS) */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -9008,8 +9741,8 @@ static void d3d_draw(void)
             if (rtt & RTT_FILL)
                 memcpy(s_cbd.tfill[st], s_rtt_fill[st],
                        sizeof s_cbd.tfill[st]);
-            if (combiners && !rtt && texture_smooth(st))
-                s_cbd.tsmooth[st][0] = 1.0f;
+            if (combiners && !(rtt & ~(uint32_t)TEX_VOLUME))
+                stage_lightmap(st, &lmix[st]);
         }
         ct_add(CT_TEXTURES, ct0);
         if (g_pb.alpha_test) {
@@ -9510,12 +10243,18 @@ static void d3d_draw(void)
                 && !(s_water.p[1] & NV_HOST_WATER_MASK)
                 && s_rip[s_rip_view].have && s_rip_cb)
                 word |= WATER_W_RING;
+            if (!(s_water.p[1] & NV_HOST_WATER_MASK) && water_caus(si, word))
+                word |= WATER_W_CAUS;
             if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
                 mask_ps = water_mask_ps(wk);
                 if (mask_ps)
                     s_stat.water_masked++;
             } else if (word) {
                 water_ps = ps_spec_water(&k, word);
+                if (!water_ps && (word & WATER_W_CAUS)) {
+                    word &= ~WATER_W_CAUS;      /* still being made */
+                    water_ps = ps_spec_water(&k, word);
+                }
                 if (!water_ps && (word & WATER_W_RING)) {
                     word &= ~WATER_W_RING;      /* still being made */
                     water_ps = ps_spec_water(&k, word);
@@ -9530,6 +10269,8 @@ static void d3d_draw(void)
                 if (!water_ps)
                     wrip = NULL;
                 if (water_ps) {
+                    wcaus = (word & WATER_W_CAUS) != 0;
+                    s_stat.caus_draws += (uint32_t)wcaus;
                     if (wflow)
                         s_stat.water_flow++;
                     if (wrip)
@@ -9667,8 +10408,12 @@ static void d3d_draw(void)
                                                : gvs ? gvs : s_vs, NULL, 0);
         consts_bind_vs();
         ID3D11DeviceContext_PSSetShader(s_ctx, sp ? sp : s_ps, NULL, 0);
-        if (lit_ps)
+        if (lit_ps) {
+            const float rim = nv2a_vsh_lit_rim();
             nv2a_vsh_gpu_bind_ps_constants();
+            eye_bind(si, rim, s_shine, rim > 0.0f || s_shine > 0.0f
+                              || nv2a_vsh_lit_view() == NV2A_LIT_VIEW_EDGE);
+        }
     }
     consts_bind_ps();
     {
@@ -9716,8 +10461,16 @@ static void d3d_draw(void)
             ID3D11DeviceContext_PSSetSamplers(s_ctx, 6, 1, &s_bsamp);
             ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 6, 1, &s_rip_cb);
         }
+        if (wcaus) {
+            /* Light ripples (K_CAUS): the net at t23 (wrapping, s7), the
+             * view's eye at b7. */
+            caustics_bind(s_ctx);
+            eye_bind(si, 0.0f, 0.0f, 1);
+        }
     }
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 4, srv);
+    if (lmix[0] || lmix[1] || lmix[2] || lmix[3])
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 19, 4, lmix);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 7, 4, vsrv);
     if (bound & 0xF00u)
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 11, 4, csrv);
@@ -9731,6 +10484,8 @@ static void d3d_draw(void)
     ID3D11DeviceContext_OMSetBlendState(s_ctx, bs, bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds,
             g_pb.stencil_ref & 0xFFu);
+    if (s_probe_state == 1)
+        probe_draw(si, nidx, bound, &sc, bs, bf, ds);
     cut = cutout_on() ? cutout_match(zi, bound) : -1;
     if (cut >= 0 && g_pb.merge_nparts > 1
         && cutout_parts(&k, cut, gvs ? g_pb.merge_part : s_part_out,
@@ -10579,6 +11334,166 @@ static void tex_to_back(ID3D11Texture2D *tex, float sx, float sy,
     }
 }
 
+/* A picture of the shown frame at the size it is drawn at, not the window's
+ * (a photo mode's big photo: render scale up, grab, render scale back). Asked
+ * from the overlay hook; done in a later present, on this thread, before that
+ * present's overlay. A scale change reaches the frame only when the title
+ * draws again, so it waits for a shown surface at the scale in force, and for
+ * the frame after that one: the first may still read textures stretched over
+ * from the old size. */
+typedef void (*xbox_FrameGrabFn)(void *user, const void *bgra, unsigned w,
+                                 unsigned h, unsigned pitch, const char *why);
+#define GRAB_PRESENTS 60
+static xbox_FrameGrabFn s_grab_fn;      /* one waits */
+static void    *s_grab_user;
+static uint32_t s_grab_w, s_grab_h;     /* at most this big; 0 = the frame's */
+static uint32_t s_grab_tries, s_grab_good, s_grab_flip;
+
+/* The next frame drawn at the render scale set now, through the filter chain
+ * without anti-aliasing (the size does that), shrunk to max_w x max_h when it is
+ * bigger (0 x 0: as it is), with the shape and bars the window shows. fn gets
+ * its rows (8-bit B G R A, top to bottom, valid only during the call), or bgra NULL and
+ * the reason in why, after GRAB_PRESENTS presents at the latest; it may
+ * change the render scale and ask for another. 1 when taken, 0 when one waits
+ * already. */
+int xbox_GrabFrame(unsigned max_w, unsigned max_h, xbox_FrameGrabFn fn,
+                   void *user)
+{
+    if (!fn || s_grab_fn)
+        return 0;
+    s_grab_user = user;
+    s_grab_w = max_w;
+    s_grab_h = max_h;
+    s_grab_tries = s_grab_good = 0;
+    s_grab_flip = g_pb.flips;
+    s_grab_fn = fn;
+    return 1;
+}
+
+/* No longer wanted: fn is not called. */
+void xbox_GrabCancel(void)
+{
+    s_grab_fn = NULL;
+}
+
+static void grab_done(const void *bgra, unsigned w, unsigned h,
+                      unsigned pitch, const char *why)
+{
+    xbox_FrameGrabFn fn = s_grab_fn;
+
+    s_grab_fn = NULL;                   /* first: fn may ask again */
+    if (fn)
+        fn(s_grab_user, bgra, w, h, pitch, why);
+}
+
+/* The shown rectangle, as shown_to_back just drew it (s_map_*), at the grab's
+ * size, and handed over. Everything made here is let go again. */
+static void grab_draw(void)
+{
+    static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *tex = NULL, *stage = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    const char *why = NULL;
+    uint32_t tw = s_sc_w, th = s_sc_h;
+    float fx, fy, x, y, w, h;
+    HRESULT hr;
+
+    if (s_grab_w && s_grab_h && (tw > s_grab_w || th > s_grab_h)) {
+        tw = s_grab_w;
+        th = s_grab_h;
+    }
+    fx = (float)tw / (float)s_bb_w;
+    fy = (float)th / (float)s_bb_h;
+    x = floorf(s_map_dst[0] * fx + 0.5f);
+    y = floorf(s_map_dst[1] * fy + 0.5f);
+    w = floorf(s_map_dst[2] * fx + 0.5f);
+    h = floorf(s_map_dst[3] * fy + 0.5f);
+    memset(&td, 0, sizeof td);
+    td.Width = tw;
+    td.Height = th;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex);
+    if (SUCCEEDED(hr))
+        hr = ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)tex,
+                                                 NULL, &rtv);
+    if (FAILED(hr)) {
+        why = "no texture of that size";
+    } else {
+        int drawn;
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, rtv, black);
+        postfx_skip_aa(1);
+        drawn = postfx_draw(s_dev, s_ctx, s_surf[s_shown].tex, s_map_src[0],
+                            s_map_src[1], s_map_src[2], s_map_src[3], rtv, x,
+                            y, w, h);
+        postfx_skip_aa(0);
+        if (!drawn)
+            blit_stretch(s_surf[s_shown].tex, s_map_src[0], s_map_src[1],
+                         s_map_src[2], s_map_src[3], rtv, x, y, w, h);
+        /* The chain's own textures are as big: let go before the copy. */
+        postfx_trim();
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        hr = ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &stage);
+        if (FAILED(hr)) {
+            why = "no memory for the copy";
+        } else {
+            ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)stage,
+                                             (ID3D11Resource *)tex);
+            hr = ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stage, 0,
+                                         D3D11_MAP_READ, 0, &m);
+            if (FAILED(hr))
+                why = "the copy could not be read";
+        }
+    }
+    if (rtv)
+        ID3D11RenderTargetView_Release(rtv);
+    if (tex)
+        ID3D11Texture2D_Release(tex);
+    if (why) {
+        fprintf(stderr, "[GPU] d3d11: no frame grab at %ux%u: %s (hr"
+                " 0x%08lX)%c", tw, th, why, (unsigned long)hr, 10);
+        if (stage)
+            ID3D11Texture2D_Release(stage);
+        grab_done(NULL, 0, 0, 0, why);
+        return;
+    }
+    fprintf(stderr, "[GPU] d3d11: frame grabbed at %ux%u (drawn at %ux%u)%c",
+            tw, th, s_sc_w, s_sc_h, 10);
+    grab_done(m.pData, tw, th, m.RowPitch, NULL);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stage, 0);
+    ID3D11Texture2D_Release(stage);
+    ID3D11DeviceContext_Flush(s_ctx);   /* what was let go really goes */
+}
+
+/* Each present, after shown_to_back. */
+static void grab_step(void)
+{
+    if (!s_grab_fn)
+        return;
+    if (s_shown >= 0 && s_surf[s_shown].tex && s_map_ok
+        && surf_sx(s_shown) == s_rsx && surf_sy(s_shown) == s_rsy
+        && g_pb.flips != s_grab_flip) {
+        s_grab_flip = g_pb.flips;
+        if (++s_grab_good >= 2) {
+            grab_draw();
+            return;
+        }
+    }
+    if (++s_grab_tries >= GRAB_PRESENTS) {
+        fprintf(stderr, "[GPU] d3d11: no frame grab: no frame at %ux%u came in"
+                " %u presents%c", s_sc_w, s_sc_h, s_grab_tries, 10);
+        grab_done(NULL, 0, 0, 0, "no frame of that size came");
+    }
+}
+
 /* RECOMP_RES_FILE=<path> (debug): about once a second the present looks for
  * that file; when it is there, its first line ("WxH", or "off" for the
  * title's own size) goes to xbox_SetRenderRes, or ("scale N") N to
@@ -11315,7 +12230,16 @@ static void rs_cap_from_memory(void)
 {
     uint64_t used, budget;
     double px;
+    const char *e = getenv("RECOMP_RENDER_SCALE_MPX");
 
+    /* RECOMP_RENDER_SCALE_MPX=<million pixels a frame> (tests): the cap itself,
+     * as if on a card with less memory. */
+    if (e && atof(e) > 0.0) {
+        s_rs_max_px = atof(e) * 1e6;
+        fprintf(stderr, "[GPU] d3d11: render scale up to %.1f Mpx a frame"
+                " (RECOMP_RENDER_SCALE_MPX)%c", s_rs_max_px / 1e6, 10);
+        return;
+    }
     if (!gpu_mem(&used, &budget) || !budget)
         return;
     px = ((double)budget * 0.75 - RS_BASE_MB * 1048576.0) / RS_BYTES_PX;
@@ -11338,6 +12262,30 @@ static int gpu_mem(uint64_t *used, uint64_t *budget)
     *used = mi.CurrentUsage;
     *budget = mi.Budget;
     return 1;
+}
+
+/* Whether a render scale of percent fits in the video memory now free for this
+ * process: RS_BYTES_PX for every frame pixel more than now, and 24 bytes a
+ * pixel for a grab of it (its target and the filter chain's). Against the
+ * least memory seen in use at such a question, not what is in use now: a
+ * driver may keep what an earlier big frame gave back. 1 = it fits, or the
+ * adapter cannot say. Executor thread. */
+int xbox_RenderScaleFits(int percent)
+{
+    static uint64_t least;
+    uint64_t used, budget;
+    unsigned w, h;
+    double now, want;
+
+    xbox_RenderScaleSizeAt(percent, &w, &h, NULL);
+    now = (double)s_sc_w * s_sc_h;
+    want = (double)w * h;
+    if (want <= now || !gpu_mem(&used, &budget) || !budget)
+        return 1;
+    if (!least || used < least)
+        least = used;
+    return (double)least + (want - now) * RS_BYTES_PX + want * 24.0
+           <= (double)budget;
 }
 
 /* RECOMP_GPU_MEM_LOG=1: every 5 s, [GPUMEM] video memory used / budget and
@@ -11571,6 +12519,7 @@ static void d3d_present(void)
             gt_frame_begin();
             shown_to_back(s_hdr_step ? s_hdr_in.rtv : s_back_rtv);
             gt_mark(GT_POST, GT_KEYS);
+            grab_step();
             if (!s_hdr_step) {
                 dump_back(seq);
                 seq = -1;               /* not again for a held frame */
@@ -11606,6 +12555,10 @@ static void d3d_present(void)
                 xbox_Nv2aIdle(16);
         } while (hold);
     }
+    /* No swap chain any more (the device lost, the window gone): no present
+     * will bring the frame. Said now, so the asker puts its scale back. */
+    if (s_grab_fn && !s_swap)
+        grab_done(NULL, 0, 0, 0, "the picture's window is gone");
     s_shown_stale = 1;
     s_scene_valid = 0;                  /* the next frame marks its own */
     s_water.valid = 0;                  /* and copies its own water */
@@ -11616,14 +12569,13 @@ static void d3d_present(void)
     /* A new pack list (tex_replace_set_packs, e.g. from the overlay above):
      * listed here, between two frames, on this thread, which is the one
      * that looks replacements up. */
-    if (tex_replace_reload()) {
-        s_tex_list++;
-        s_tex_drop_due = 1;
-    }
+    if (tex_replace_reload())
+        tex_relisted();
     if (s_tex_drop_due) {
         s_tex_drop_due = 0;
-        tex_drop_all();
+        tex_drop_old();
     }
+    tex_level_change();
 }
 
 /* Visibility reports (d3d_get_report, below): FIFO [head, tail) and counts. */
@@ -11699,10 +12651,25 @@ static void d3d_report(void)
                 s_stat.boosted, s_stat.rtt_filled, s_stat.near_draws, 10);
     if (s_stat.tex_smooth)
         fprintf(stderr, "[GPU] d3d11: %u stage reads smoothed"
-                " (xbox_SetTextureSmooth)%c", s_stat.tex_smooth, 10);
+                " (xbox_SetLightmaps)%c", s_stat.tex_smooth, 10);
+    if (s_stat.lm_deep)
+        fprintf(stderr, "[GPU] d3d11: %u light map reads deepened or"
+                " lightened (xbox_SetLightmapDepth)%c", s_stat.lm_deep, 10);
+    if (s_stat.lm_mixed)
+        fprintf(stderr, "[GPU] d3d11: %u light map reads mixed with the"
+                " picture before%c", s_stat.lm_mixed, 10);
     if (s_stat.lit_draws || s_stat.lit_waits)
         fprintf(stderr, "[GPU] d3d11: per-pixel lit draws: %u (%u per vertex:"
                 " shader not ready)%c", s_stat.lit_draws, s_stat.lit_waits, 10);
+    if (s_stat.caus_draws || s_stat.caus_passes || s_stat.caus_skipped)
+        fprintf(stderr, "[GPU] d3d11: light ripples: %u water batches with"
+                " them on the bed, %u passes under water (%u skipped)%c",
+                s_stat.caus_draws, s_stat.caus_passes, s_stat.caus_skipped,
+                10);
+    if (s_stat.eyes)
+        fprintf(stderr, "[GPU] d3d11: %u views with an eye (NV_HOST_FX_EYE),"
+                " %u lit draws with the rim light on, %u with a wet shine%c",
+                s_stat.eyes, s_stat.rim_draws, s_stat.shine_draws, 10);
     if (s_dbgq) {
         d3d_debug_drain();
         fprintf(stderr, "[D3DDBG] %u debug layer messages of %u kinds%c",
@@ -12453,6 +13420,138 @@ int xbox_GpuShownRect(float dst[4])
     return 1;
 }
 
+/* NV_HOST_FX_PROBE: the marks, and the answer once the GPU has it. The
+ * textures' names are worked out here, for the few draws that were seen:
+ * the title's bytes as they are now, a frame or two after the draw. */
+static volatile LONG s_probe_lk;
+static XboxProbeHit s_probe_out[XBOX_PROBE_HITS];
+static int      s_probe_nout;
+static uint32_t s_probe_serial, s_probe_tried;
+
+static void probe_lock(void)
+{
+    while (InterlockedExchange(&s_probe_lk, 1))
+        SwitchToThread();
+}
+
+static void probe_unlock(void)
+{
+    InterlockedExchange(&s_probe_lk, 0);
+}
+
+int xbox_ProbeResult(XboxProbeHit *out, int max, uint32_t *serial,
+                     uint32_t *draws)
+{
+    int n;
+
+    probe_lock();
+    n = s_probe_nout < max ? s_probe_nout : max;
+    if (n > 0)
+        memcpy(out, s_probe_out, (size_t)n * sizeof *out);
+    if (serial)
+        *serial = s_probe_serial;
+    if (draws)
+        *draws = s_probe_tried;
+    probe_unlock();
+    return n > 0 ? n : 0;
+}
+
+static uint64_t probe_tex_name(const Texture *t)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t bytes = t->cube || t->depth > 1 ? 0 : pb_tex_bytes(t);
+    uint64_t name;
+
+    if (!bytes || !t->offset)
+        return 0;
+    name = hash_bytes(mem + t->offset, bytes, 0xCBF29CE484222325ull);
+    if (t->color == 0x0B && t->palette)
+        name = hash_bytes(mem + t->palette, 256 * 4, name);
+    return name;
+}
+
+static void probe_poll(void)
+{
+    XboxProbeHit hit[XBOX_PROBE_HITS];
+    UINT64 count = 0;
+    uint32_t i;
+    int n = 0, st;
+
+    if (s_probe_state != 2)
+        return;
+    if (s_probe_n) {                    /* the last one answered: all are */
+        HRESULT hr = ID3D11DeviceContext_GetData(s_ctx,
+                (ID3D11Asynchronous *)s_probe[s_probe_n - 1].q, &count,
+                sizeof count, 0);
+        if (hr == S_FALSE)
+            return;
+    }
+    memset(hit, 0, sizeof hit);
+    for (i = s_probe_n; i-- > 0 && n < XBOX_PROBE_HITS;) {
+        const ProbeDraw *p = &s_probe[i];
+        XboxProbeHit *h = &hit[n];
+
+        count = 0;
+        if (p->addr != s_probe_addr
+            || ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)p->q,
+                                           &count, sizeof count, 0) != S_OK
+            || !count)
+            continue;
+        h->draw = p->seq;
+        h->who = p->who;
+        h->num = p->num;
+        h->solid = p->solid;
+        for (st = 0; st < 4; st++) {
+            const Texture *t = &p->tex[st];
+            h->tex[st].src = p->src[st];
+            if (p->src[st] == '-')
+                continue;
+            h->tex[st].w = t->width;
+            h->tex[st].h = t->height;
+            h->tex[st].fmt = t->color & 0xFF;
+            if (p->src[st] == 'G')
+                h->tex[st].name = probe_tex_name(t);
+        }
+        n++;
+    }
+    probe_lock();
+    memcpy(s_probe_out, hit, sizeof hit);
+    s_probe_nout = n;
+    s_probe_tried = s_probe_n;
+    s_probe_serial++;
+    probe_unlock();
+    s_probe_state = 0;
+}
+
+static void d3d_host_probe(const uint32_t *p)
+{
+    int si;
+
+    if (s_shadow)
+        return;
+    if (p[0] == 1u) {
+        if (s_probe_state == 2)
+            probe_poll();
+        if (s_probe_state == 2)
+            return;                     /* the last one is still on its way */
+        if (!s_probe && !(s_probe = calloc(PROBE_DRAWS, sizeof *s_probe)))
+            return;
+        s_probe_n = s_probe_seen = 0;
+        s_probe_x = host_float(p[1]);
+        s_probe_y = host_float(p[2]);
+        s_who_kind = s_who_num = 0;
+        s_probe_state = 1;
+    } else if (p[0] == 0u) {
+        if (s_probe_state != 1)
+            return;
+        si = surface_current();
+        s_probe_addr = si >= 0 ? s_surf[si].addr : 0;
+        s_probe_state = 2;
+    } else {
+        probe_poll();
+    }
+}
+
 static void d3d_host_effect(uint32_t id, const uint32_t *p)
 {
     DofParams dp;
@@ -12479,6 +13578,31 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
         return;
     }
 
+    if (id == NV_HOST_FX_EYE) {
+        d3d_host_eye(p);
+        return;
+    }
+    if (id == NV_HOST_FX_CAUSTICS) {
+        d3d_host_caustics(p);
+        return;
+    }
+    if (id == NV_HOST_FX_CHAR_LOOK) {
+        d3d_host_char_look(p);
+        return;
+    }
+    if (id == NV_HOST_FX_CLOCK) {
+        s_title_clock = host_float(p[0]);
+        return;
+    }
+    if (id == NV_HOST_FX_PROBE) {
+        d3d_host_probe(p);
+        return;
+    }
+    if (id == NV_HOST_FX_WHO) {
+        s_who_kind = p[0];
+        s_who_num = p[1];
+        return;
+    }
     if (id == NV_HOST_FX_WIRE) {
         s_wire = p[0] != 0;
         return;
@@ -12811,6 +13935,35 @@ int xbox_RenderScaleSize(unsigned *w, unsigned *h)
     return 100;
 }
 
+int xbox_RenderScaleSizeAt(int percent, unsigned *w, unsigned *h, int *limit)
+{
+    (void)percent;
+    *w = 640;
+    *h = 480;
+    if (limit)
+        *limit = 0;
+    return 100;
+}
+
+int xbox_RenderScaleFits(int percent)
+{
+    (void)percent;
+    return 1;
+}
+
+int xbox_GrabFrame(unsigned max_w, unsigned max_h,
+                   void (*fn)(void *user, const void *bgra, unsigned w,
+                              unsigned h, unsigned pitch, const char *why),
+                   void *user)
+{
+    (void)max_w; (void)max_h; (void)fn; (void)user;
+    return 0;
+}
+
+void xbox_GrabCancel(void)
+{
+}
+
 void *xbox_GpuOverlayTarget(void)
 {
     return NULL;
@@ -12828,6 +13981,17 @@ int xbox_GpuShownRect(float dst[4])
     return 0;
 }
 
+#include "pixel_probe.h"
+
+int xbox_ProbeResult(XboxProbeHit *out, int max, uint32_t *serial,
+                     uint32_t *draws)
+{
+    (void)out; (void)max;
+    if (serial) *serial = 0;
+    if (draws) *draws = 0;
+    return 0;
+}
+
 void xbox_GpuOffscreenDump(const char *path)
 {
     (void)path;
@@ -12842,6 +14006,7 @@ int xbox_HdrStepOn(void)
  * (callback types are the Windows half's; C links by name). */
 void xbox_SetSurfaceBoost(void (*fn)(void)) { (void)fn; }
 void xbox_SetSurfaceBoostBlur(float sigma) { (void)sigma; }
-void xbox_SetTextureSmooth(void (*fn)(void)) { (void)fn; }
+void xbox_SetLightmaps(void (*fn)(void)) { (void)fn; }
+void xbox_SetLightmapDepth(float depth) { (void)depth; }
 
 #endif
