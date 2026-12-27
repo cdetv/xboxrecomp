@@ -31,9 +31,16 @@ unsigned xbox_SdlPadsConnected(void);
 DWORD    xbox_SdlPadGetState(int n, XINPUT_STATE *st);
 /** SDL's name for pad n (UTF-8): 1 if connected. */
 int      xbox_SdlPadName(int n, char *out, int size);
+/** Pad n's kind, by what its buttons are called: 0 Xbox-style (or not connected), 1 PlayStation, 2 Switch. */
+int      xbox_SdlPadKind(int n);
 /** Pad n's motors (XInput's low- and high-frequency speeds, 0-65535),
  *  until the next call; handed to SDL's thread. */
 void     xbox_SdlPadRumble(int n, WORD low, WORD high);
+/** Pad n's light bar (a DualSense or DualShock 4): on with 0xRRGGBB, or off = the pad's own player colour back;
+ *  handed to SDL's thread, sent on a change. Pads without a light bar ignore it. */
+void     xbox_SdlPadLight(int n, int on, unsigned rgb);
+/** Pad n's adaptive right trigger (a DualSense): Sony's 11 effect bytes (0x05 = off), sent on a change; NULL = none. */
+void     xbox_SdlPadTrigger(int n, const unsigned char effect[11]);
 /** Every pad's motors off now, from any thread (the process is ending). */
 void     xbox_SdlPadsStopRumble(void);
 /** Gyro (xinput_xbox.h's xbox_InputGyro* by port): degrees turned since

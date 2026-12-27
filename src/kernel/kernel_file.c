@@ -89,6 +89,10 @@ uint32_t xbox_LastFileError(void)
 #if defined(_WIN32)
 /* ====================  Win32 backend  =================================== */
 /* ======================================================================== */
+#include <RestartManager.h>     /* types only: rstrtmgr.dll is loaded when needed */
+#include <stdlib.h>
+#include <wctype.h>
+#include "xbox_memory_layout.h"  /* RECOMP_TLS */
 
 /* Convert Xbox create disposition to Win32 */
 static DWORD xbox_disposition_to_win32(ULONG Disposition)
@@ -139,6 +143,220 @@ static DWORD xbox_share_to_win32(ULONG Share, DWORD win_access)
                         | FILE_WRITE_ATTRIBUTES | DELETE)))
         result |= FILE_SHARE_READ;
     return result;
+}
+
+/* Who holds a file an open could not have (ERROR_SHARING_VIOLATION /
+ * ERROR_LOCK_VIOLATION): one log line naming the programs, this title marked.
+ * A title reads a failed open as missing data and may halt, and the cause is
+ * either another program (a second copy of the game, an antivirus scanner on
+ * a file just written) or one of the title's own handles; the two need
+ * opposite fixes. Conker 2026-12-21: the sound engine's open of a wave bank
+ * the game had just copied to its Z: cache, refused now and then; the line
+ * said "this game itself" (a second copy job of the game's still held the
+ * copy). Restart Manager, loaded when first needed, so nothing more is linked. */
+typedef DWORD (WINAPI *rm_start_fn)(DWORD *, DWORD, WCHAR *);
+typedef DWORD (WINAPI *rm_register_fn)(DWORD, UINT, LPCWSTR *, UINT, RM_UNIQUE_PROCESS *,
+                                       UINT, LPCWSTR *);
+typedef DWORD (WINAPI *rm_getlist_fn)(DWORD, UINT *, UINT *, RM_PROCESS_INFO *, LPDWORD);
+typedef DWORD (WINAPI *rm_end_fn)(DWORD);
+static rm_start_fn s_rm_start;
+static rm_register_fn s_rm_register;
+static rm_getlist_fn s_rm_getlist;
+static rm_end_fn s_rm_end;
+
+static BOOL CALLBACK rm_load(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    HMODULE m = LoadLibraryW(L"rstrtmgr.dll");
+    (void)once; (void)param; (void)ctx;
+    if (m) {
+        s_rm_start = (rm_start_fn)(void (*)(void))GetProcAddress(m, "RmStartSession");
+        s_rm_register = (rm_register_fn)(void (*)(void))GetProcAddress(m, "RmRegisterResources");
+        s_rm_getlist = (rm_getlist_fn)(void (*)(void))GetProcAddress(m, "RmGetList");
+        s_rm_end = (rm_end_fn)(void (*)(void))GetProcAddress(m, "RmEndSession");
+    }
+    return TRUE;
+}
+
+static void log_file_holders(const WCHAR *path)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    WCHAR key[CCH_RM_SESSION_KEY + 1];
+    RM_PROCESS_INFO info[8];
+    UINT need = 0, n = 8, i;
+    DWORD session, reasons = 0, r;
+    LPCWSTR files[1];
+
+    InitOnceExecuteOnce(&once, rm_load, NULL, NULL);
+    memset(key, 0, sizeof key);
+    if (!s_rm_start || !s_rm_register || !s_rm_getlist || !s_rm_end
+            || s_rm_start(&session, 0, key) != ERROR_SUCCESS) {
+        fprintf(stderr, "[FILE]   who holds it: unknown (no Restart Manager)\n");
+        return;
+    }
+    files[0] = path;
+    r = s_rm_register(session, 1, files, 0, NULL, 0, NULL);
+    if (r == ERROR_SUCCESS)
+        r = s_rm_getlist(session, &need, &n, info, &reasons);
+    if (r == ERROR_MORE_DATA) {
+        fprintf(stderr, "[FILE]   held by %u programs (too many to name)\n", need);
+    } else if (r != ERROR_SUCCESS) {
+        fprintf(stderr, "[FILE]   who holds it: unknown (Restart Manager error %lu)\n", r);
+    } else if (!need) {
+        fprintf(stderr, "[FILE]   who holds it: no program any more\n");
+    } else {
+        fprintf(stderr, "[FILE]   held by %u program(s):", need);
+        for (i = 0; i < n && i < need; i++) {
+            const DWORD pid = info[i].Process.dwProcessId;
+            WCHAR exe[MAX_PATH];
+            DWORD len = MAX_PATH;
+            const WCHAR *base = L"?";
+            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (p && QueryFullProcessImageNameW(p, 0, exe, &len)) {
+                const WCHAR *s = wcsrchr(exe, L'\\');
+                base = s ? s + 1 : exe;
+            }
+            fprintf(stderr, " %S \"%S\" (pid %lu%s)", base, info[i].strAppName, pid,
+                    pid == GetCurrentProcessId() ? ", this game itself" : "");
+            if (p)
+                CloseHandle(p);
+        }
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+    s_rm_end(session);
+}
+
+/* RECOMP_FILE_TRACE=<text>: every open of a host path holding <text> (case
+ * ignored), with its access, share mode and the title's code that asked (the
+ * guest return address of the kernel call), and every close of such a handle
+ * with the bytes read and written through it; [FILETRACE] lines with the time
+ * and thread. To see which of a title's handles holds a file when an open is
+ * refused (Conker 2026-12-21: two copy jobs of one cache file). */
+extern RECOMP_TLS uint32_t g_xbox_kernel_caller;
+#define FTRACE_MAX 32
+static struct { HANDLE h; ULONGLONG rd, wr; WCHAR path[MAX_PATH]; } s_ftrace[FTRACE_MAX];
+static volatile LONG s_ftrace_n;            /* handles in the table: 0 = nothing to look up */
+static SRWLOCK s_ftrace_lock = SRWLOCK_INIT;
+static ULONGLONG s_ftrace_t0;
+
+static const WCHAR *ftrace_text(void)
+{
+    static WCHAR text[128];
+    static volatile LONG state;             /* 0 not read yet, 1 on, 2 off */
+    if (state == 0) {
+        const char *e = getenv("RECOMP_FILE_TRACE");
+        int i;
+        if (e && *e && MultiByteToWideChar(CP_UTF8, 0, e, -1, text, 128)) {
+            for (i = 0; text[i]; i++)
+                text[i] = towlower(text[i]);
+            s_ftrace_t0 = GetTickCount64();
+            state = 1;
+        } else {
+            state = 2;
+        }
+    }
+    return state == 1 ? text : NULL;
+}
+
+static int ftrace_match(const WCHAR *path)
+{
+    const WCHAR *want = ftrace_text();
+    WCHAR low[MAX_PATH];
+    int i;
+    if (!want || !path)
+        return 0;
+    for (i = 0; path[i] && i < MAX_PATH - 1; i++)
+        low[i] = towlower(path[i]);
+    low[i] = 0;
+    return wcsstr(low, want) != NULL;
+}
+
+/* keep: 1 = a handle the title gets (followed to its close), 0 = closed at once */
+static void ftrace_open(const WCHAR *path, DWORD access, DWORD share, DWORD disp, HANDLE h,
+                        DWORD err, const char *who, int keep)
+{
+    int i;
+    if (!ftrace_match(path))
+        return;
+    fprintf(stderr, "[FILETRACE] t=%llu ms tid %lu %s %08X: open %S access %08lX share %lX"
+            " disposition %lu -> ", GetTickCount64() - s_ftrace_t0, GetCurrentThreadId(), who,
+            g_xbox_kernel_caller, path, access, share, disp);
+    if (h == INVALID_HANDLE_VALUE)
+        fprintf(stderr, "refused (win32 err=%lu)\n", err);
+    else
+        fprintf(stderr, "handle %p\n", (void *)h);
+    fflush(stderr);
+    if (h == INVALID_HANDLE_VALUE || !keep)
+        return;
+    AcquireSRWLockExclusive(&s_ftrace_lock);
+    for (i = 0; i < FTRACE_MAX; i++) {
+        if (!s_ftrace[i].h) {
+            s_ftrace[i].h = h;
+            s_ftrace[i].rd = s_ftrace[i].wr = 0;
+            wcsncpy_s(s_ftrace[i].path, MAX_PATH, path, _TRUNCATE);
+            InterlockedIncrement(&s_ftrace_n);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_ftrace_lock);
+}
+
+/* bytes moved through a traced handle: rd 1 = read, 0 = written */
+static void ftrace_io(HANDLE h, ULONGLONG bytes, int rd)
+{
+    int i;
+    if (!s_ftrace_n)
+        return;
+    AcquireSRWLockExclusive(&s_ftrace_lock);
+    for (i = 0; i < FTRACE_MAX; i++)
+        if (s_ftrace[i].h == h) {
+            if (rd)
+                s_ftrace[i].rd += bytes;
+            else
+                s_ftrace[i].wr += bytes;
+            break;
+        }
+    ReleaseSRWLockExclusive(&s_ftrace_lock);
+}
+
+static void ftrace_close(HANDLE h)
+{
+    int i;
+    if (!s_ftrace_n)
+        return;
+    AcquireSRWLockExclusive(&s_ftrace_lock);
+    for (i = 0; i < FTRACE_MAX; i++)
+        if (s_ftrace[i].h == h) {
+            fprintf(stderr, "[FILETRACE] t=%llu ms tid %lu caller %08X: close handle %p %S"
+                    " (read %llu, wrote %llu bytes)\n", GetTickCount64() - s_ftrace_t0,
+                    GetCurrentThreadId(), g_xbox_kernel_caller, (void *)h, s_ftrace[i].path,
+                    s_ftrace[i].rd, s_ftrace[i].wr);
+            fflush(stderr);
+            s_ftrace[i].h = NULL;
+            InterlockedDecrement(&s_ftrace_n);
+            break;
+        }
+    ReleaseSRWLockExclusive(&s_ftrace_lock);
+}
+
+int xbox_FileInUse(const char *xbox_path)
+{
+    WCHAR host[MAX_PATH];
+    HANDLE h;
+    DWORD err;
+
+    if (!xbox_path || !xbox_translate_path(xbox_path, host, MAX_PATH))
+        return 0;
+    /* What a title's read-only open turns into (xbox_share_to_win32). */
+    h = CreateFileW(host, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    ftrace_open(host, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, h, err, "xbox_FileInUse, caller", 0);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return 0;
+    }
+    return err == ERROR_SHARING_VIOLATION;
 }
 
 /* Translate an Xbox OBJECT_ATTRIBUTES path to a Win32 wide path */
@@ -270,9 +488,21 @@ NTSTATUS __stdcall xbox_NtCreateFile(
             xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)), NULL,
             xbox_disposition_to_win32(CreateDisposition), flags_and_attrs, NULL);
     }
+    if (ftrace_text()) {
+        const DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        ftrace_open(win_path, xbox_access_to_win32(DesiredAccess),
+                    xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)),
+                    CreateDisposition, h, err, "caller",
+                    !(CreateOptions & XBOX_FILE_DIRECTORY_FILE));
+        SetLastError(err);
+    }
 
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+            fprintf(stderr, "[FILE] %S is in use (win32 err=%lu)\n", win_path, err);
+            log_file_holders(win_path);
+        }
         /* Kept for the caller's trace. An NTSTATUS says "it did not open";
          * only the Win32 error distinguishes a title probing for a file that
          * is genuinely absent from one it cannot open because this runtime
@@ -370,6 +600,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
         if (g_xbox_file_read && bytes_read)
             g_xbox_file_read(FileHandle, (unsigned long long)start.QuadPart, Buffer,
                              bytes_read);
+        ftrace_io(FileHandle, bytes_read, 1);
         IoStatusBlock->Status = STATUS_SUCCESS;
         if (Event) SetEvent(Event);
         return STATUS_SUCCESS;
@@ -419,6 +650,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     }
 
     if (result) {
+        ftrace_io(FileHandle, bytes_written, 0);
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = bytes_written;
         if (Event) SetEvent(Event);
@@ -438,6 +670,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
         if (g_xbox_file_closed)
             g_xbox_file_closed(Handle);
+        ftrace_close(Handle);
         xbox_dir_context_drop(Handle);
         part_handle_drop(Handle);
         CloseHandle(Handle);
@@ -946,6 +1179,13 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
 #else /* !_WIN32 */
 /* ====================  POSIX backend  =================================== */
 /* ======================================================================== */
+
+/* No share modes here: an open is never refused because the file is in use. */
+int xbox_FileInUse(const char *xbox_path)
+{
+    (void)xbox_path;
+    return 0;
+}
 
 /* Convert Xbox access mask + disposition to POSIX open() flags. */
 static int posix_open_flags(ACCESS_MASK access, ULONG disposition)

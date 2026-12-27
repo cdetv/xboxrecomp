@@ -47,7 +47,10 @@ typedef struct {
     BOOL          connected;
     XINPUT_STATE  state;
     char          name[96];
+    int           kind;         /* 0 Xbox, 1 PlayStation, 2 Switch, 3 another kind (xbox_SdlPadKind) */
     LONG          rumble_sent;  /* SDL thread only: last speeds given SDL */
+    LONG          light_sent;   /* SDL thread only: the light last given SDL (LIGHT_ON | rgb), 0 = SDL's own */
+    unsigned char trig_sent[11];  /* SDL thread only: the right trigger's effect last given SDL (all 0 = none sent) */
     ULONGLONG     rumble_at;    /* SDL thread only: when */
     /* Gyro (SDL thread only): the library's object (calibration, gravity),
      * the last accelerometer sample (g), the last gyro sample's sensor time
@@ -90,6 +93,60 @@ static volatile LONG g_gyro_auto = 1;
 static volatile LONG g_rumble[SDL_PADS_MAX];
 #define RUMBLE_MS   2000
 #define RUMBLE_KEEP 1000
+
+/* The light bar the title wants on pad n (a DualSense's or a DualShock 4's): LIGHT_ON | 0xRRGGBB, or 0 for the pad's
+ * own player colour. SDL keeps no colour of its own once one is set (its PS4 / PS5 drivers stop applying the player
+ * colour), so "off" sends SDL's player colour back (light_player), and so does the way out (xbox_SdlPadsStopRumble):
+ * nothing resets a pad's light when the game closes. Sent by the SDL thread on a change only (each is a report). */
+static volatile LONG g_light[SDL_PADS_MAX];
+#define LIGHT_ON 0x01000000
+
+/* A DualSense's adaptive right trigger (the title's to-do 500): the 11 effect bytes the title wants on pad n (Sony's
+ * modes: 0x05 off, 0x21 feedback, 0x25 weapon, 0x26 vibration), handed over under g_lock and sent by SDL's thread on
+ * a change only, through SDL_SendGamepadEffect as the effects report (enable bit 0x04 = the right trigger, bytes
+ * 10-20 its effect; the left trigger left alone). Only to PS5 pads; the way out sends "off" (nothing resets it). */
+static unsigned char g_trig[SDL_PADS_MAX][11];
+
+static void trig_send(int n)
+{
+    unsigned char want[11], e[32];
+    AcquireSRWLockShared(&g_lock);
+    memcpy(want, g_trig[n], sizeof want);
+    ReleaseSRWLockShared(&g_lock);
+    if (!memcmp(want, g_pads[n].trig_sent, sizeof want))
+        return;
+    memcpy(g_pads[n].trig_sent, want, sizeof want);
+    if (SDL_GetGamepadType(g_pads[n].pad) != SDL_GAMEPAD_TYPE_PS5)
+        return;
+    memset(e, 0, sizeof e);
+    e[0] = 0x04;                        /* the right trigger's effect */
+    memcpy(e + 10, want[0] ? want : (const unsigned char *)"\x05", want[0] ? 11 : 1);
+    SDL_SendGamepadEffect(g_pads[n].pad, e, (int)sizeof e);
+}
+
+static void light_send(int n)
+{
+    static const unsigned char player[4][3] = {     /* SDL_hidapi_ps5.c's player colours (dim, as SDL sends them) */
+        { 0x00, 0x00, 0x40 }, { 0x40, 0x00, 0x00 }, { 0x00, 0x40, 0x00 }, { 0x20, 0x00, 0x20 },
+    };
+    const LONG want = InterlockedCompareExchange(&g_light[n], 0, 0);
+    SDL_PropertiesID props;
+    if (want == g_pads[n].light_sent)
+        return;
+    props = SDL_GetGamepadProperties(g_pads[n].pad);
+    if (!props || !SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false)) {
+        g_pads[n].light_sent = want;    /* no light bar: nothing to do */
+        return;
+    }
+    if (want & LIGHT_ON)
+        SDL_SetGamepadLED(g_pads[n].pad, (Uint8)(want >> 16), (Uint8)(want >> 8), (Uint8)want);
+    else {
+        int p = SDL_GetGamepadPlayerIndex(g_pads[n].pad);
+        p = p < 0 ? 0 : p & 3;
+        SDL_SetGamepadLED(g_pads[n].pad, player[p][0], player[p][1], player[p][2]);
+    }
+    g_pads[n].light_sent = want;
+}
 
 /* Only PlayStation and Nintendo Switch pads (a Switch Pro Controller, or a
  * pair of Joy-Cons, which SDL joins into one by default): an Xbox pad is
@@ -187,9 +244,19 @@ static void pad_added(SDL_JoystickID id)
     g_pads[n].id = id;
     g_pads[n].connected = TRUE;
     g_pads[n].rumble_sent = 0;
+    g_pads[n].light_sent = 0;
+    memset(g_pads[n].trig_sent, 0, sizeof(g_pads[n].trig_sent));
     memset(&g_pads[n].state, 0, sizeof(g_pads[n].state));
     snprintf(g_pads[n].name, sizeof(g_pads[n].name), "%s",
              SDL_GetGamepadName(gp) ? SDL_GetGamepadName(gp) : "");
+    {
+        SDL_GamepadType t = SDL_GetGamepadType(gp);
+        g_pads[n].kind = t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ? 1
+            : t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR
+              || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
+              || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ? 2
+            : t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE ? 0 : 3;
+    }
     g_pads[n].gyro = g_pads[n].motion != NULL;
     g_pads[n].turn[0] = g_pads[n].turn[1] = 0.0;
     g_pads[n].speed[0] = g_pads[n].speed[1] = 0.0f;
@@ -480,6 +547,8 @@ static DWORD WINAPI sdl_thread(LPVOID arg)
                 g_pads[n].rumble_sent = want;
                 g_pads[n].rumble_at = GetTickCount64();
             }
+            light_send(n);
+            trig_send(n);
             read_pad(g_pads[n].pad, &g);
             if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
                 AcquireSRWLockExclusive(&g_lock);
@@ -553,6 +622,8 @@ static void pads_tick(void)
             g_pads[n].rumble_sent = want;
             g_pads[n].rumble_at = GetTickCount64();
         }
+        light_send(n);
+        trig_send(n);
         read_pad(g_pads[n].pad, &g);
         if (memcmp(&g, &g_pads[n].state.Gamepad, sizeof(g))) {
             AcquireSRWLockExclusive(&g_lock);
@@ -674,11 +745,45 @@ int xbox_SdlPadName(int n, char *out, int size)
     return out[0] != '\0';
 }
 
+int xbox_SdlPadKind(int n)
+{
+    int k = 0;
+
+    if (n < 0 || n >= SDL_PADS_MAX)
+        return 0;
+    AcquireSRWLockShared(&g_lock);
+    if (g_pads[n].connected)
+        k = g_pads[n].kind;
+    ReleaseSRWLockShared(&g_lock);
+    return k;
+}
+
 void xbox_SdlPadRumble(int n, WORD low, WORD high)
 {
     if (n < 0 || n >= SDL_PADS_MAX)
         return;
     InterlockedExchange(&g_rumble[n], (LONG)(((ULONG)low << 16) | high));
+}
+
+void xbox_SdlPadLight(int n, int on, unsigned rgb)
+{
+    if (n < 0 || n >= SDL_PADS_MAX)
+        return;
+    InterlockedExchange(&g_light[n], on ? (LONG)(LIGHT_ON | (rgb & 0xFFFFFFu)) : 0);
+}
+
+void xbox_SdlPadTrigger(int n, const unsigned char effect[11])
+{
+    if (n < 0 || n >= SDL_PADS_MAX)
+        return;
+    AcquireSRWLockExclusive(&g_lock);
+    if (effect)
+        memcpy(g_trig[n], effect, 11);
+    else
+        memset(g_trig[n], 0, 11);
+    if (effect && !g_trig[n][0])
+        g_trig[n][0] = 0x05;            /* "off" is 0x05, never 0 (0 = nothing sent yet) */
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 /* Called on the way out, from whichever thread ends the process; SDL's
@@ -691,6 +796,14 @@ void xbox_SdlPadsStopRumble(void)
         InterlockedExchange(&g_rumble[n], 0);
         if (g_pads[n].pad && g_pads[n].rumble_sent)
             SDL_RumbleGamepad(g_pads[n].pad, 0, 0, 0);
+        InterlockedExchange(&g_light[n], 0);    /* the pad's own player colour back (to-do 499) */
+        if (g_pads[n].pad && g_pads[n].light_sent)
+            light_send(n);
+        if (g_pads[n].pad && g_pads[n].trig_sent[0] && g_pads[n].trig_sent[0] != 0x05) {   /* to-do 500 */
+            static const unsigned char off[11] = { 0x05 };
+            xbox_SdlPadTrigger(n, off);
+            trig_send(n);
+        }
     }
 }
 
@@ -759,9 +872,18 @@ int xbox_SdlPadName(int n, char *out, int size)
         out[0] = '\0';
     return 0;
 }
+int xbox_SdlPadKind(int n) { (void)n; return 0; }
 void xbox_SdlPadRumble(int n, WORD low, WORD high)
 {
     (void)n; (void)low; (void)high;
+}
+void xbox_SdlPadLight(int n, int on, unsigned rgb)
+{
+    (void)n; (void)on; (void)rgb;
+}
+void xbox_SdlPadTrigger(int n, const unsigned char effect[11])
+{
+    (void)n; (void)effect;
 }
 void xbox_SdlPadsStopRumble(void) {}
 int xbox_SdlPadGyroTake(int n, float *yaw, float *pitch)

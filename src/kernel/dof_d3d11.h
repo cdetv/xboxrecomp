@@ -11,10 +11,13 @@
 #if defined(XBOX_D3D11)
 
 typedef struct {
-    float focus;            /* depth (0..1) in focus */
-    float range;            /* depth distance from it to the most blur */
+    float focus;            /* depth (0..1) in focus; style 2: the sharp
+                             * band's middle, a share of the picture (0 top) */
+    float range;            /* depth distance from it to the most blur;
+                             * style 2: the band's height, a share */
     float zn, zf;           /* the camera's near and far planes */
-    int   style;            /* 0 = like the title's, 1 = cinematic */
+    int   style;            /* 0 = like the title's, 1 = cinematic, 2 =
+                             * tilt-shift (by the place, not the depth) */
     float max_blur;         /* the most blur, in guest pixels (radius) */
 } DofParams;
 

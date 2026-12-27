@@ -6,19 +6,20 @@
  * subfolders, named by the title's namer or by hash) and the base folder
  * (its PNGs right in it, by hash), every hash kept from the highest one
  * (the first pack; the base folder last). Each PNG is decoded (WIC) the
- * first time its hash comes up, then kept: a texture the title evicts and
- * loads again goes back up without touching the file. A new pack list
- * (tex_replace_set_packs after the first texture) is listed again by the
- * back end between two frames (tex_replace_reload), every decoded picture
- * freed; files added while the game runs are seen from then.
- * ponytail: decoded pixels are freed only on a new list; a pack bigger than
- * memory would need an LRU here.
+ * first time its hash comes up, or ahead of that on threads of its own
+ * (tex_replace_prefetch), then kept up to a budget: a texture the title
+ * evicts and loads again goes back up without touching the file
+ * (tex_replace_pool.inc). A new pack list (tex_replace_set_packs after the
+ * first texture) is listed again by the back end between two frames
+ * (tex_replace_reload); a decoded picture stays when its file is the same.
+ * Files added or changed while the game runs are seen from then.
  */
 #include "tex_replace.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* With the GPU renderer, its only user (XBOX_D3D11: src/kernel/CMakeLists.txt).
  * The PNGs are decoded by WIC, Windows only; Linux's twin is
@@ -34,9 +35,8 @@ typedef struct {
     int      prio;                      /* 0 = the first pack; the base folder last */
     int      seq;                       /* found order: the first wins in one folder */
     WCHAR    path[MAX_PATH];
-    uint32_t *px;                       /* decoded on first find */
-    uint32_t w, h;
-    int      failed;                    /* could not be read: said once */
+    uint64_t stamp;                     /* the file's date and size; 0 = none known */
+    struct Pic *pic;                    /* its decoded picture (tex_replace_pool.inc) */
 } Replacement;
 
 static int          s_init;
@@ -56,13 +56,31 @@ static int             s_nwant;
 static volatile LONG   s_want_new;          /* s_want not taken yet */
 static TexReplaceNamer s_namer;
 static void           *s_namer_ctx;
+/* tex_replace_set_files' single PNGs: asked for (under s_want_lock) and
+ * listed. */
+#define MAX_FILES 64
+typedef struct {
+    uint64_t hash;
+    WCHAR    path[MAX_PATH];
+} OneFile;
+static OneFile         s_wfile[MAX_FILES], s_file[MAX_FILES];
+static int             s_nwfile, s_nfile;
+static volatile LONG   s_wfile_new;         /* s_wfile (or the layers' list) not taken yet */
+/* tex_replace_set_layers' PNGs: tex_replace_layers.inc, included below. */
+static void layers_take(void);
+static void laid_free(void);
+static int layers_listed(void);
+/* The decoded pictures: tex_replace_pool.inc, included below. */
+static volatile LONG   s_ahead_new;         /* tex_replace_prefetch's list not taken yet */
+static void ahead_take(void);
+static void pool_relisted(void);
 
 #define DUMPED_SLOTS 65536              /* hashes dumped so far (0 = empty) */
 static uint64_t    *s_dumped;
 static int          s_ndumped;
 
 static __declspec(thread) int t_com;
-static IWICImagingFactory *s_wic;
+static __declspec(thread) IWICImagingFactory *s_wic;     /* each decoding thread its own */
 
 static IWICImagingFactory *wic(void)
 {
@@ -141,6 +159,12 @@ static Replacement *add_rep(uint64_t hash, int prio, const WCHAR *path)
     return r;
 }
 
+/* A file's date and size, from a folder's listing (free there). */
+static uint64_t stamp_of(FILETIME t, DWORD size)
+{
+    return (((uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime) * 0x9E3779B97F4A7C15ull) ^ size;
+}
+
 /* The base folder: its PNGs right in it, named by hash. */
 static void scan(const WCHAR *dir, int prio)
 {
@@ -161,8 +185,12 @@ static void scan(const WCHAR *dir, int prio)
             continue;
         if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, fd.cFileName) < 0)
             continue;
-        if (!add_rep(h, prio, path))
-            break;
+        {
+            Replacement *r = add_rep(h, prio, path);
+            if (!r)
+                break;
+            r->stamp = stamp_of(fd.ftLastWriteTime, fd.nFileSizeLow);
+        }
         n++;
     } while (FindNextFileW(f, &fd));
     FindClose(f);
@@ -178,6 +206,77 @@ static int is_png(const WCHAR *name)
 {
     size_t n = wcslen(name);
     return n > 4 && !_wcsicmp(name + n - 4, L".png");
+}
+
+/* The title's source (tex_replace.h): files inside an archive. */
+static TexReplaceSource s_src;
+
+void tex_replace_set_source(const TexReplaceSource *src)
+{
+    if (src)
+        s_src = *src;
+    else
+        memset(&s_src, 0, sizeof s_src);
+}
+
+typedef struct {
+    const WCHAR *root;
+    int          prio;
+    PackCount   *c;
+} SrcList;
+
+/* One file of a pack the source listed: as scan_pack takes a file. */
+static void src_each(const char *rel, void *each_ctx)
+{
+    SrcList *l = (SrcList *)each_ctx;
+    WCHAR sub[MAX_PATH], full[MAX_PATH], *q, *name;
+    uint64_t h = 0;
+
+    if (!MultiByteToWideChar(CP_UTF8, 0, rel, -1, sub, MAX_PATH)) {
+        l->c->too_long++;
+        return;
+    }
+    for (name = sub, q = sub; *q; q++) {
+        if (*q == L'/')
+            *q = L'\\';
+        if (*q == L'\\')
+            name = q + 1;
+    }
+    if (!is_png(name))
+        return;
+    if (_snwprintf_s(full, MAX_PATH, _TRUNCATE, L"%s\\%s", l->root, sub) < 0) {
+        l->c->too_long++;
+        return;
+    }
+    if (s_namer) {
+        char u[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, sub, -1, u, (int)sizeof u, NULL, NULL))
+            h = s_namer(u, s_namer_ctx);
+    }
+    if (!h)
+        h = name_hash(name);
+    if (!h) {
+        if (!l->c->unmatched++)
+            wcscpy_s(l->c->first_unmatched, MAX_PATH, sub);
+        return;
+    }
+    if (add_rep(h, l->prio, full))
+        l->c->found++;
+}
+
+/* 1 when the pack is the source's (listed into s_rep). */
+static int src_list(const WCHAR *root, int prio, PackCount *c)
+{
+    char u[MAX_PATH * 3];
+    SrcList l;
+
+    if (!s_src.list
+        || !WideCharToMultiByte(CP_UTF8, 0, root, -1, u, (int)sizeof u, NULL, NULL))
+        return 0;
+    l.root = root;
+    l.prio = prio;
+    l.c = c;
+    return s_src.list(u, src_each, &l, s_src.ctx) != 0;
 }
 
 /* One pack: every PNG below root (rel = the folder inside it, "" at the
@@ -225,8 +324,13 @@ static void scan_pack(const WCHAR *root, const WCHAR *rel, int prio, int depth,
                 wcscpy_s(c->first_unmatched, MAX_PATH, sub);
             continue;
         }
-        if (add_rep(h, prio, full))
-            c->found++;
+        {
+            Replacement *r = add_rep(h, prio, full);
+            if (r) {
+                r->stamp = stamp_of(fd.ftLastWriteTime, fd.nFileSizeLow);
+                c->found++;
+            }
+        }
     } while (FindNextFileW(f, &fd));
     FindClose(f);
 }
@@ -248,7 +352,7 @@ static void finish(void)
         j++;
     }
     s_nrep = j;
-    if (s_npack)
+    if (s_npack || s_nfile)
         fprintf(stderr, "[TEXREP] %d texture(s) replaced; %d PNG(s) left out for one "
                 "higher up that replaces the same texture\n", s_nrep, hidden);
 }
@@ -283,6 +387,39 @@ int tex_replace_set_packs(const char *const *dirs, int n)
     return 1;
 }
 
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n)
+{
+    int i, k = 0;
+
+    AcquireSRWLockExclusive(&s_want_lock);
+    for (i = 0; i < n && k < MAX_FILES; i++) {
+        if (!hashes[i] || !paths[i])
+            continue;
+        s_wfile[k].hash = hashes[i];
+        to_wide_dir(paths[i], s_wfile[k].path);
+        k++;
+    }
+    s_nwfile = k;
+    InterlockedExchange(&s_wfile_new, 1);
+    ReleaseSRWLockExclusive(&s_want_lock);
+}
+
+/* 1 when the single files are other ones than before (not only the layers). */
+static int take_files(void)
+{
+    int changed = 0;
+    if (!s_wfile_new)
+        return 0;
+    AcquireSRWLockExclusive(&s_want_lock);
+    changed = s_nfile != s_nwfile || memcmp(s_file, s_wfile, (size_t)s_nfile * sizeof *s_file);
+    memcpy(s_file, s_wfile, sizeof s_file);
+    s_nfile = s_nwfile;
+    layers_take();
+    InterlockedExchange(&s_wfile_new, 0);
+    ReleaseSRWLockExclusive(&s_want_lock);
+    return changed;
+}
+
 /* The list tex_replace_set_packs left, if there is one, becomes the packs
  * listed. 1 when it did. */
 static int take_wanted(void)
@@ -308,15 +445,23 @@ static void list_all(void)
 {
     const char *e;
     int i;
+    for (i = 0; i < s_nfile; i++)       /* the single PNGs above every pack */
+        add_rep(s_file[i].hash, -1, s_file[i].path);
+    if (s_nfile)
+        fprintf(stderr, "[TEXREP] %d single PNG(s) above the packs (the first: %S)\n",
+                s_nfile, s_file[0].path);
     for (i = 0; i < s_npack; i++) {
         DWORD a = GetFileAttributesW(s_pack[i]);
         PackCount c;
-        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        memset(&c, 0, sizeof c);
+        if (src_list(s_pack[i], i, &c)) {
+            ;                           /* inside the title's archive */
+        } else if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
             fprintf(stderr, "[TEXREP] pack %S: no such folder\n", s_pack[i]);
             continue;
+        } else {
+            scan_pack(s_pack[i], L"", i, 0, &c);
         }
-        memset(&c, 0, sizeof c);
-        scan_pack(s_pack[i], L"", i, 0, &c);
         fprintf(stderr, "[TEXREP] pack %S: %d replacement texture(s)", s_pack[i], c.found);
         if (c.unmatched)
             fprintf(stderr, "; %d PNG(s) named after no texture (the first: %S)",
@@ -341,6 +486,7 @@ static void init(void)
         return;
     s_init = 1;
     take_wanted();
+    take_files();
     list_all();
     e = getenv("RECOMP_TEX_HASH_DUMP");
     if (e && *e) {
@@ -355,23 +501,27 @@ static void init(void)
 int tex_replace_active(void)
 {
     init();
-    return s_nrep > 0 || s_dump;
+    return s_nrep > 0 || s_dump || layers_listed();
 }
 
 int tex_replace_reload(void)
 {
     LARGE_INTEGER t0, t1, f;
-    int i;
-    if (!s_init || !s_want_new)
+    int packs, files;
+    ahead_take();
+    if (!s_init || (!s_want_new && !s_wfile_new))
         return 0;                       /* not listed yet: init takes the list */
     QueryPerformanceCounter(&t0);
-    take_wanted();
-    for (i = 0; i < s_nrep; i++)
-        free(s_rep[i].px);
+    packs = take_wanted();
+    files = take_files();
+    laid_free();                        /* a pack's picture under them may be another now */
+    if (!packs && !files)
+        return 1;                       /* only the layers: the folders are as listed */
     s_nrep = 0;
     fprintf(stderr, "[TEXREP] new pack list (%d pack(s)): listing the folders again\n",
             s_npack);
     list_all();
+    pool_relisted();
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&f);
     fprintf(stderr, "[TEXREP] %d texture(s) replaced now (listed in %.0f ms)\n", s_nrep,
@@ -379,20 +529,46 @@ int tex_replace_reload(void)
     return 1;
 }
 
-/* Decode r's PNG into B8G8R8A8 rows. 1 on success. */
-static int decode(Replacement *r)
+typedef struct {
+    WCHAR     path[MAX_PATH];
+    uint32_t *px;
+    uint32_t  w, h;
+} Decoded;
+
+/* Decode r's PNG into B8G8R8A8 rows. 1 on success. On any thread. */
+static int decode(Decoded *r)
 {
     IWICImagingFactory *f = wic();
     IWICBitmapDecoder *dec = NULL;
     IWICBitmapFrameDecode *fr = NULL;
     IWICBitmapSource *conv = NULL;
+    IWICStream *st = NULL;
+    void *mem = NULL;
+    size_t mem_n = 0;
     UINT w = 0, h = 0;
     HRESULT hr;
 
     if (!f)
         return 0;
-    hr = IWICImagingFactory_CreateDecoderFromFilename(f, r->path, NULL,
-            GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    if (s_src.read) {                   /* a file inside the title's archive */
+        char u[MAX_PATH * 3];
+        if (WideCharToMultiByte(CP_UTF8, 0, r->path, -1, u, (int)sizeof u, NULL, NULL)
+            && s_src.read(u, &mem, &mem_n, s_src.ctx) && (!mem || mem_n > 0x7FFFFFFFu)) {
+            free(mem);
+            return 0;
+        }
+    }
+    if (mem) {
+        hr = IWICImagingFactory_CreateStream(f, &st);
+        if (SUCCEEDED(hr))
+            hr = IWICStream_InitializeFromMemory(st, (BYTE *)mem, (DWORD)mem_n);
+        if (SUCCEEDED(hr))
+            hr = IWICImagingFactory_CreateDecoderFromStream(f, (IStream *)st, NULL,
+                    WICDecodeMetadataCacheOnDemand, &dec);
+    } else {
+        hr = IWICImagingFactory_CreateDecoderFromFilename(f, r->path, NULL,
+                GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    }
     if (SUCCEEDED(hr))
         hr = IWICBitmapDecoder_GetFrame(dec, 0, &fr);
     if (SUCCEEDED(hr))
@@ -411,6 +587,8 @@ static int decode(Replacement *r)
     if (conv) IWICBitmapSource_Release(conv);
     if (fr) IWICBitmapFrameDecode_Release(fr);
     if (dec) IWICBitmapDecoder_Release(dec);
+    if (st) IWICStream_Release(st);
+    free(mem);
     if (FAILED(hr)) {
         free(r->px);
         r->px = NULL;
@@ -421,39 +599,97 @@ static int decode(Replacement *r)
     return 1;
 }
 
-const uint32_t *tex_replace_find(uint64_t hash, uint32_t *w, uint32_t *h)
+/* The layers (tex_replace.h): shared with tex_replace_posix.c. */
+static int layer_decode(const WCHAR *path, uint32_t **px, uint32_t *w, uint32_t *h)
 {
-    int lo = 0, hi;
-    Replacement *r = NULL;
-
-    init();
-    hi = s_nrep - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (s_rep[mid].hash == hash) {
-            r = &s_rep[mid];
-            break;
-        }
-        if (s_rep[mid].hash < hash)
-            lo = mid + 1;
-        else
-            hi = mid - 1;
-    }
-    if (!r || r->failed)
-        return NULL;
-    if (!r->px) {
-        if (!decode(r)) {
-            r->failed = 1;
-            fprintf(stderr, "[TEXREP] could not read %S\n", r->path);
-            return NULL;
-        }
-        fprintf(stderr, "[TEXREP] %016llX -> %S (%ux%u)\n",
-                (unsigned long long)hash, r->path, r->w, r->h);
-    }
-    *w = r->w;
-    *h = r->h;
-    return r->px;
+    Decoded r;
+    memset(&r, 0, sizeof r);
+    wcscpy_s(r.path, MAX_PATH, path);
+    if (!decode(&r))
+        return 0;
+    *px = r.px;
+    *w = r.w;
+    *h = r.h;
+    return 1;
 }
+typedef WCHAR LayerPath[MAX_PATH];
+#define LAYER_PATH          LayerPath
+#define LAYER_TO_PATH(s, o) to_wide_dir(s, o)
+#define LAYER_LOCK()        AcquireSRWLockExclusive(&s_want_lock)
+#define LAYER_UNLOCK()      ReleaseSRWLockExclusive(&s_want_lock)
+#define LAYER_SET_NEW()     InterlockedExchange(&s_wfile_new, 1)
+#define LAYER_FMT           "%S"
+#include "tex_replace_layers.inc"
+
+static SRWLOCK            s_pool_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_pool_work = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE s_pool_done = CONDITION_VARIABLE_INIT;
+static void pool_turn(void);
+
+static DWORD WINAPI pool_main(LPVOID p)
+{
+    (void)p;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;)
+        pool_turn();
+}
+
+static int pool_threads(int n)
+{
+    int i, k = 0;
+    for (i = 0; i < n; i++) {
+        HANDLE t = CreateThread(NULL, 0, pool_main, NULL, 0, NULL);
+        if (t) {
+            CloseHandle(t);
+            k++;
+        }
+    }
+    return k;
+}
+
+static int pool_cpus(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int)si.dwNumberOfProcessors;
+}
+
+static uint64_t pool_ram(void)
+{
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? m.ullTotalPhys : 0;
+}
+
+static double pool_ms(void)
+{
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* The listing's, else (a single file) asked for. */
+static uint64_t pool_stamp(const Replacement *r)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (r->stamp)
+        return r->stamp;
+    return GetFileAttributesExW(r->path, GetFileExInfoStandard, &a)
+           ? stamp_of(a.ftLastWriteTime, a.nFileSizeLow) : 0;
+}
+
+#define POOL_CHAR     WCHAR
+#define POOL_DUP(p)   _wcsdup(p)
+#define POOL_LOCK()   AcquireSRWLockExclusive(&s_pool_lock)
+#define POOL_UNLOCK() ReleaseSRWLockExclusive(&s_pool_lock)
+#define POOL_WAIT(c)  SleepConditionVariableSRW(&(c), &s_pool_lock, INFINITE, 0)
+#define POOL_WAKE(c)  WakeAllConditionVariable(&(c))
+#define POOL_WAKE1(c) WakeConditionVariable(&(c))
+#define AHEAD_SET(v)  InterlockedExchange(&s_ahead_new, (v))
+#define AHEAD_NEW()   (s_ahead_new != 0)
+#include "tex_replace_pool.inc"
+
 
 int tex_replace_dumping(void)
 {
@@ -535,6 +771,33 @@ int tex_replace_set_packs(const char *const *dirs, int n)
 {
     (void)dirs; (void)n;
     return 1;
+}
+void tex_replace_set_files(const uint64_t *hashes, const char *const *paths, int n)
+{
+    (void)hashes; (void)paths; (void)n;
+}
+void tex_replace_set_layers(const uint64_t *hashes, const char *const *paths, int n)
+{
+    (void)hashes; (void)paths; (void)n;
+}
+void tex_replace_set_editor(const uint64_t *hashes, int n, TexReplaceEditor fn, void *ctx)
+{
+    (void)hashes; (void)n; (void)fn; (void)ctx;
+}
+void tex_replace_set_source(const TexReplaceSource *src)
+{
+    (void)src;
+}
+int tex_replace_layered(uint64_t hash) { (void)hash; return 0; }
+const uint32_t *tex_replace_layers_over(uint64_t hash, const uint32_t *base, uint32_t bw,
+                                        uint32_t bh, uint32_t *w, uint32_t *h)
+{
+    (void)hash; (void)base; (void)bw; (void)bh; (void)w; (void)h;
+    return NULL;
+}
+void tex_replace_prefetch(const uint64_t *hashes, int n)
+{
+    (void)hashes; (void)n;
 }
 int tex_replace_active(void) { return 0; }
 int tex_replace_reload(void) { return 0; }

@@ -7,6 +7,7 @@
  */
 #if defined(XBOX_D3D11)
 #include "nv2a_vsh_gpu.h"
+#include "shader_pack.h"
 #include "nv2a_vsh_hlsl.h"
 #include "nv2a_vsh_lit.h"
 #include "nv2a_attr.h"
@@ -841,6 +842,8 @@ static ID3D11VertexShader *disk_add(uint64_t key, ID3D11VertexShader *vs,
 int nv2a_vsh_gpu_cache_touch(const char *path)
 {
     static int on = -1;
+    uint64_t key;
+    int kind;
     HANDLE h;
     FILETIME now;
     BOOL ok;
@@ -851,6 +854,8 @@ int nv2a_vsh_gpu_cache_touch(const char *path)
     }
     if (!on || !path || !path[0])
         return 0;
+    if (shader_pack_parse(path, &kind, &key) && shader_pack_touch(kind, key))
+        return 1;
     h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -869,15 +874,25 @@ static void cache_touch(uint64_t key)
     nv2a_vsh_gpu_cache_touch(path);
 }
 
-/* <key>.vso as a shader, or NULL (absent, unreadable or rejected). */
+/* The key's shader from vso.pack or <key>.vso, or NULL (absent, unreadable
+ * or rejected). */
 static ID3D11VertexShader *cache_load_file(uint64_t key)
 {
     char path[MAX_PATH];
     ID3D11VertexShader *vs = NULL;
     FILE *f;
     long n;
-    void *buf;
+    size_t pn;
+    void *buf = shader_pack_get(SHADER_PACK_VSO, key, &pn);
 
+    if (buf) {
+        if (FAILED(ID3D11Device_CreateVertexShader(s_dev, buf, (SIZE_T)pn,
+                                                   NULL, &vs)))
+            vs = NULL;
+        free(buf);
+        if (vs)
+            return vs;
+    }
     cache_path(path, sizeof path, key);
     if (fopen_s(&f, path, "rb") || !f)
         return NULL;
@@ -913,41 +928,72 @@ static void cache_save(uint64_t key, const void *code, size_t n)
         DeleteFileA(tmp);
 }
 
-/* Loads every <key>.vso in the folder, once, beside the compile threads. */
+/* One shader for cache_loader: 1 when it is there now. */
+static int cache_loader_one(uint64_t key)
+{
+    ID3D11VertexShader *vs;
+    int had;
+    EnterCriticalSection(&s_q_cs);
+    had = disk_find(key) != NULL;       /* a draw was first */
+    LeaveCriticalSection(&s_q_cs);
+    if (had)
+        return 1;
+    if (!(vs = cache_load_file(key)))
+        return 0;
+    EnterCriticalSection(&s_q_cs);
+    disk_add(key, vs, 0);
+    LeaveCriticalSection(&s_q_cs);
+    return 1;
+}
+
+/* Loads vso.pack and every loose <key>.vso in the folder, once, beside the
+ * compile threads; then the loose files go into the packs (shader_pack.h),
+ * not in a pre-compile pass (its clean-up goes by the files' times). */
+#define PACK_MIN 64                     /* loose files of a kind worth a new pack */
 static DWORD WINAPI cache_loader(LPVOID arg)
 {
     char pattern[MAX_PATH];
     WIN32_FIND_DATAA fd;
     HANDLE h;
-    uint32_t loaded = 0, bad = 0;
+    uint32_t loaded = 0, bad = 0, packed, i;
+    const char *tv = getenv("RECOMP_SHADER_CACHE_TOUCH");
     double t0 = now_ms();
 
     (void)arg;
+    packed = shader_pack_count(SHADER_PACK_VSO);
+    for (i = 0; i < packed; i++) {
+        if (cache_loader_one(shader_pack_key(SHADER_PACK_VSO, i)))
+            loaded++;
+        else
+            bad++;
+    }
+    shader_pack_drop_data(SHADER_PACK_VSO);
     snprintf(pattern, sizeof pattern, "%s\\*.vso", s_cache_dir);
     h = FindFirstFileA(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             unsigned long long key;
-            ID3D11VertexShader *vs;
             char end;
             if (sscanf_s(fd.cFileName, "%16llX.vs%c", &key, &end, 1) != 2
                 || end != 'o')
                 continue;
-            vs = cache_load_file((uint64_t)key);
-            if (!vs) {
+            if (cache_loader_one((uint64_t)key))
+                loaded++;
+            else
                 bad++;
-                continue;
-            }
-            EnterCriticalSection(&s_q_cs);
-            disk_add((uint64_t)key, vs, 0);
-            LeaveCriticalSection(&s_q_cs);
-            loaded++;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
-    fprintf(stderr, "[VSHGPU] shader cache: %u loaded from %s in %.0f ms"
-            "%s\n", loaded, s_cache_dir, now_ms() - t0,
+    fprintf(stderr, "[VSHGPU] shader cache: %u loaded (%u packed) from %s in"
+            " %.0f ms%s\n", loaded, packed, s_cache_dir, now_ms() - t0,
             bad ? " (some files unreadable, compiled again when seen)" : "");
+    if (!(tv && atoi(tv) != 0)) {
+        t0 = now_ms();
+        packed = shader_pack_merge(PACK_MIN);
+        if (packed)
+            fprintf(stderr, "[VSHGPU] shader cache: %u loose files packed in"
+                    " %.0f ms\n", packed, now_ms() - t0);
+    }
     return 0;
 }
 
