@@ -2393,9 +2393,29 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
 }
 
 /* The source and entry of a table entry's shader. */
+#define PS_W_TINT 0x80000000u           /* a table entry's water word: no water, NV_HOST_FX_TINT's variant */
+
+static char *ps_spec_source_tint(const PsKey *k)
+{
+    char *base = ps_spec_source(k), *src;
+    const size_t bn = base ? strlen(base) : 0;
+
+    src = base ? (char *)malloc(bn + sizeof s_hlsl_tint) : NULL;
+    if (src) {
+        memcpy(src, base, bn);
+        memcpy(src + bn, s_hlsl_tint, sizeof s_hlsl_tint);
+    }
+    free(base);
+    return src;
+}
+
 static char *ps_entry_source(const PsKey *k, uint32_t lit, uint32_t water,
                              const char **entry)
 {
+    if (water == PS_W_TINT) {
+        *entry = "ps_tint";
+        return ps_spec_source_tint(k);
+    }
     *entry = water ? "ps_water" : lit ? "ps_lit" : "ps";
     return water ? ps_spec_source_water(k, water) : ps_spec_source_lit(k, lit);
 }
@@ -2778,6 +2798,13 @@ static ID3D11PixelShader *ps_spec_water(const GpuConsts *k, uint32_t water)
 {
     static PsSpec *last;
     return water ? ps_spec_for(k, 0, water, &last) : NULL;
+}
+
+/* NV_HOST_FX_TINT's variant of k's setup, when ready. */
+static ID3D11PixelShader *ps_spec_tint(const GpuConsts *k)
+{
+    static PsSpec *last;
+    return ps_spec_for(k, 0, PS_W_TINT, &last);
 }
 
 static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
@@ -6352,6 +6379,41 @@ static int movie_fill(void)
  * (d3d_draw). Off again at every present, so a lost "off" never reaches the
  * next frame. */
 static int s_layout_on, s_layout_abs, s_layout_box;
+
+/* NV_HOST_FX_TINT: on, the wanted colour and the title's (cbuffer Tint, b8,
+ * made and written when a draw wants it). */
+static int s_tint_on, s_tint_new;
+static float s_tint[8];
+static ID3D11Buffer *s_tint_cb;
+
+static int tint_bind(void)
+{
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (!s_tint_cb) {
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = sizeof s_tint;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_tint_cb))) {
+            s_tint_cb = NULL;
+            return 0;
+        }
+        s_tint_new = 1;
+    }
+    if (s_tint_new) {
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_tint_cb,
+                                           0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+            return 0;
+        memcpy(m.pData, s_tint, sizeof s_tint);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_tint_cb, 0);
+        s_tint_new = 0;
+    }
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 8, 1, &s_tint_cb);
+    return 1;
+}
 static float s_layout_x;               /* share of the clip, or a guest x */
 
 /* Whether this batch samples a movie frame: a bound stage with a YUY2 /
@@ -10112,7 +10174,11 @@ static void d3d_draw(void)
         /* A lit batch or water (decided above, before the constants went
          * up). */
         ID3D11PixelShader *sp = water_ps ? water_ps : mask_ps ? mask_ps
-                              : lit_ps ? lit_ps : ps_spec(&k);
+                              : lit_ps ? lit_ps
+                              : s_tint_on && tint_bind() ? ps_spec_tint(&k)
+                              : NULL;
+        if (!sp)                        /* also a tinted setup still being made */
+            sp = ps_spec(&k);
         ID3D11DeviceContext_VSSetShader(s_ctx, lit_vs ? lit_vs
                                                : gvs ? gvs : s_vs, NULL, 0);
         consts_bind_vs();
@@ -11564,6 +11630,7 @@ static void d3d_debug_drain(void)
 static void d3d_present(void)
 {
     s_layout_on = 0;
+    s_tint_on = 0;
     d3d_debug_drain();
     heavy_report();
     gpu_mem_log();
@@ -12708,6 +12775,19 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_PROBE) {
         d3d_host_probe(p);
+        return;
+    }
+    if (id == NV_HOST_FX_TINT) {
+        int i;
+        s_tint_on = p[0] != 0;
+        for (i = 0; s_tint_on && i < 6; i++) {
+            const int at = i < 3 ? i : i + 1;
+            const float v = host_float(p[1 + i]);
+            if (s_tint[at] != v) {
+                s_tint[at] = v;
+                s_tint_new = 1;
+            }
+        }
         return;
     }
     if (id == NV_HOST_FX_WHO) {
