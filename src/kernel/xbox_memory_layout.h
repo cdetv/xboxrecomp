@@ -508,6 +508,8 @@ void xbox_HeapFree(uint32_t xbox_va);
  * ExQueryPoolBlockSize -- the host cannot answer either, since VirtualQuery on
  * the translated address describes the whole guest mapping.
  */
+/* A large heap block the title released: kept for its next large request (1), or left alone (0). */
+int xbox_HeapPark(uint32_t xbox_va);
 uint32_t xbox_HeapBlockSize(uint32_t xbox_va);
 
 /**
