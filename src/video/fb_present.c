@@ -842,6 +842,17 @@ static int kbm_button(HWND h, UINT m, WPARAM w)
     return 1;
 }
 
+/* Closing the window: the process ends within this time whatever a pad's driver does (its rumble is stopped first). */
+#define FB_CLOSE_MS 1500
+
+static DWORD WINAPI close_deadline(LPVOID unused)
+{
+    (void)unused;
+    Sleep(FB_CLOSE_MS);
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     /* Before the hook: a menu that takes the click (click-through, as in
@@ -862,11 +873,16 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         /* The X button or Alt+F4: quit, as the title's own quit does
          * (HalReturnToFirmware). Only closing the window left the game
          * running with nothing on screen. File writes go straight through
-         * WriteFile, so nothing written so far is lost. */
+         * WriteFile, so nothing written so far is lost.
+         * Not ExitProcess: it stops the other threads where they stand and
+         * then runs every DLL's clean-up, which waits for good when one of
+         * them held a lock (seen as a frozen window, closed while the
+         * opening played). There is nothing in that clean-up we need. */
         fprintf(stderr, "[EXIT] window closed\n");
         fflush(stderr);
+        CloseHandle(CreateThread(NULL, 0, close_deadline, NULL, 0, NULL));
         xbox_InputStopRumble();         /* motors outlive the process */
-        ExitProcess(0);
+        TerminateProcess(GetCurrentProcess(), 0);
         return 0;
     case WM_DESTROY:
         InterlockedExchange(&s_fb_running, 0);
