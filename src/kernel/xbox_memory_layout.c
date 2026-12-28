@@ -4499,6 +4499,81 @@ uint32_t xbox_ContiguousAllocatedBytes(void)
 
 static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment);
 
+/* Large blocks the title released (NtFreeVirtualMemory), kept for its next large
+ * requests. Without RECOMP_HEAP_RECLAIM such a release did nothing, so a title
+ * that takes a level's packages this way lost them with every load (Conker: 6 MB
+ * a multiplayer match, the heap full at the fifth). Only requests of HEAP_PARK_MIN
+ * and more look here, so every other allocation lands exactly where it did before.
+ * A block released since the last large request was served waits one round: two
+ * levels in a row never get the same address, by which a port may know the new one
+ * from the old, and what still points into the old one reads what was there.
+ * RECOMP_HEAP_PARK=0 turns it off. */
+#define HEAP_PARK_MIN  (64u * 1024u)
+#define HEAP_PARK_MAX  1024
+static struct { uint32_t addr, size; int round; } g_heap_parked[HEAP_PARK_MAX];
+static int g_heap_nparked;
+static int g_heap_round, g_heap_round_used;    /* counts the releases that follow a large request */
+
+static int heap_park_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_HEAP_PARK");
+        on = !(e && *e == '0') && !xbox_HeapReclaimEnabled();
+    }
+    return on;
+}
+
+/* 1 = the block at this address (its start) is large and now waits for a new owner. */
+int xbox_HeapPark(uint32_t xbox_va)
+{
+    int i, done = 0;
+    if (!xbox_va || !heap_park_on())
+        return 0;
+    AcquireSRWLockExclusive(&g_heap_lock);
+    for (i = 0; i < g_heap_block_count; i++)
+        if (g_heap_blocks[i].addr == xbox_va && !g_heap_blocks[i].free)
+            break;
+    if (i < g_heap_block_count && g_heap_blocks[i].size >= HEAP_PARK_MIN && g_heap_nparked < HEAP_PARK_MAX) {
+        int k;
+        for (k = 0; k < g_heap_nparked && g_heap_parked[k].addr != xbox_va; k++)
+            ;
+        if (k == g_heap_nparked) {
+            if (g_heap_round_used) {
+                g_heap_round_used = 0;
+                g_heap_round++;
+            }
+            g_heap_parked[k].round = g_heap_round;
+            g_heap_parked[k].addr = xbox_va;
+            g_heap_parked[k].size = g_heap_blocks[i].size;
+            g_heap_nparked++;
+        }
+        done = 1;
+    }
+    ReleaseSRWLockExclusive(&g_heap_lock);
+    return done;
+}
+
+/* The smallest parked block that holds the request; one more than twice as large only when `any`. */
+static uint32_t heap_park_take(uint32_t size, uint32_t alignment, int any)
+{
+    int i, best = -1;
+    uint32_t r;
+    if (size < HEAP_PARK_MIN)
+        return 0;
+    g_heap_round_used = 1;
+    for (i = 0; i < g_heap_nparked; i++)
+        if ((any || g_heap_parked[i].round != g_heap_round) && g_heap_parked[i].size >= size && !(g_heap_parked[i].addr & (alignment - 1)) && (any || g_heap_parked[i].size / 2 <= size)
+            && (best < 0 || g_heap_parked[i].size < g_heap_parked[best].size))
+            best = i;
+    if (best < 0)
+        return 0;
+    r = g_heap_parked[best].addr;
+    g_heap_parked[best] = g_heap_parked[--g_heap_nparked];
+    memset((void *)((uintptr_t)r + g_memory_offset), 0, size);
+    return r;
+}
+
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
 {
     uint32_t r;
@@ -4507,6 +4582,54 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
     r = heap_alloc_locked(size, alignment);
     ReleaseSRWLockExclusive(&g_heap_lock);
     return r;
+}
+
+static int heap_parked_at(uint32_t addr)
+{
+    int k;
+    for (k = 0; k < g_heap_nparked; k++)
+        if (g_heap_parked[k].addr == addr)
+            return k;
+    return -1;
+}
+
+/* The heap is full and no parked block is large enough: neighbours that are all parked, joined into one (the first keeps the block's place in the table).
+ * Blocks are recorded in address order; a gap of less than a page between two is what the next one's alignment left. */
+static uint32_t heap_park_join(uint32_t size, uint32_t alignment)
+{
+    int i, j, k, from = -1;
+    uint32_t end = 0;
+    if (size < HEAP_PARK_MIN)
+        return 0;
+    for (i = 0; i < g_heap_block_count; i++) {
+        const uint32_t at = g_heap_blocks[i].addr;
+        if (!g_heap_blocks[i].size)
+            continue;
+        if (g_heap_blocks[i].free || heap_parked_at(at) < 0 || (from >= 0 && at - end >= 0x1000u))
+            from = -1;
+        if (g_heap_blocks[i].free || heap_parked_at(at) < 0)
+            continue;
+        if (from < 0) {
+            if (at & (alignment - 1))
+                continue;
+            from = i;
+        }
+        end = at + g_heap_blocks[i].size;
+        if (end - g_heap_blocks[from].addr < size)
+            continue;
+        for (j = from; j <= i; j++) {
+            if (!g_heap_blocks[j].size)
+                continue;
+            k = heap_parked_at(g_heap_blocks[j].addr);
+            g_heap_parked[k] = g_heap_parked[--g_heap_nparked];
+            if (j != from)
+                g_heap_blocks[j].addr = g_heap_blocks[j].size = 0;
+        }
+        g_heap_blocks[from].size = end - g_heap_blocks[from].addr;
+        memset((void *)((uintptr_t)g_heap_blocks[from].addr + g_memory_offset), 0, size);
+        return g_heap_blocks[from].addr;
+    }
+    return 0;
 }
 
 static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
@@ -4549,10 +4672,18 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
         }
     }
 
+    if ((result = heap_park_take(size, alignment, 0)) != 0)
+        return result;
+
     /* Align the next pointer */
     result = (g_heap_next + alignment - 1) & ~(alignment - 1);
 
     if (result + size > XBOX_HEAP_TOP) {
+        uint32_t kept = heap_park_take(size, alignment, 1);
+        if (!kept)
+            kept = heap_park_join(size, alignment);
+        if (kept)
+            return kept;
         fprintf(stderr, "xbox_HeapAlloc: out of memory (requested %u, used %u/%u)\n",
                 size, g_heap_next - XBOX_HEAP_BASE,
                 (unsigned)(XBOX_HEAP_TOP - XBOX_HEAP_BASE));

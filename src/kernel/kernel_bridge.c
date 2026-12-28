@@ -1216,6 +1216,13 @@ static void bridge_NtFreeVirtualMemory(void)
         }
     }
 
+    /* A large block given back whole: its memory serves the next large request. */
+    if (!xbox_HeapReclaimEnabled() && base_ptr && size_ptr && (free_type & 0x8000) && xbox_HeapPark(BRIDGE_MEM32(base_ptr))) {
+        BRIDGE_MEM32(size_ptr) = 0;
+        g_eax = 0;
+        return;
+    }
+
     /* Nothing else owns it: leave it allocated and say so, as the console
      * would for an address it does not know. This used to hand the guest
      * slots to xbox_NtFreeVirtualMemory, which reads the guest's 32-bit
