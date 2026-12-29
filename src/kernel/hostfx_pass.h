@@ -13,6 +13,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* The view (NV_HOST_FX_EYE) as the shaders' cbuffer Eye has it
@@ -68,6 +69,24 @@ typedef struct {
     DXGI_FORMAT fmt;
 } HfxTex;
 
+/*FXDEV*/
+static inline int hfx_dev(const char *name, char **txt, const char *src, FILETIME *last)
+{
+    char path[300]; WIN32_FILE_ATTRIBUTE_DATA a; FILE *f; long n;
+    if (!getenv("FXDEV")) return 0;
+    sprintf(path, "%s/%s.hlsl", getenv("FXDEV"), name);
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) {
+        if ((f = fopen(path, "wb"))) { fwrite(src, 1, strlen(src), f); fclose(f); }
+        return 0;
+    }
+    if (!memcmp(last, &a.ftLastWriteTime, sizeof *last)) return 0;
+    if (!(f = fopen(path, "rb"))) return 0;
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    *txt = (char *)calloc(1, n + 1); fread(*txt, 1, n, f); fclose(f);
+    *last = a.ftLastWriteTime;
+    return 1;
+}
+/*FXEND*/
 static inline ID3DBlob *hfx_compile(const char *src, const char *name,
                                     const char *entry, const char *target)
 {

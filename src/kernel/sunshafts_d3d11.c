@@ -34,7 +34,8 @@ HOSTFX_VIEW_HLSL
 "    float4 work;  /* working size w, h; frame pixels a working pixel; view */\n"
 "    float4 sun;   /* its spot (0..1 over the view), w / h, reach */\n"
 "    float4 col;   /* colour; the sky's brightness that counts in full */\n"
-"    float4 opt;   /* the blur's length, 1 / the surface's size */\n"
+"    float4 opt;   /* the blur's length, 1 / the surface's size, how far the\n"
+"                     spot is off the picture (heights) */\n"
 "};\n"
 "Texture2D<float>  t_z : register(t0);\n"
 "Texture2D<float4> t_c : register(t1);\n"
@@ -51,12 +52,16 @@ HOSTFX_VIEW_HLSL
 "    float3 c = t_c.SampleLevel(s_lin, p * opt.yz, 0).rgb;\n"
 "    float l = dot(c, float3(0.299, 0.587, 0.114));\n"
 "    float2 d = (pos.xy / work.xy - sun.xy) * float2(sun.z, 1.0);\n"
-"    float r = dot(d, d) / (sun.w * sun.w);\n"
-"    return s * 0.25 * lerp(0.35, 1.0, smoothstep(0.3 * col.w, col.w, l))\n"
+"    float r = max(sqrt(dot(d, d)) - opt.w, 0.0) / sun.w;\n"
+"    r *= r;\n"
+"    return s * 0.25 * lerp(0.6, 1.0, smoothstep(0.3 * col.w, col.w, l))\n"
 "           / ((1.0 + r) * sqrt(1.0 + r));\n"
 "}\n"
 "float ps_blur(float4 pos : SV_Position) : SV_Target {\n"
-"    float2 u = pos.xy / work.xy, s = (sun.xy - u) * opt.x / 8.0;\n"
+"    float2 u = pos.xy / work.xy, s = sun.xy - u;\n"
+/* Not past the picture's edge: beyond it nothing is known. */
+"    float2 e = (step(0.0, s) - u) / (abs(s) < 1e-4 ? 1e-4 : s);\n"
+"    s *= saturate(min(1.0, min(abs(e.x), abs(e.y)) / 0.85)) * opt.x / 8.0;\n"
 "    float sum = 0.0;\n"
 "    [unroll] for (int i = 0; i < 8; i++)\n"
 "        sum += t_m.SampleLevel(s_lin, u + s * i, 0);\n"
@@ -74,7 +79,7 @@ HOSTFX_VIEW_HLSL
 "    float n = frac(52.9829189 * frac(dot(pos.xy,\n"
 "                                         float2(0.06711056, 0.00583715))));\n"
 /* The low end pressed down: beams, not a haze over everything. */
-"    v = v * v / (v + 0.18) * lerp(1.0, 0.45, sky(pos.xy));\n"
+"    v = 2.6 * v * v / (v + 0.25) * lerp(1.0, 0.35, sky(pos.xy));\n"
 "    return float4(max(col.rgb * v + (n - 0.5) / 255.0 * (v > 0.0), 0.0), 0);\n"
 "}\n";
 
@@ -83,19 +88,22 @@ static ID3D11PixelShader *s_mask_ps, *s_blur_ps, *s_add_ps;
 static ID3D11BlendState *s_bs;
 static HfxTex s_a, s_b;
 static int s_tried;
+static char *s_dev_txt; static FILETIME s_dev_t; /*FXDEV*/
+#define SRC (s_dev_txt ? s_dev_txt : s_hlsl)
 
 static int setup(ID3D11Device *dev)
 {
     static const char name[] = "sunshafts_d3d11";
 
+    if (hfx_dev("shafts", &s_dev_txt, s_hlsl, &s_dev_t)) s_tried = s_c.tried = 0; /*FXDEV*/
     if (s_tried)
         return s_add_ps != NULL;
     s_tried = 1;
-    if (!hfx_common(dev, &s_c, s_hlsl, name, 80)
+    if (!hfx_common(dev, &s_c, SRC, name, 80)
         || !hfx_blend(dev, D3D11_BLEND_INV_SRC_COLOR, &s_bs)
-        || !hfx_ps(dev, s_hlsl, name, "ps_mask", &s_mask_ps)
-        || !hfx_ps(dev, s_hlsl, name, "ps_blur", &s_blur_ps)
-        || !hfx_ps(dev, s_hlsl, name, "ps_add", &s_add_ps)) {
+        || !hfx_ps(dev, SRC, name, "ps_mask", &s_mask_ps)
+        || !hfx_ps(dev, SRC, name, "ps_blur", &s_blur_ps)
+        || !hfx_ps(dev, SRC, name, "ps_add", &s_add_ps)) {
         fprintf(stderr, "[GPU] sun shafts: could not be set up; not drawn%c",
                 10);
         s_add_ps = NULL;
@@ -105,9 +113,11 @@ static int setup(ID3D11Device *dev)
 }
 
 /* The sun's spot over the view (0..1 inside it) and how strong its beams are
- * for that: all of it in view, none from 0.65 views outside, and none as it
+ * for that: all of it in view, none from 1.6 views outside (*out: how far, in
+ * heights), and none as it
  * comes round to the side (the camera's angle to it), so nothing jumps. */
-static float sun_spot(const HfxEye *e, const float to[3], float spot[2])
+static float sun_spot(const HfxEye *e, const float to[3], float spot[2],
+                      float *out)
 {
     float c[3], len, ox, oy, off, side;
 
@@ -121,7 +131,8 @@ static float sun_spot(const HfxEye *e, const float to[3], float spot[2])
     ox = spot[0] < 0.0f ? -spot[0] : spot[0] > 1.0f ? spot[0] - 1.0f : 0.0f;
     oy = spot[1] < 0.0f ? -spot[1] : spot[1] > 1.0f ? spot[1] - 1.0f : 0.0f;
     ox *= e->w / e->h;
-    off = 1.0f - sqrtf(ox * ox + oy * oy) / 0.65f;
+    *out = sqrtf(ox * ox + oy * oy);
+    off = 1.0f - *out / 1.6f;
     side = (c[2] / len - 0.02f) / 0.3f;
     off = off < 0.0f ? 0.0f : off;
     side = side < 0.0f ? 0.0f : side > 1.0f ? 1.0f : side;
@@ -137,7 +148,7 @@ int sunshafts_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     const UINT w = (UINT)eye->w, h = (UINT)eye->h;
     const int view = (p->flags & NV_HOST_SHAFTS_VIEW) != 0;
     ID3D11ShaderResourceView *in[3];
-    float k[20], spot[2] = { 0.0f, 0.0f }, fade;
+    float k[20], spot[2] = { 0.0f, 0.0f }, fade, out = 0.0f;
     UINT scale, ww, wh;
     int i;
 
@@ -145,7 +156,7 @@ int sunshafts_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     if (!rtv || !srv || !depth || w < 16 || h < 16 || !tw || !th
         || !setup(dev))
         return 0;
-    fade = sun_spot(eye, p->to_sun, spot);
+    fade = sun_spot(eye, p->to_sun, spot, &out);
     if (!(fade > 0.004f))
         return 1;
     scale = (h + 719) / 720;
@@ -172,7 +183,7 @@ int sunshafts_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     k[15] = p->bright > 0.05f ? p->bright : 0.05f;
     k[17] = 1.0f / (float)tw;
     k[18] = 1.0f / (float)th;
-    k[19] = 0.0f;
+    k[19] = out;
 
     in[0] = depth;
     in[1] = srv;

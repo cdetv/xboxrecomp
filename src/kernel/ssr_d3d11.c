@@ -147,6 +147,8 @@ static ID3D11PixelShader *s_trace_ps, *s_apply_ps;
 static ID3D11BlendState *s_bs;
 static HfxTex s_mask, s_r;
 static int s_tried;
+static char *s_dev_txt; static FILETIME s_dev_t; /*FXDEV*/
+#define SRC (s_dev_txt ? s_dev_txt : s_hlsl)
 
 HfxTex *ssr_mask(ID3D11Device *dev, UINT tw, UINT th)
 {
@@ -159,13 +161,14 @@ static int setup(ID3D11Device *dev)
 {
     static const char name[] = "ssr_d3d11";
 
+    if (hfx_dev("ssr", &s_dev_txt, s_hlsl, &s_dev_t)) s_tried = s_c.tried = 0; /*FXDEV*/
     if (s_tried)
         return s_apply_ps != NULL;
     s_tried = 1;
-    if (!hfx_common(dev, &s_c, s_hlsl, name, 64)
+    if (!hfx_common(dev, &s_c, SRC, name, 64)
         || !hfx_blend(dev, D3D11_BLEND_INV_SRC_ALPHA, &s_bs)
-        || !hfx_ps(dev, s_hlsl, name, "ps_trace", &s_trace_ps)
-        || !hfx_ps(dev, s_hlsl, name, "ps_apply", &s_apply_ps)) {
+        || !hfx_ps(dev, SRC, name, "ps_trace", &s_trace_ps)
+        || !hfx_ps(dev, SRC, name, "ps_apply", &s_apply_ps)) {
         fprintf(stderr, "[GPU] reflections: could not be set up; not drawn%c",
                 10);
         s_apply_ps = NULL;
