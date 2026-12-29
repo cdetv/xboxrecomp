@@ -16,8 +16,8 @@
  *              the ground as the ground is, also between the 64 points, and
  *              on the feet of whoever stands on it
  *
- * Added to the frame, with a small share taken off what is behind, so that a
- * yellow or white ring still shows on snow and bright sand. Never thinner than
+ * Laid over the frame, what is behind it dimmed where it is bright: only added,
+ * it was nearly gone on sunlit snow (the game doubles that). Never thinner than
  * a pixel far away. The time only moves a slow pulse and a slow drift.
  */
 #include "ring_d3d11.h"
@@ -105,7 +105,7 @@ HOSTFX_EYE_HLSL
 "    }\n"
 "    float s = (0.80 * w + 0.90 * b) * look.y * look.z;\n"
 "    float3 c = lerp(col.rgb, float3(1, 1, 1), 0.22 * saturate(core)) * s;\n"
-"    return float4(c, saturate(0.60 * s + 0.4 * core * look.y));\n"
+"    return float4(c, saturate(1.5 * s + 0.3 * core * look.y));\n"
 "}\n";
 
 static HfxCommon s_c;

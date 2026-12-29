@@ -32,7 +32,8 @@
 #include "hostfx_view.h"
 #include "nv2a_pb_state.h"
 
-#define REACH 9000.0f                   /* how far a ray is followed (world) */
+#define REACH 9000.0f                   /* how far off water still reflects; a ray is
+                                         * followed four times as far (world) */
 
 static const char s_hlsl[] =
 HOSTFX_VIEW_HLSL
@@ -78,7 +79,7 @@ HOSTFX_EYE_HLSL
 "    if (dot(D, up) > -0.002 || far_ <= 0.0) return none;\n"
 "    R += up * max(0.01 - dot(R, up), 0.0);\n"
 "    float f = 0.02 + 0.98 * pow(saturate(1.0 - dot(-D, N)), opt.y);\n"
-"    float T = opt.z;\n"
+"    float T = opt.z * 4.0;\n"
 "    if (R.z < 0.0) T = min(T, (P.z - eye_p.x * 1.5) / -R.z);\n"
 "    if (T <= 1.0) return none;\n"
 "    float3 Q = P + R * T;\n"
@@ -98,7 +99,7 @@ HOSTFX_EYE_HLSL
 "        float t = (i + 0.3 + 0.7 * j) / work.w;\n"
 "        float s = s1 * t * (0.35 + 0.65 * t);\n"
 "        float rz = 1.0 / lerp(k0, k1, s), zs = dist_at(a + d * s);\n"
-"        float thick = 40.0 + 0.03 * rz + abs(rz - z0);\n"
+"        float thick = 8.0 + rz * (0.005 + rz * 1.5e-5) + abs(rz - z0);\n"
 "        if (rz > zs + 1.0 + 0.002 * rz && rz < zs + thick) hs = s;\n"
 "        else { s0 = s; z0 = rz; if (zs > 1e8) sk = s; }\n"
 "    }\n"
@@ -112,15 +113,22 @@ HOSTFX_EYE_HLSL
 "        }\n"
 "        q = a + d * hs;\n"
 "        hz = dist_at(q);\n"
-/* Under the surface (the bed through the water), or a jump over an edge the
- * halving fell into: not what the ray met. */
+/* Under the surface (the bed through the water): not what the ray met. A
+ * jump over an edge the halving fell into: the ray went on behind that
+ * thing, so the last sky it crossed, or without one the thing at half
+ * weight (nothing at all there leaves the picture full of holes). */
 "        float3 H = eye_ray(q) * hz;\n"
-"        if (dot(H - P, up) < -4.0) w = 0.0;\n"
 "        float rz = 1.0 / lerp(k0, k1, hs);\n"
-"        w *= saturate(2.0 - abs(rz - hz) / (30.0 + 0.02 * rz));\n"
+"        float ok = saturate(2.0 - abs(rz - hz) / (30.0 + 0.02 * rz));\n"
+"        w = 0.5 + 0.5 * ok;\n"
+"        if (dot(H - P, up) < -4.0) w = 0.0;\n"
+"        if (ok < 0.5 && sk >= 0.0 && R.z > 0.0) { q = a + d * sk; w = 1.0; }\n"
 "    } else {\n"
 "        if (dist_at(q) < 1e8) q = a + d * sk;\n"
-"        w = R.z > 0.0 && dist_at(q) > 1e8 ? 1.0 : 0.0;\n"
+/* No sky, no hit: what stands at the ray's far end, if it is farther. */
+"        float ze = dist_at(q);\n"
+"        w = R.z <= 0.0 ? 0.0 : ze > 1e8 ? 1.0\n"
+"            : 0.7 * saturate(ze / P.z - 1.5);\n"
 "    }\n"
 "    float2 b = min(q - rect.xy, rect.xy + rect.zw - q) / rect.zw;\n"
 "    w *= smoothstep(0.0, 0.10, b.x) * smoothstep(0.0, 0.14, b.y);\n"
