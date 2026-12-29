@@ -6,7 +6,7 @@
  *
  *   trace   (low: at half size) each water pixel's view ray mirrored at the
  *           surface, bent by the slope the mask holds, and followed over the
- *           picture in 16 (low) or 32 (high) steps, closer together near the
+ *           picture in 24 (low) or 48 (high) steps, closer together near the
  *           start; where it passes behind something (at most a thickness
  *           behind it, or a post would mirror as a wall) the place is halved in
  *           five times and that pixel's colour taken. A ray that meets
@@ -200,9 +200,9 @@ int ssr_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     k[4] = (float)ww;
     k[5] = (float)wh;
     k[6] = (float)scale;
-    k[7] = p->quality >= 2 ? 32.0f : 16.0f;
+    k[7] = p->quality >= 2 ? 48.0f : 24.0f;
     k[8] = p->ripple >= 0.0f ? p->ripple : 1.0f;
-    k[9] = 4.0f;
+    k[9] = 3.0f;
     k[10] = REACH;
     k[11] = p->flags & NV_HOST_REFLECT_MASK ? 1.0f
             : p->flags & NV_HOST_REFLECT_ALONE ? 2.0f : 0.0f;

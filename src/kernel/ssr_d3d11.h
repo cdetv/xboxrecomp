@@ -21,7 +21,7 @@
 HfxTex *ssr_mask(ID3D11Device *dev, UINT tw, UINT th);
 
 typedef struct {
-    int quality;                /* 1 low (half size, 16 steps), 2 high */
+    int quality;                /* 1 low (half size, 24 steps), 2 high */
     float ripple;               /* the slopes times this (1 = as marked) */
     unsigned flags;             /* NV_HOST_REFLECT_* */
 } SsrParams;

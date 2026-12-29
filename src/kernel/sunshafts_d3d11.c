@@ -54,7 +54,7 @@ HOSTFX_VIEW_HLSL
 "    float2 d = (pos.xy / work.xy - sun.xy) * float2(sun.z, 1.0);\n"
 "    float r = max(sqrt(dot(d, d)) - opt.w, 0.0) / sun.w;\n"
 "    r *= r;\n"
-"    return s * 0.25 * lerp(0.6, 1.0, smoothstep(0.3 * col.w, col.w, l))\n"
+"    return s * 0.25 * lerp(0.75, 1.0, smoothstep(0.3 * col.w, col.w, l))\n"
 "           / ((1.0 + r) * sqrt(1.0 + r));\n"
 "}\n"
 "float ps_blur(float4 pos : SV_Position) : SV_Target {\n"
@@ -79,7 +79,8 @@ HOSTFX_VIEW_HLSL
 "    float n = frac(52.9829189 * frac(dot(pos.xy,\n"
 "                                         float2(0.06711056, 0.00583715))));\n"
 /* The low end pressed down: beams, not a haze over everything. */
-"    v = 2.6 * v * v / (v + 0.25) * lerp(1.0, 0.35, sky(pos.xy));\n"
+"    v = 1.0 - exp(-4.5 * v * v / (v + 0.22));\n"
+"    v *= lerp(1.0, 0.12, sky(pos.xy));\n"
 "    return float4(max(col.rgb * v + (n - 0.5) / 255.0 * (v > 0.0), 0.0), 0);\n"
 "}\n";
 
@@ -166,6 +167,9 @@ int sunshafts_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     if (!hfx_tex(dev, &s_a, ww, wh, DXGI_FORMAT_R16_FLOAT)
         || !hfx_tex(dev, &s_b, ww, wh, DXGI_FORMAT_R16_FLOAT))
         return 0;
+    /* A sun in the picture shines on all around it: its beams are kept lower,
+     * or they are a haze; from outside only the beams themselves come in. */
+    fade *= 0.45f + 0.30f * (out < 0.5f ? out / 0.5f : 1.0f);
     k[0] = (float)x0;
     k[1] = (float)y0;
     k[2] = (float)w;
