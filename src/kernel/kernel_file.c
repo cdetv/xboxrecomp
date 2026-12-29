@@ -48,6 +48,27 @@ void (*g_xbox_file_closed)(HANDLE h);
 void (*g_xbox_file_write)(HANDLE h, unsigned long long offset, void *buf,
                           unsigned long bytes);
 
+int (*g_xbox_disk_full)(const char *doing, unsigned long long bytes);
+
+/* Whether to do a failed operation again: only when the drive is full
+ * (GetLastError() / errno, kept for the caller) and the project says so. */
+static int disk_full_again(const char *doing, unsigned long long bytes)
+{
+#ifdef _WIN32
+    const DWORD err = GetLastError();
+    int again = (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL
+                 || err == ERROR_DISK_QUOTA_EXCEEDED)
+                && g_xbox_disk_full && g_xbox_disk_full(doing, bytes);
+    SetLastError(err);
+#else
+    const int err = errno;
+    int again = (err == ENOSPC || err == EDQUOT)
+                && g_xbox_disk_full && g_xbox_disk_full(doing, bytes);
+    errno = err;
+#endif
+    return again;
+}
+
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
 static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 {
@@ -475,7 +496,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
 
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
-            CreateDirectoryW(win_path, NULL);
+            while (!CreateDirectoryW(win_path, NULL) && disk_full_again("create", 0))
+                ;
         h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
             xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)), NULL, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -484,9 +506,11 @@ NTSTATUS __stdcall xbox_NtCreateFile(
             flags_and_attrs |= FILE_FLAG_NO_BUFFERING;
         if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
             flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
-        h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
-            xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)), NULL,
-            xbox_disposition_to_win32(CreateDisposition), flags_and_attrs, NULL);
+        do
+            h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
+                xbox_share_to_win32(ShareAccess, xbox_access_to_win32(DesiredAccess)), NULL,
+                xbox_disposition_to_win32(CreateDisposition), flags_and_attrs, NULL);
+        while (h == INVALID_HANDLE_VALUE && disk_full_again("create", 0));
     }
     if (ftrace_text()) {
         const DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
@@ -618,7 +642,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset)
 {
-    DWORD bytes_written = 0;
+    DWORD bytes_written = 0, part;
     BOOL result;
     OVERLAPPED ov;
     (void)ApcRoutine; (void)ApcContext;
@@ -640,14 +664,25 @@ NTSTATUS __stdcall xbox_NtWriteFile(
             g_xbox_file_write(FileHandle, (unsigned long long)at.QuadPart, Buffer, Length);
     }
 
-    if (ByteOffset && ByteOffset->QuadPart >= 0) {
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = ByteOffset->LowPart;
-        ov.OffsetHigh = ByteOffset->HighPart;
-        result = WriteFile(FileHandle, Buffer, Length, &bytes_written, &ov);
-    } else {
-        result = WriteFile(FileHandle, Buffer, Length, &bytes_written, NULL);
-    }
+    /* Again while the drive is full and the project says so, and for the rest
+     * of a write only part of which fitted. */
+    do {
+        part = 0;
+        if (ByteOffset && ByteOffset->QuadPart >= 0) {
+            ULARGE_INTEGER at;
+            at.QuadPart = (ULONGLONG)ByteOffset->QuadPart + bytes_written;
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset = at.LowPart;
+            ov.OffsetHigh = at.HighPart;
+            result = WriteFile(FileHandle, (const char *)Buffer + bytes_written,
+                               Length - bytes_written, &part, &ov);
+        } else {
+            result = WriteFile(FileHandle, (const char *)Buffer + bytes_written,
+                               Length - bytes_written, &part, NULL);
+        }
+        bytes_written += part;
+    } while (result ? part && bytes_written < Length
+                    : disk_full_again("write", Length - bytes_written));
 
     if (result) {
         ftrace_io(FileHandle, bytes_written, 0);
@@ -798,7 +833,11 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
             LARGE_INTEGER cur, zero = {0};
             SetFilePointerEx(FileHandle, zero, &cur, FILE_CURRENT);
             SetFilePointerEx(FileHandle, info->EndOfFile, NULL, FILE_BEGIN);
-            if (!SetEndOfFile(FileHandle)) {
+            BOOL sized;
+            do
+                sized = SetEndOfFile(FileHandle);
+            while (!sized && disk_full_again("resize", (unsigned long long)info->EndOfFile.QuadPart));
+            if (!sized) {
                 xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                     "SetEndOfFile failed: size=%lld err=%u",
                     (long long)info->EndOfFile.QuadPart, GetLastError());
@@ -1338,10 +1377,13 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     int fd;
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
-            mkdir(host_path, 0755);   /* EEXIST is fine */
+            while (mkdir(host_path, 0755) != 0 && disk_full_again("create", 0))
+                ;                     /* EEXIST is fine */
         fd = open(host_path, O_RDONLY | O_DIRECTORY);
     } else {
-        fd = open(host_path, posix_open_flags(DesiredAccess, CreateDisposition), 0644);
+        do
+            fd = open(host_path, posix_open_flags(DesiredAccess, CreateDisposition), 0644);
+        while (fd < 0 && disk_full_again("create", 0));
     }
 
     if (fd < 0) {
@@ -1460,7 +1502,15 @@ NTSTATUS __stdcall xbox_NtWriteFile(
             g_xbox_file_write(FileHandle, (unsigned long long)at, Buffer, Length);
     }
 
-    ssize_t n = write(fd, Buffer, Length);
+    /* A drive that fills up takes part of a write and refuses the rest: again
+     * for the rest, as on Windows. */
+    size_t done = 0;
+    ssize_t n;
+    do {
+        n = write(fd, (const char *)Buffer + done, Length - done);
+        if (n > 0)
+            done += (size_t)n;
+    } while (n < 0 ? disk_full_again("write", Length - done) : n > 0 && done < Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1469,7 +1519,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     }
 
     IoStatusBlock->Status = STATUS_SUCCESS;
-    IoStatusBlock->Information = (ULONG_PTR)n;
+    IoStatusBlock->Information = (ULONG_PTR)done;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
 }
@@ -1596,7 +1646,11 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
         }
         case XboxFileEndOfFileInformation: {
             PXBOX_FILE_END_OF_FILE_INFORMATION info = (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
-            if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+            int sized;
+            do
+                sized = ftruncate(fd, (off_t)info->EndOfFile.QuadPart) == 0;
+            while (!sized && disk_full_again("resize", (unsigned long long)info->EndOfFile.QuadPart));
+            if (!sized)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
