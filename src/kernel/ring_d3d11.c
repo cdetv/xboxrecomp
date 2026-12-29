@@ -105,7 +105,7 @@ HOSTFX_EYE_HLSL
 "    }\n"
 "    float s = (0.80 * w + 0.90 * b) * look.y * look.z;\n"
 "    float3 c = lerp(col.rgb, float3(1, 1, 1), 0.22 * saturate(core)) * s;\n"
-"    return float4(c, saturate(1.5 * s + 0.3 * core * look.y));\n"
+"    return float4(c, saturate(0.85 * s + 0.3 * core * look.y));\n"
 "}\n";
 
 static HfxCommon s_c;
