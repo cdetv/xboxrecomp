@@ -89,22 +89,19 @@ static ID3D11PixelShader *s_mask_ps, *s_blur_ps, *s_add_ps;
 static ID3D11BlendState *s_bs;
 static HfxTex s_a, s_b;
 static int s_tried;
-static char *s_dev_txt; static FILETIME s_dev_t; /*FXDEV*/
-#define SRC (s_dev_txt ? s_dev_txt : s_hlsl)
 
 static int setup(ID3D11Device *dev)
 {
     static const char name[] = "sunshafts_d3d11";
 
-    if (hfx_dev("shafts", &s_dev_txt, s_hlsl, &s_dev_t)) s_tried = s_c.tried = 0; /*FXDEV*/
     if (s_tried)
         return s_add_ps != NULL;
     s_tried = 1;
-    if (!hfx_common(dev, &s_c, SRC, name, 80)
+    if (!hfx_common(dev, &s_c, s_hlsl, name, 80)
         || !hfx_blend(dev, D3D11_BLEND_INV_SRC_COLOR, &s_bs)
-        || !hfx_ps(dev, SRC, name, "ps_mask", &s_mask_ps)
-        || !hfx_ps(dev, SRC, name, "ps_blur", &s_blur_ps)
-        || !hfx_ps(dev, SRC, name, "ps_add", &s_add_ps)) {
+        || !hfx_ps(dev, s_hlsl, name, "ps_mask", &s_mask_ps)
+        || !hfx_ps(dev, s_hlsl, name, "ps_blur", &s_blur_ps)
+        || !hfx_ps(dev, s_hlsl, name, "ps_add", &s_add_ps)) {
         fprintf(stderr, "[GPU] sun shafts: could not be set up; not drawn%c",
                 10);
         s_add_ps = NULL;
