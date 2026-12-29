@@ -689,8 +689,8 @@ typedef struct {
  *                     and how it lies; p0 = 2: the reflections now, over the
  *                     eye's rectangle (NV_HOST_FX_EYE; none known, or no
  *                     water marked since: nothing), when the view's 3D
- *                     picture is done. p1 the quality (1 low: half size, 16
- *                     steps; 2 high: full size, 32), p2 (a float) the
+ *                     picture is done. p1 the quality (1 low: half size, 24
+ *                     steps; 2 high: full size, 48), p2 (a float) the
  *                     water's slopes times this, p3 flags
  *                     (NV_HOST_REFLECT_MASK: the marks as grey instead, a
  *                     debug view; _ALONE: the reflections alone). Without

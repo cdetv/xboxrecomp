@@ -7,12 +7,14 @@
  *
  *   mask    at about half size (at most ~720 lines): where the sky shows (the
  *           depth buffer at its far end; four spots a pixel), brighter sky
- *           counting more, less the farther from the sun's spot
+ *           counting more, less the farther from the sun's spot (from the
+ *           picture's edge on, when the spot is outside)
  *   blur    three times 8 reads towards the spot, each pass 8 times as long
  *           as the one before: as 512 reads along the line. What stands
- *           before the sky leaves its dark streak, the rest is a beam. Off
- *           the picture the edge's own pixels go on (a clamped read)
- *   add     at full size, less on the sky itself, a little noise against
+ *           before the sky leaves its dark streak, the rest is a beam. Each
+ *           line ends at the picture's edge
+ *   add     at full size, less on the sky itself and on what is close to the
+ *           camera (the light hangs in the air between), a little noise against
  *           bands; laid on as light on light (1 - (1 - a)(1 - b)), so nothing
  *           clips to flat white
  *
@@ -36,6 +38,7 @@ HOSTFX_VIEW_HLSL
 "    float4 col;   /* colour; the sky's brightness that counts in full */\n"
 "    float4 opt;   /* the blur's length, 1 / the surface's size, how far the\n"
 "                     spot is off the picture (heights) */\n"
+"    float4 cam;   /* near, far */\n"
 "};\n"
 "Texture2D<float>  t_z : register(t0);\n"
 "Texture2D<float4> t_c : register(t1);\n"
@@ -81,6 +84,10 @@ HOSTFX_VIEW_HLSL
 /* The low end pressed down: beams, not a haze over everything. */
 "    v = 1.0 - exp(-4.5 * v * v / (v + 0.22));\n"
 "    v *= lerp(1.0, 0.12, sky(pos.xy));\n"
+/* The light hangs in the air: little of it before what stands close by (the
+ * character one plays keeps his colours). */
+"    float z = hfx_dist(t_z.Load(int3(int2(pos.xy), 0)), cam.x, cam.y);\n"
+"    v *= lerp(0.35, 1.0, smoothstep(250.0, 1800.0, z));\n"
 "    return float4(max(col.rgb * v + (n - 0.5) / 255.0 * (v > 0.0), 0.0), 0);\n"
 "}\n";
 
@@ -97,7 +104,7 @@ static int setup(ID3D11Device *dev)
     if (s_tried)
         return s_add_ps != NULL;
     s_tried = 1;
-    if (!hfx_common(dev, &s_c, s_hlsl, name, 80)
+    if (!hfx_common(dev, &s_c, s_hlsl, name, 96)
         || !hfx_blend(dev, D3D11_BLEND_INV_SRC_COLOR, &s_bs)
         || !hfx_ps(dev, s_hlsl, name, "ps_mask", &s_mask_ps)
         || !hfx_ps(dev, s_hlsl, name, "ps_blur", &s_blur_ps)
@@ -146,7 +153,7 @@ int sunshafts_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     const UINT w = (UINT)eye->w, h = (UINT)eye->h;
     const int view = (p->flags & NV_HOST_SHAFTS_VIEW) != 0;
     ID3D11ShaderResourceView *in[3];
-    float k[20], spot[2] = { 0.0f, 0.0f }, fade, out = 0.0f;
+    float k[24], spot[2] = { 0.0f, 0.0f }, fade, out = 0.0f;
     UINT scale, ww, wh;
     int i;
 
@@ -185,6 +192,9 @@ int sunshafts_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     k[17] = 1.0f / (float)tw;
     k[18] = 1.0f / (float)th;
     k[19] = out;
+    k[20] = eye->zn;
+    k[21] = eye->zf;
+    k[22] = k[23] = 0.0f;
 
     in[0] = depth;
     in[1] = srv;
