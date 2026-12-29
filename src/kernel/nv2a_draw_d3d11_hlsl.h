@@ -1072,6 +1072,29 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * above it) the title's look is kept (ps), as the copy behind the surface
  * then holds what is above the water, not its bed: thinned by that "depth"
  * the surface's underside became a clear window onto the world above. */
+/* NV_HOST_FX_TINT: the setup's own shader, then its blue as another colour.
+ * How much of the title's blue a pixel holds is its blue above its red, less
+ * towards green and purple; that much of the difference between the two
+ * colours is added, so greys and whites stay and a darker or half-blended
+ * blue becomes the same shade of the new colour. A blue with more colour in
+ * it than the title's has at any shade is another one and stays. Its own piece and entry:
+ * the other shaders' source (and cached names) is untouched. */
+static const char s_hlsl_tint[] =
+"cbuffer Tint : register(b8) { float4 tint_to; float4 tint_base; };\n"
+"float4 ps_tint(V i) : SV_Target {\n"
+"  float4 o = ps(i);\n"
+"  if (tnear.x != 0.0) return o;\n"
+"  float3 c = saturate(o.rgb);\n"
+"  float d = max(c.b - c.r, 0.0), q = max(d, 0.0001);\n"
+"  float a = d * saturate(1.0 - max(c.g - c.b, 0.0) / q)\n"
+"              * saturate(1.0 - max(c.r - c.g, 0.0) / q)\n"
+"              / max(tint_base.b - tint_base.r, 0.05);\n"
+"  float own = max(tint_base.b - tint_base.r, 0.05) / max(tint_base.b, 0.05);\n"
+"  a *= saturate(1.0 - (d / max(c.b, 0.0001) - own - 0.06) / 0.12);\n"
+"  o.rgb = saturate(c + a * (tint_to.rgb - tint_base.rgb));\n"
+"  return o;\n"
+"}\n";
+
 static const char s_hlsl_water[] =
 HOSTFX_VIEW_HLSL
 "Texture2D<float> wz : register(t5);\n"
