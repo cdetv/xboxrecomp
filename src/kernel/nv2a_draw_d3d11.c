@@ -50,6 +50,9 @@
 #include "ao_d3d11.h"
 #include "mblur_d3d11.h"
 #include "caustics_d3d11.h"
+#include "ring_d3d11.h"
+#include "sunshafts_d3d11.h"
+#include "ssr_d3d11.h"
 #include "vsync_d3d11.h"
 #include "hdr_d3d11.h"
 #include "tex_replace.h"
@@ -576,6 +579,9 @@ static struct {
     uint32_t shine_draws;               /* lit draws with a wet shine */
     uint32_t caus_draws;                /* water batches with light ripples */
     uint32_t caus_passes, caus_skipped; /* NV_HOST_FX_CAUSTICS */
+    uint32_t rings_lit, shafts_drawn, refl_drawn, refl_draws, fx3_skipped;
+                                        /* NV_HOST_FX_RING, _SUNSHAFTS,
+                                         * _REFLECT (views; batches marked) */
     uint32_t eyes, rim_draws;           /* NV_HOST_FX_EYE; lit draws that
                                          * could take a rim light */
     uint32_t lit_draws, lit_waits;      /* per-pixel lit; lit programs drawn
@@ -718,12 +724,13 @@ static void ct_report(void)
  * makes slow: a big render size, see which draws fill the most. */
 enum { GT_OPAQUE, GT_BLEND, GT_COPY, GT_ZCOPY, GT_CLEAR, GT_DOF, GT_AO,
        GT_MBLUR, GT_POST, GT_OVERLAY, GT_MOVIE, GT_WATER, GT_WATERDRAW,
-       GT_RINGS, GT_N };
+       GT_RINGS, GT_RING, GT_SHAFTS, GT_REFLECT, GT_N };
 static const char *const GT_NAME[GT_N] = {
     "opaque draws", "blended draws", "surface copies", "depth reads",
     "clears", "depth of field", "ambient occlusion", "motion blur",
     "frame to screen (filters)", "menus", "movie upscaling",
-    "water copies", "clear water draws", "water ring steps"
+    "water copies", "clear water draws", "water ring steps",
+    "zone ring", "sun shafts", "reflections"
 };
 #define GT_FRAMES 4
 #define GT_MARKS  4096
@@ -2235,6 +2242,7 @@ typedef struct {
 #define WATER_W_FLOW  0x80u             /* clear water's ripples (K_FLOW) */
 #define WATER_W_RING  0x100u            /* the rings' wave sheet (K_RING) */
 #define WATER_W_CAUS  0x200u            /* light ripples on the bed (K_CAUS) */
+#define WATER_W_REFL  0x400u            /* marks for the reflections (K_REFL) */
 typedef struct {
     PsKey key;
     uint32_t lit;                       /* a lit program's variant
@@ -2363,7 +2371,8 @@ static char *ps_spec_source_lit(const PsKey *k, uint32_t lit)
  * copy through DOT_ST (WATER_W_DOT) K_WDOT, clear water with ripples
  * (WATER_W_FLOW) K_FLOW, any of them with the rings' wave sheet
  * (WATER_W_RING) K_RING, clear water with light ripples on its bed
- * (WATER_W_CAUS) K_CAUS: their code sits behind those, so clear water's
+ * (WATER_W_CAUS) K_CAUS, clear water that marks itself for the reflections
+ * (WATER_W_REFL) K_REFL: their code sits behind those, so clear water's
  * text, as the preprocessor leaves it, and its shaders' names stay as they
  * were. */
 static char *ps_spec_source_water(const PsKey *k, uint32_t water)
@@ -2380,12 +2389,13 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
         free(base);
         return NULL;
     }
-    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s%s", water,
+    at = snprintf(src, n, "#define K_WATER 0x%Xu\n%s%s%s%s%s%s", water,
                   (water & WATER_W_FLUID) ? "#define K_FLUID 1\n" : "",
                   (water & WATER_W_DOT) ? "#define K_WDOT 1\n" : "",
                   (water & WATER_W_FLOW) ? "#define K_FLOW 1\n" : "",
                   (water & WATER_W_RING) ? "#define K_RING 1\n" : "",
-                  (water & WATER_W_CAUS) ? "#define K_CAUS 1\n" : "");
+                  (water & WATER_W_CAUS) ? "#define K_CAUS 1\n" : "",
+                  (water & WATER_W_REFL) ? "#define K_REFL 1\n" : "");
     memcpy(src + at, base, bn);
     memcpy(src + at + bn, s_hlsl_water, sizeof s_hlsl_water);
     free(base);
@@ -2416,7 +2426,8 @@ static char *ps_entry_source(const PsKey *k, uint32_t lit, uint32_t water,
         *entry = "ps_tint";
         return ps_spec_source_tint(k);
     }
-    *entry = water ? "ps_water" : lit ? "ps_lit" : "ps";
+    *entry = (water & WATER_W_REFL) ? "ps_water_r" : water ? "ps_water"
+             : lit ? "ps_lit" : "ps";
     return water ? ps_spec_source_water(k, water) : ps_spec_source_lit(k, lit);
 }
 
@@ -3480,6 +3491,8 @@ static struct {
 } s_blend[GPU_BLENDS];
 static int s_blend_next;
 
+static int s_blend_marks;               /* 1: target 1 is the reflections' mask
+                                         * (written as it is), this batch */
 static ID3D11BlendState *blend_state(uint32_t bpp)
 {
     D3D11_BLEND_DESC d;
@@ -3494,7 +3507,7 @@ static ID3D11BlendState *blend_state(uint32_t bpp)
     if (g_pb.color_mask & 0x00000001u) mask |= D3D11_COLOR_WRITE_ENABLE_BLUE;
     if ((g_pb.color_mask & 0x01000000u) && bpp == 4)
         mask |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
-    key[0] = on | mask << 1;
+    key[0] = on | mask << 1 | (s_blend_marks ? 0x100u : 0u);
     key[1] = on ? g_pb.blend_sfactor : 0;
     key[2] = on ? g_pb.blend_dfactor : 0;
     key[3] = on ? g_pb.blend_equation : 0;
@@ -3511,6 +3524,16 @@ static ID3D11BlendState *blend_state(uint32_t bpp)
     rt->DestBlendAlpha = blend_factor(g_pb.blend_dfactor, 1);
     rt->BlendOpAlpha = rt->BlendOp;
     rt->RenderTargetWriteMask = (UINT8)mask;
+    if (s_blend_marks) {
+        d.IndependentBlendEnable = TRUE;
+        d.RenderTarget[1].SrcBlend = d.RenderTarget[1].SrcBlendAlpha
+                                   = D3D11_BLEND_ONE;
+        d.RenderTarget[1].DestBlend = d.RenderTarget[1].DestBlendAlpha
+                                    = D3D11_BLEND_ZERO;
+        d.RenderTarget[1].BlendOp = d.RenderTarget[1].BlendOpAlpha
+                                  = D3D11_BLEND_OP_ADD;
+        d.RenderTarget[1].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    }
     i = s_blend_next++ % GPU_BLENDS;
     if (s_blend[i].bs)
         ID3D11BlendState_Release(s_blend[i].bs);
@@ -7887,6 +7910,157 @@ static void d3d_host_caustics(const uint32_t *p)
                 (double)cp.line, (double)host_float(p[1]), 10);
 }
 
+/* The effects that need a view's eye, its colour surface and depth buffer
+ * (ring, sun shafts, reflections): the surface the current one is, its depth
+ * buffer in *zi and the eye as the effect files take it, bound at b7 too;
+ * -1: not known, or not on a frame-sized surface with a depth buffer. */
+static int eye_view(int *zi, HfxEye *e)
+{
+    const int si = surface_current();
+
+    if (si < 0 || s_surf[si].w < 320 || s_off.on || !s_eye.on
+        || s_surf[si].addr != s_eye.addr || s_eye.flips != g_pb.flips)
+        return -1;
+    *zi = zeta_current(0, s_surf[si].scaled, s_surf[si].boost, s_surf[si].tw,
+                       s_surf[si].th);
+    if (*zi < 0)
+        return -1;
+    if (!s_surf[si].srv
+        && FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                (ID3D11Resource *)s_surf[si].tex, NULL, &s_surf[si].srv))) {
+        s_surf[si].srv = NULL;
+        return -1;
+    }
+    memcpy(e->row, s_eye.row, sizeof e->row);
+    e->zn = s_eye.zn;
+    e->zf = s_eye.zf;
+    e->m00 = s_eye.m00;
+    e->m11 = s_eye.m11;
+    e->x0 = (float)to_host(s_eye.clip[0], surf_sx(si));
+    e->y0 = (float)to_host(s_eye.clip[1], surf_sy(si));
+    e->w = (float)to_host(s_eye.clip[0] + s_eye.clip[2], surf_sx(si)) - e->x0;
+    e->h = (float)to_host(s_eye.clip[1] + s_eye.clip[3], surf_sy(si)) - e->y0;
+    if (!(e->w >= 16.0f && e->h >= 16.0f && e->zn > 0.0f && e->zf > e->zn))
+        return -1;
+    eye_bind(si, 0.0f, 0.0f, 1);
+    return si;
+}
+
+/* NV_HOST_FX_RING: a ring of light on the ground (ring_d3d11.c). */
+static void d3d_host_ring(const uint32_t *p)
+{
+    RingParams rp;
+    HfxEye e;
+    const float step = host_float(p[8]);
+    int si, zi, i;
+
+    for (i = 0; i < 3; i++) {
+        rp.at[i] = host_float(p[i]);
+        rp.colour[i] = (float)((p[7] >> (16 - 8 * i)) & 0xFFu) / 255.0f;
+    }
+    rp.radius = host_float(p[3]);
+    rp.height = host_float(p[4]);
+    rp.strength = host_float(p[5]);
+    rp.time = host_float(p[6]);
+    for (i = 0; i < RING_POINTS; i++)
+        rp.ground[i] = ((float)((p[9 + i / 3] >> (10 * (i % 3))) & 0x3FFu)
+                        - 512.0f) * step;
+    si = eye_view(&zi, &e);
+    if (si < 0 || !ring_draw(s_dev, s_ctx, s_surf[si].rtv, s_zeta[zi].srv_z,
+                             &e, &rp)) {
+        s_stat.fx3_skipped++;
+        return;
+    }
+    s_stat.rings_lit++;
+    gt_mark(GT_RING, GT_KEYS);
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host ring of light on %08X at %.0f %.0f"
+                " %.0f, radius %.0f, colour %06X%c", s_surf[si].addr,
+                (double)rp.at[0], (double)rp.at[1], (double)rp.at[2],
+                (double)rp.radius, p[7], 10);
+}
+
+/* NV_HOST_FX_SUNSHAFTS (sunshafts_d3d11.c). */
+static void d3d_host_sunshafts(const uint32_t *p)
+{
+    SunShaftsParams sp;
+    HfxEye e;
+    int si, zi, i, drawn = 0;
+
+    for (i = 0; i < 3; i++) {
+        sp.to_sun[i] = host_float(p[i]);
+        sp.colour[i] = host_float(p[3 + i]);
+    }
+    sp.bright = host_float(p[6]);
+    sp.flags = p[7];
+    si = eye_view(&zi, &e);
+    if (si < 0 || !sunshafts_draw(s_dev, s_ctx, s_surf[si].rtv,
+                                  s_surf[si].srv, s_zeta[zi].srv_z,
+                                  s_surf[si].tw, s_surf[si].th, &e, &sp,
+                                  &drawn)) {
+        s_stat.fx3_skipped++;
+        return;
+    }
+    s_stat.shafts_drawn += (uint32_t)drawn;
+    gt_mark(GT_SHAFTS, GT_KEYS);
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host sun shafts on %08X%s%c",
+                s_surf[si].addr, drawn ? "" : ": the sun is out of view", 10);
+}
+
+/* NV_HOST_FX_REFLECT (ssr_d3d11.c): the view's clear water marked from here
+ * on (p0 1), the reflections drawn (p0 2). */
+static struct {
+    int on;                             /* marking */
+    uint32_t addr, flips;               /* the surface, the frame */
+    uint32_t batches;                   /* marked since */
+    HfxTex *mask;
+} s_refl;
+
+static void d3d_host_reflect(const uint32_t *p)
+{
+    static const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    SsrParams rp;
+    HfxEye e;
+    int si, zi;
+
+    s_refl.on = 0;
+    if (p[0] == 1u) {
+        si = surface_current();
+        if (si < 0 || s_surf[si].w < 320)
+            return;
+        s_refl.mask = ssr_mask(s_dev, s_surf[si].tw, s_surf[si].th);
+        if (!s_refl.mask)
+            return;
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_refl.mask->rtv,
+                                                  zero);
+        s_refl.addr = s_surf[si].addr;
+        s_refl.flips = g_pb.flips;
+        s_refl.batches = 0;
+        s_refl.on = 1;
+        return;
+    }
+    if (p[0] != 2u || !s_refl.batches || s_refl.flips != g_pb.flips)
+        return;                         /* no water in this view: nothing */
+    s_refl.batches = 0;
+    rp.quality = (int)p[1];
+    rp.ripple = host_float(p[2]);
+    rp.flags = p[3];
+    si = eye_view(&zi, &e);
+    if (si < 0 || s_surf[si].addr != s_refl.addr
+        || s_refl.mask->w != s_surf[si].tw || s_refl.mask->h != s_surf[si].th
+        || !ssr_draw(s_dev, s_ctx, s_surf[si].rtv, s_surf[si].srv,
+                     s_zeta[zi].srv_z, &e, &rp)) {
+        s_stat.fx3_skipped++;
+        return;
+    }
+    s_stat.refl_drawn++;
+    gt_mark(GT_REFLECT, GT_KEYS);
+    if (g_pb_ftrace == 2)
+        fprintf(stderr, "[FTRACE]     host reflections on %08X (quality %d)%c",
+                s_surf[si].addr, rp.quality, 10);
+}
+
 static ID3D11SamplerState *sampler_stage(int st, int combiners)
 {
     const Texture *t = &g_pb.texs[st];
@@ -9372,6 +9546,7 @@ static void d3d_draw(void)
     WFlowState *wflow = NULL;           /* its ripples' flow (K_FLOW) */
     RipView *wrip = NULL;               /* its view's ring sheet (K_RING) */
     int wcaus = 0;                      /* light ripples on its bed (K_CAUS) */
+    int wrefl = 0;                      /* marked for the reflections (K_REFL) */
     uint64_t ct_draw0;
 
     s_stat.batches++;
@@ -10016,12 +10191,23 @@ static void d3d_draw(void)
                 word |= WATER_W_RING;
             if (!(s_water.p[1] & NV_HOST_WATER_MASK) && water_caus(si, word))
                 word |= WATER_W_CAUS;
+            /* The reflections' marks: clear water on the marked surface. */
+            if (word && !(word & WATER_W_FLUID) && s_refl.on && !s_off.on
+                && s_refl.addr == s_surf[si].addr
+                && s_refl.flips == g_pb.flips
+                && s_refl.mask->w == s_surf[si].tw
+                && s_refl.mask->h == s_surf[si].th)
+                word |= WATER_W_REFL;
             if (s_water.p[1] & NV_HOST_WATER_MASK && !lit_ps) {
                 mask_ps = water_mask_ps(wk);
                 if (mask_ps)
                     s_stat.water_masked++;
             } else if (word) {
                 water_ps = ps_spec_water(&k, word);
+                if (!water_ps && (word & WATER_W_REFL)) {
+                    word &= ~WATER_W_REFL;      /* still being made */
+                    water_ps = ps_spec_water(&k, word);
+                }
                 if (!water_ps && (word & WATER_W_CAUS)) {
                     word &= ~WATER_W_CAUS;      /* still being made */
                     water_ps = ps_spec_water(&k, word);
@@ -10041,6 +10227,9 @@ static void d3d_draw(void)
                     wrip = NULL;
                 if (water_ps) {
                     wcaus = (word & WATER_W_CAUS) != 0;
+                    wrefl = (word & WATER_W_REFL) != 0;
+                    s_refl.batches += (uint32_t)wrefl;
+                    s_stat.refl_draws += (uint32_t)wrefl;
                     s_stat.caus_draws += (uint32_t)wcaus;
                     if (wflow)
                         s_stat.water_flow++;
@@ -10204,8 +10393,14 @@ static void d3d_draw(void)
      * (RECOMP_RTT_DIRECT) is often the one the batch before drew into, still
      * bound as the target, and D3D unbinds a view that overlaps a bound
      * target, so the batch read black (rain ripples as black discs). */
-    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_surf[si].rtv,
-            zi >= 0 ? s_zeta[zi].dsv : NULL);
+    if (wrefl) {
+        ID3D11RenderTargetView *two[2] = { s_surf[si].rtv, s_refl.mask->rtv };
+        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 2, two,
+                zi >= 0 ? s_zeta[zi].dsv : NULL);
+    } else {
+        ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_surf[si].rtv,
+                zi >= 0 ? s_zeta[zi].dsv : NULL);
+    }
     if (water_ps) {
         /* Better water: the view's sharp copy where the title's copy was
          * (a DOT_ST fluid: at t6 with the bilinear clamp sampler at s4),
@@ -10255,7 +10450,9 @@ static void d3d_draw(void)
     ID3D11DeviceContext_RSSetState(s_ctx, s_wire ? wire_state(rs) : rs);
     ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
     ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
+    s_blend_marks = wrefl;
     bs = blend_state(bpp);
+    s_blend_marks = 0;
     ID3D11DeviceContext_OMSetBlendState(s_ctx, bs, bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, ds,
             g_pb.stencil_ref & 0xFFu);
@@ -11849,6 +12046,12 @@ static void d3d_report(void)
         fprintf(stderr, "[GPU] d3d11: %u views with an eye (NV_HOST_FX_EYE),"
                 " %u lit draws with the rim light on, %u with a wet shine%c",
                 s_stat.eyes, s_stat.rim_draws, s_stat.shine_draws, 10);
+    if (s_stat.rings_lit || s_stat.shafts_drawn || s_stat.refl_draws
+        || s_stat.fx3_skipped)
+        fprintf(stderr, "[GPU] d3d11: %u zone rings, %u views with sun shafts,"
+                " %u with reflections (%u water batches marked); %u skipped%c",
+                s_stat.rings_lit, s_stat.shafts_drawn, s_stat.refl_drawn,
+                s_stat.refl_draws, s_stat.fx3_skipped, 10);
     if (s_dbgq) {
         d3d_debug_drain();
         fprintf(stderr, "[D3DDBG] %u debug layer messages of %u kinds%c",
@@ -12763,6 +12966,18 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_CAUSTICS) {
         d3d_host_caustics(p);
+        return;
+    }
+    if (id == NV_HOST_FX_RING) {
+        d3d_host_ring(p);
+        return;
+    }
+    if (id == NV_HOST_FX_SUNSHAFTS) {
+        d3d_host_sunshafts(p);
+        return;
+    }
+    if (id == NV_HOST_FX_REFLECT) {
+        d3d_host_reflect(p);
         return;
     }
     if (id == NV_HOST_FX_CHAR_LOOK) {

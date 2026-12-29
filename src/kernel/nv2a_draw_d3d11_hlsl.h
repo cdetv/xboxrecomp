@@ -1067,6 +1067,12 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * first 40 world units of depth bring them in) and far away (wk.zw). Behind
  * its own #ifdef too.
  *
+ * K_REFL (reflections, WATER_W_REFL; NV_HOST_FX_REFLECT, clear water only):
+ * the entry ps_water_r, ps_water with a second target (ssr_d3d11.c's mask):
+ * the surface's slope (the title's swirl, the ripples, the rings), its
+ * distance, and how much it reflects: less on a fast current and in the
+ * first few units at the bank, none seen from below. Behind its own #ifdef.
+ *
  * Every variant first asks w_below: where the eye is below the surface (a
  * free or photo camera under the water while the title still draws as if
  * above it) the title's look is kept (ps), as the copy behind the surface
@@ -1150,6 +1156,9 @@ HOSTFX_CAUSTICS_HLSL
 "  return cau_light(b, d, cau_foot(b, zb), wq, wv) * wq.z\n"
 "         * smoothstep(0.0, 40.0, d) * (1.0 - ff);\n"
 "}\n"
+"#endif\n"
+"#ifdef K_REFL\n"
+"static float4 W_RF = float4(0, 0, 0, 0);\n"
 "#endif\n"
 "#define W_CS (K_WATER & 3u)\n"
 "float4 w_texel(uint st, float2 c, float4 g) {\n"
@@ -1393,6 +1402,14 @@ HOSTFX_CAUSTICS_HLSL
 "  if (tnear.y != 0.0 && i.p.z > nearz.Load(int3(int2(i.p.xy), 0)))\n"
 "    discard;\n"
 "  float t = max(zb - zs, 0.0) * rl;\n"
+"#ifdef K_REFL\n"
+"  W_RF = float4((float2(du, dv) - rb + rip) * 0.06, zs,\n"
+"                (1.0 - 0.8 * smoothstep(0.15, 1.0, length(fv) * 20.0))\n"
+"                * smoothstep(0.0, 6.0, t));\n"
+"#ifdef K_RING\n"
+"  W_RF.xy += rg;\n"
+"#endif\n"
+"#endif\n"
 "  float f = max(1.0 - exp(-t * wk.x), wk.y);\n"
 "  float ff = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
 "  f = lerp(f, 1.0, ff);\n"
@@ -1461,6 +1478,12 @@ HOSTFX_CAUSTICS_HLSL
 "  float2 wp;\n"
 "  float2 rg = w_ring(i.p.xy, zs, wp);\n"
 "#endif\n"
+"#ifdef K_REFL\n"
+"  W_RF = float4(float2(du, dv) * 0.06, zs, smoothstep(0.0, 6.0, t));\n"
+"#ifdef K_RING\n"
+"  W_RF.xy += rg;\n"
+"#endif\n"
+"#endif\n"
 "  float4 o = ps(i);\n"
 "  if (tnear.x != 0.0) return o;\n"
 "  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
@@ -1476,6 +1499,15 @@ HOSTFX_CAUSTICS_HLSL
 "  o.rgb = saturate(w_ringshade(o.rgb, rg, wp,\n"
 "      1.0 - saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)), saturate(i.fog)));\n"
 "#endif\n"
+"  return o;\n"
+"}\n"
+"#endif\n"
+"#ifdef K_REFL\n"
+"struct WR2 { float4 c : SV_Target0; float4 m : SV_Target1; };\n"
+"WR2 ps_water_r(V i) {\n"
+"  WR2 o;\n"
+"  o.c = ps_water(i);\n"
+"  o.m = W_RF;\n"
 "  return o;\n"
 "}\n"
 "#endif\n";

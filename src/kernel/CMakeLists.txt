@@ -34,6 +34,9 @@ set(KERNEL_SOURCES
     ao_d3d11.c
     mblur_d3d11.c
     caustics_d3d11.c
+    ring_d3d11.c
+    sunshafts_d3d11.c
+    ssr_d3d11.c
     vsync_d3d11.c
     hdr_d3d11.c
     tex_replace.c
