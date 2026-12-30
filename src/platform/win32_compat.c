@@ -1346,6 +1346,7 @@ size_t view_take(const void *addr);
 static void  *s_span_base;
 static size_t s_span_len;
 static void span_take(void *addr, size_t size);
+static int  span_give(void *addr, size_t size);
 
 LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD protect)
 {
@@ -1406,7 +1407,7 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
             s_span_len = 0;   /* the whole span goes: nothing left to hand out */
         if (size == 0) size = len;
         if (size == 0) return FALSE;
-        return munmap(address, size) == 0;
+        return span_give(address, size) || munmap(address, size) == 0;
     }
     if (freeType & MEM_DECOMMIT)
         return mprotect(address, size, PROT_NONE) == 0;
@@ -2334,6 +2335,21 @@ static void span_take(void *addr, size_t size)
         munmap(addr, size);
 }
 
+/* A released slice of the span goes back to it: PROT_NONE again, put over the
+ * old mapping in one step. A plain munmap left a hole the host's own mmap
+ * fills (a driver's compiled shaders, a thread's stack), and the next
+ * span_take of that address unmapped those: jumps into nothing on the
+ * software Vulkan driver's threads. 0 = not the span's: munmap it. */
+static int span_give(void *addr, size_t size)
+{
+    uintptr_t a = (uintptr_t)addr, lo = (uintptr_t)s_span_base;
+
+    if (!s_span_len || a < lo || a + size > lo + s_span_len)
+        return 0;
+    return mmap(addr, size, PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == addr;
+}
+
 /* An unnamed file descriptor that ftruncate and mmap both accept. Linux has
  * memfd_create for this; elsewhere an immediately-unlinked temp file does. */
 static int anon_map_fd(const char *name)
@@ -2437,7 +2453,7 @@ BOOL UnmapViewOfFile(LPCVOID baseAddr)
 {
     size_t len = view_take(baseAddr);
     if (len == 0) return FALSE;
-    return munmap((void *)baseAddr, len) == 0;
+    return span_give((void *)baseAddr, len) || munmap((void *)baseAddr, len) == 0;
 }
 
 /* ===================================================================== */
