@@ -77,7 +77,7 @@ typedef struct {
     uint32_t rect_w, rect_h;            /* IMAGE_RECT (linear only)      */
     uint32_t pitch;                     /* bytes per row, from CONTROL1  */
     uint32_t color;                     /* NV097 colour-format code      */
-    uint32_t addr_u, addr_v;            /* wrap mode per axis            */
+    uint32_t addr_u, addr_v, addr_w;    /* wrap mode per axis (w: volumes) */
     uint32_t palette;                   /* guest address of the CLUT, P8 */
     uint32_t levels;                    /* mip levels, from FORMAT       */
     uint32_t filter;                    /* SET_TEXTURE_FILTER            */
