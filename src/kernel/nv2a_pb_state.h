@@ -77,7 +77,7 @@ typedef struct {
     uint32_t rect_w, rect_h;            /* IMAGE_RECT (linear only)      */
     uint32_t pitch;                     /* bytes per row, from CONTROL1  */
     uint32_t color;                     /* NV097 colour-format code      */
-    uint32_t addr_u, addr_v;            /* wrap mode per axis            */
+    uint32_t addr_u, addr_v, addr_w;    /* wrap mode per axis (w: volumes) */
     uint32_t palette;                   /* guest address of the CLUT, P8 */
     uint32_t levels;                    /* mip levels, from FORMAT       */
     uint32_t filter;                    /* SET_TEXTURE_FILTER            */
@@ -699,6 +699,15 @@ int nv2a_interp_mem_is_off(void);
  *   NV_HOST_FX_WHO    p0, p1 the title's own two numbers for what the draws
  *                     that follow belong to (a kind and a number; 0, 0 none),
  *                     handed back by the probe. Draws nothing.
+ *   NV_HOST_FX_TINT   one colour of the draws that follow shown as another
+ *                     (a HUD in the player's own colour), until the next
+ *                     one: p0 1 = on, 0 = off; p1-p3 the colour wanted,
+ *                     p4-p6 the title's own, a blue (b above r), red green
+ *                     blue as floats 0..1. Shades of the blue become the
+ *                     same shades of the new colour; greys, reds and greens
+ *                     stay. Combiner draws only; a setup's first moments
+ *                     (its shader still being made) are drawn as they are.
+ *                     Off again at every present. Draws nothing.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -751,6 +760,7 @@ int nv2a_interp_mem_is_off(void);
 #define NV_HOST_FX_CLOCK 23u            /* 21, 22: kept for Conker's plans */
 #define NV_HOST_FX_PROBE 24u
 #define NV_HOST_FX_WHO   25u
+#define NV_HOST_FX_TINT  26u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

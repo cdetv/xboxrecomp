@@ -593,6 +593,15 @@ extern void (*g_xbox_path_hook)(const char *xbox_path);
 extern int (*g_xbox_path_redirect)(const char *xbox_path,
                                    xbox_host_char *host_path, DWORD buf_size);
 
+/* Optional: called when a title's write ("write", bytes = what is left of
+ * it), longer file ("resize", bytes = its new size) or new file or folder
+ * ("create", 0) fails because the host drive is full, on the thread doing the
+ * I/O. Nonzero = do it again from where it stopped (the project made or waited
+ * for room, e.g. asked the player); 0 = the title gets the failure, as without
+ * a hook. A console's disk was never full where a title did not look for it, so
+ * one may wait for good on a write that failed. NULL by default. */
+extern int (*g_xbox_disk_full)(const char *doing, unsigned long long bytes);
+
 #ifdef _WIN32
 /* Optional: lets a project show a host folder's entries under other names
  * (NtQueryDirectoryFile, Windows): called for every entry with the host

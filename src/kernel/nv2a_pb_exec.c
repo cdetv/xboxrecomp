@@ -977,6 +977,7 @@ static void tex_stage_method(uint32_t method, uint32_t param)
          * clamp, wrong at an edge rather than everywhere. */
         t->addr_u =  param        & 0xF;
         t->addr_v = (param >>  8) & 0xF;
+        t->addr_w = (param >> 16) & 0xF;
         break;
     case NV097_SET_TEXTURE_BORDER_COLOR:
         t->border_color = param;
