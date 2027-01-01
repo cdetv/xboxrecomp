@@ -12790,8 +12790,21 @@ static void d3d_host_offscreen(const uint32_t *p)
 int xbox_GpuOffscreenImage(void **srv, float uv[4], float dst[4])
 {
     if (!s_off.show || !s_off.out_srv || !s_map_ok || s_shown < 0
-        || s_surf[s_shown].addr != s_off.addr || !s_off.w || !s_off.h)
+        || !s_off.w || !s_off.h)
         return 0;
+    /* The title may draw its world on one surface and show another (a copy
+     * with its 2D on top): the picture still lines up when they are the same
+     * size. */
+    if (s_surf[s_shown].addr != s_off.addr
+        && (s_off.si < 0 || s_surf[s_off.si].tw != s_surf[s_shown].tw
+            || s_surf[s_off.si].th != s_surf[s_shown].th)) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[GPU] d3d11: offscreen picture of %08X (%ux%u) not laid over %08X (%ux%u)%c",
+                    s_off.addr, s_off.si < 0 ? 0u : (unsigned)s_surf[s_off.si].tw, s_off.si < 0 ? 0u : (unsigned)s_surf[s_off.si].th,
+                    s_surf[s_shown].addr, (unsigned)s_surf[s_shown].tw, (unsigned)s_surf[s_shown].th, 10);
+        return 0;
+    }
     *srv = s_off.out_srv;
     uv[0] = s_map_src[0] / (float)s_off.w;
     uv[1] = s_map_src[1] / (float)s_off.h;
