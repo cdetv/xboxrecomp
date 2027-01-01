@@ -209,6 +209,24 @@ static void prof_report(void)
                 p->fectl_writes, r[NV_PAPU_ISTS], r[NV_PAPU_IEN],
                 r[NV_PAPU_FECTL], r[NV_PAPU_SECTL], r[NV_PAPU_FETFORCE0],
                 r[NV_PAPU_FETFORCE1]);
+        {
+            /* HRTF coefficients left as denormals (apu_fp_begin), by their
+             * bits: a float compare reads them as 0 in that mode. */
+            int dn = 0, dv = 0;
+            for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+                const HrtfFilter *f = &g_state->vp.filters[v].hrtf;
+                int was = dn;
+                for (int k = 0; k < 2 * HRTF_NUM_TAPS; k++) {
+                    uint32_t u;
+                    memcpy(&u, &f->ch[k / HRTF_NUM_TAPS]
+                                   .hrir_coeff_cur[k % HRTF_NUM_TAPS], 4);
+                    dn += !(u & 0x7F800000u) && (u & 0x007FFFFFu);
+                }
+                dv += dn > was;
+            }
+            fprintf(stderr, "  [APUPROF] denormal filter coefficients %d in"
+                    " %d voices\n", dn, dv);
+        }
     }
     {
         char bins[NUM_MIXBINS * 24] = "";
@@ -228,12 +246,14 @@ static void prof_report(void)
                 " %.1f, busy %lu), d->lock %.0f ms (max %.1f), longest loop"
                 " %.1f ms | fe trap waits %lu (%.0f ms, max %.1f), given up"
                 " %lu | stream refill waits %lu (%.0f ms, max %.1f), given up"
-                " %lu\n",
+                " %lu | title waited for d->lock max %.1f ms, let in %lu,"
+                " given up %lu\n",
                 p->xa2_starved, p->xa2_dropped, p->throttle_resets,
                 p->throttle_lost_ms, p->t_gate, p->max_gate, p->gate_busy,
                 p->t_relock, p->max_relock, p->max_loop, p->trap_waits,
                 p->t_trap, p->max_trap, p->trap_timeouts, p->ssl_waits,
-                p->t_ssl_wait, p->max_ssl_wait, p->ssl_wait_timeouts);
+                p->t_ssl_wait, p->max_ssl_wait, p->ssl_wait_timeouts,
+                p->max_voice_wait, p->lock_yields, p->lock_yield_timeouts);
         {
             /* 0..the most the queue may hold (3, or 6 with pacing). */
             char depth[7 * 24] = "";
@@ -359,6 +379,53 @@ static int apu_gate_nowait(void)
     return v;
 }
 
+/* RECOMP_APU_FTZ=0: compute with denormals as before (apu_fp_begin). */
+static int apu_ftz_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("RECOMP_APU_FTZ");
+        v = !(e && *e == '0');
+    }
+    return v;
+}
+
+/* The frame thread's float mode before apu_fp_begin. */
+static unsigned s_title_fp;
+
+volatile long g_apu_lock_waiters;
+
+/* Called with d->lock free, once per frame: step back until the title's
+ * threads that wait for the lock have had it. One SwitchToThread is not
+ * enough: on Linux it is sched_yield(), which returns before a waiter has
+ * woken up, and the frame thread has the lock again. Behind real time
+ * throttle() never waits either, and the title stood in voice_lock for
+ * seconds. At most LOCK_YIELD_US, so a waiter the host doesn't run can't
+ * hold the sound up. RECOMP_APU_LOCK_YIELD=0: the one yield as before. */
+#define LOCK_YIELD_US 2000
+static void apu_yield_lock(void)
+{
+    static int on = -1;
+    int64_t t0;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_LOCK_YIELD");
+        on = !(e && *e == '0');
+    }
+    SwitchToThread();
+    if (!on || qatomic_read(&g_apu_lock_waiters) <= 0)
+        return;
+    if (g_apu_prof_on) g_apu_prof.lock_yields++;
+    t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    while (qatomic_read(&g_apu_lock_waiters) > 0) {
+        if (qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0 > LOCK_YIELD_US) {
+            if (g_apu_prof_on) g_apu_prof.lock_yield_timeouts++;
+            break;
+        }
+        SwitchToThread();
+    }
+}
+
 static void apu_deliver_irq(MCPXAPUState *d)
 {
     static unsigned held_off;
@@ -402,7 +469,10 @@ static void apu_deliver_irq(MCPXAPUState *d)
     }
     {
         double t0 = g_apu_prof_on ? prof_now_ms() : 0.0;
+        /* The title's code: with the float mode it has on its own threads. */
+        if (apu_ftz_on()) apu_fp_end(s_title_fp);
         eax = h->isr_call(&c);
+        if (apu_ftz_on()) s_title_fp = apu_fp_begin();
         if (g_apu_prof_on) {
             double ms = prof_now_ms() - t0;
             g_apu_prof.irq_delivered++;
@@ -1511,6 +1581,7 @@ static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     int64_t fe_stop_since = 0;      /* wait_fe_trap: 0 = front end running */
+    s_title_fp = apu_ftz_on() ? apu_fp_begin() : 0;
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
@@ -1604,7 +1675,7 @@ static void *mcpx_apu_frame_thread(void *arg)
          * select, blocked in voice_lock at raised IRQL, which in turn held
          * off every USB interrupt. */
         qemu_mutex_unlock(&d->lock);
-        SwitchToThread();
+        apu_yield_lock();
         {
             double tl = g_apu_prof_on ? prof_now_ms() : 0.0;
             qemu_mutex_lock(&d->lock);

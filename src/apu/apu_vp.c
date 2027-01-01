@@ -561,7 +561,15 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
+    /* Counted while it waits, so the frame thread lets it in (apu_yield_lock). */
+    int64_t t0 = g_apu_prof_on ? qemu_clock_get_us(QEMU_CLOCK_REALTIME) : 0;
+    qatomic_fetch_add(&g_apu_lock_waiters, 1);
     qemu_mutex_lock(&d->lock);
+    qatomic_fetch_add(&g_apu_lock_waiters, -1);
+    if (g_apu_prof_on) {
+        double ms = (qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0) / 1000.0;
+        if (ms > g_apu_prof.max_voice_wait) g_apu_prof.max_voice_wait = ms;
+    }
 
     uint64_t mask = 1ULL << (v % 64);
     if (lock) {

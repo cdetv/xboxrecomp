@@ -142,6 +142,27 @@ typedef struct DSPState {
  * SVF (State Variable Filter) - from vp/svf.h
  * ============================================================ */
 
+/* Denormals (numbers below about 1.2e-38) are switched off for the whole frame
+ * thread instead of flushed one by one: a filter that fades towards 0 never
+ * gets there (hrtf_filter_smooth_param stops at about 7e-44), and an Intel
+ * core computes with such numbers many times slower. apu_fp_begin turns on
+ * flush-to-zero (0x8000) and denormals-are-zero (0x0040) for the calling
+ * thread and returns its old mode for apu_fp_end: the title's own code, which
+ * the frame thread runs for the interrupt, must compute as before. */
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+#include <emmintrin.h>
+static inline unsigned apu_fp_begin(void)
+{
+    unsigned old = _mm_getcsr();
+    _mm_setcsr(old | 0x8040u);
+    return old;
+}
+static inline void apu_fp_end(unsigned old) { _mm_setcsr(old); }
+#else
+static inline unsigned apu_fp_begin(void) { return 0; }
+static inline void apu_fp_end(unsigned old) { (void)old; }
+#endif
+
 #define flush_to_zero(x) (x)
 #define F_LP 1
 #define F_HP 2
@@ -615,9 +636,16 @@ struct ApuProfile {
      * that hit the limit, and the time spent. */
     unsigned long ssl_waits, ssl_wait_timeouts;
     double t_ssl_wait, max_ssl_wait;
+    /* The title's side of d->lock: its longest wait in voice_lock, and how
+     * often the frame thread stepped back for one (apu_yield_lock) and gave
+     * up on it. */
+    double max_voice_wait;
+    unsigned long lock_yields, lock_yield_timeouts;
 };
 extern struct ApuProfile g_apu_prof;
 extern int g_apu_prof_on;
+/* Title threads waiting for d->lock in voice_lock. */
+extern volatile long g_apu_lock_waiters;
 
 /* Debug globals */
 extern MCPXAPUState *g_state;

@@ -8061,6 +8061,21 @@ static void d3d_host_reflect(const uint32_t *p)
                 s_surf[si].addr, rp.quality, 10);
 }
 
+/* A volume's third axis as the title asks for it (SET_TEXTURE_ADDRESS bits
+ * 16-19). Clamped, as it was for every volume, a light map animated by
+ * sliding through its slices never blended from the last one back to the
+ * first: it snapped. RECOMP_TEX_WRAP_W=0: clamped again, for A/B. */
+static uint32_t volume_addr_w(const Texture *t)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_TEX_WRAP_W");
+        on = !(e && *e == '0');
+    }
+    return on && t->depth > 1 ? t->addr_w : 3u;
+}
+
 static ID3D11SamplerState *sampler_stage(int st, int combiners)
 {
     const Texture *t = &g_pb.texs[st];
@@ -8072,6 +8087,7 @@ static ID3D11SamplerState *sampler_stage(int st, int combiners)
     /* Mirror (2) needs its own mode: clamped, a mirrored floor shows one
      * tile and then streaks of its edge texels. */
     int mu = t->addr_u == 2, mv = t->addr_v == 2;
+    int ww = volume_addr_w(t) == 1, mw = volume_addr_w(t) == 2;
     /* 0 level 0 only, 1 nearest level, 2 blend of two levels */
     uint32_t mip = min == 3 || min == 4 ? 1u : min == 5 || min == 6 ? 2u : 0u;
     uint32_t lmin = ((t->control0 >> 18) & 0xFFF) >> 8;
@@ -8109,7 +8125,7 @@ static ID3D11SamplerState *sampler_stage(int st, int combiners)
     color = border ? t->border_color : 0;
     aniso = filt >= 2 && mip && lin ? (uint32_t)filt : 0u;
     key = (uint32_t)lin | bu << 1 | bv << 2 | wu << 3 | wv << 4 | mip << 5
-          | aniso << 7 | mu << 12 | mv << 13;
+          | aniso << 7 | mu << 12 | mv << 13 | ww << 14 | mw << 15;
     if (mip)
         s_stat.mip_binds++;
     else if (s_tex_levels[st] > 1)
@@ -8156,7 +8172,8 @@ static ID3D11SamplerState *sampler_stage(int st, int combiners)
     d.AddressV = bv ? D3D11_TEXTURE_ADDRESS_BORDER
                : wv ? D3D11_TEXTURE_ADDRESS_WRAP
                : mv ? D3D11_TEXTURE_ADDRESS_MIRROR : D3D11_TEXTURE_ADDRESS_CLAMP;
-    d.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    d.AddressW = ww ? D3D11_TEXTURE_ADDRESS_WRAP
+               : mw ? D3D11_TEXTURE_ADDRESS_MIRROR : D3D11_TEXTURE_ADDRESS_CLAMP;
     d.BorderColor[0] = ((color >> 16) & 0xFF) / 255.0f;
     d.BorderColor[1] = ((color >>  8) & 0xFF) / 255.0f;
     d.BorderColor[2] = ( color        & 0xFF) / 255.0f;
