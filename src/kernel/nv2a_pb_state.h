@@ -665,6 +665,13 @@ typedef struct {
  *                     Combiner draws only, not lit ones or water; a setup's
  *                     first moments are drawn whole. Off again at every
  *                     present. Draws nothing.
+ *   NV_HOST_FX_TEXLOOK the textures of the draws that follow in another look,
+ *                     until the next one: p0 a key, 0 = off. Where the title
+ *                     has an editor or layers (tex_replace.h) for a texture's
+ *                     hash xor the key, the picture is that one; the others
+ *                     are as they are. One texture, two looks at once (the
+ *                     same model for two things). Off again at every present.
+ *                     Draws nothing.
  *   NV_HOST_FX_RING   a ring of light on the ground (ring_d3d11.c) now, over
  *                     the eye's rectangle (NV_HOST_FX_EYE; none known:
  *                     nothing), hidden behind what the depth buffer holds
@@ -752,6 +759,7 @@ typedef struct {
 #define NV_HOST_FX_TINT  26u
 #define NV_HOST_FX_RING  27u
 #define NV_HOST_FX_NEARCUT 28u
+#define NV_HOST_FX_TEXLOOK 29u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

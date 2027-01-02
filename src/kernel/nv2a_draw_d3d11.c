@@ -3706,6 +3706,7 @@ static ID3D11DepthStencilState *ds_state(void)
 #define TEX_BUCKETS  1024
 typedef struct {
     uint32_t addr, fmt, w, h, pitch, palette;
+    uint32_t look;                      /* NV_HOST_FX_TEXLOOK's key as it was made */
     uint32_t d;                         /* slices uploaded: 1, a volume's depth, 6 a cube */
     uint32_t cube;                      /* d slices are cube faces (Texture2DArray) */
     uint32_t lv;                        /* mip levels uploaded (2D only) */
@@ -3726,6 +3727,7 @@ typedef struct {
     ID3D11ShaderResourceView *srv;
 } GpuTexture;
 static GpuTexture s_tex[GPU_TEXTURES];
+static uint32_t   s_tex_look;           /* NV_HOST_FX_TEXLOOK, 0 = none */
 static uint16_t   s_tex_head[TEX_BUCKETS];  /* entry index + 1, 0 = none */
 static uint16_t   s_tex_next[GPU_TEXTURES]; /* same, next in the bucket */
 static uint32_t   s_tex_tick;
@@ -5466,6 +5468,7 @@ static ID3D11ShaderResourceView *replaced_tex(int st, const Texture *t,
     e->h = t->height;
     e->pitch = tex_key_pitch(t);
     e->palette = palette;
+    e->look = s_tex_look;
     e->d = 1;
     e->lv = lv;
     e->replaced = levels;
@@ -5913,7 +5916,7 @@ guest:
         GpuTexture *c = &s_tex[i - 1];
         if (c->addr == t->offset && c->fmt == t->color
             && c->w == t->width && c->h == t->height && c->pitch == tex_key_pitch(t)
-            && c->palette == palette && c->d == d3 && c->cube == cube
+            && c->palette == palette && c->look == s_tex_look && c->d == d3 && c->cube == cube
             && c->lv == lv && c->sgn == sgn) {
             e = c;
             break;
@@ -6044,7 +6047,9 @@ guest:
         rep_name = name;
         rep_id = tex_replace_id(name);
         px = tex_replace_find(name, &rw, &rh);
-        if (tex_replace_layered(name))
+        if (s_tex_look && tex_replace_layered(name ^ s_tex_look))
+            px = layered_px(t, name ^ s_tex_look, px, &rw, &rh);
+        else if (tex_replace_layered(name))
             px = layered_px(t, name, px, &rw, &rh);
         if (px) {
             ID3D11ShaderResourceView *v = replaced_tex(st, t, e, hash, palette, lv, px, rw, rh);
@@ -6175,6 +6180,7 @@ make:
         e->h = t->height;
         e->pitch = tex_key_pitch(t);
         e->palette = palette;
+        e->look = s_tex_look;
         e->d = d3;
         e->cube = cube;
         e->lv = lv;
@@ -11861,6 +11867,7 @@ static void d3d_present(void)
 {
     s_layout_on = 0;
     s_tint_on = s_near_on = 0;
+    s_tex_look = 0;
     d3d_debug_drain();
     heavy_report();
     gpu_mem_log();
@@ -13049,6 +13056,10 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
                 s_tint_new = 1;
             }
         }
+        return;
+    }
+    if (id == NV_HOST_FX_TEXLOOK) {
+        s_tex_look = p[0];
         return;
     }
     if (id == NV_HOST_FX_NEARCUT) {
