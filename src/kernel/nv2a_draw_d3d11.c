@@ -7967,6 +7967,21 @@ static int eye_view(int *zi, HfxEye *e)
     return si;
 }
 
+/* NV_HOST_FX_RING_SIDES: the next ring's corners. */
+static int s_ring_sides;
+static float s_ring_corner[RING_SIDES][2];
+
+static void d3d_host_ring_sides(const uint32_t *p)
+{
+    uint32_t i;
+
+    s_ring_sides = p[0] >= 3u && p[0] <= RING_SIDES ? (int)p[0] : 0;
+    for (i = 0; i < (uint32_t)s_ring_sides; i++) {
+        s_ring_corner[i][0] = (float)(int16_t)(p[1 + i] & 0xFFFFu);
+        s_ring_corner[i][1] = (float)(int16_t)(p[1 + i] >> 16);
+    }
+}
+
 /* NV_HOST_FX_RING: a ring of light on the ground (ring_d3d11.c). */
 static void d3d_host_ring(const uint32_t *p)
 {
@@ -7983,6 +7998,9 @@ static void d3d_host_ring(const uint32_t *p)
     rp.height = host_float(p[4]);
     rp.strength = host_float(p[5]);
     rp.time = host_float(p[6]);
+    rp.sides = s_ring_sides;
+    memcpy(rp.corner, s_ring_corner, sizeof rp.corner);
+    s_ring_sides = 0;
     for (i = 0; i < RING_POINTS; i++)
         rp.ground[i] = ((float)((p[9 + i / 3] >> (10 * (i % 3))) & 0x3FFu)
                         - 512.0f) * step;
@@ -13023,6 +13041,10 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
     }
     if (id == NV_HOST_FX_RING) {
         d3d_host_ring(p);
+        return;
+    }
+    if (id == NV_HOST_FX_RING_SIDES) {
+        d3d_host_ring_sides(p);
         return;
     }
     if (id == NV_HOST_FX_SUNSHAFTS) {

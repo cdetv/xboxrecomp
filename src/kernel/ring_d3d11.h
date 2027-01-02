@@ -13,6 +13,7 @@
 #include "hostfx_pass.h"
 
 #define RING_POINTS 64
+#define RING_SIDES  16
 
 typedef struct {
     float at[3];                /* the middle, world */
@@ -23,7 +24,11 @@ typedef struct {
     float time;                 /* seconds: the pulse and the drift */
     float ground[RING_POINTS];  /* the ground's height over at[1] on the
                                  * circle: point k at angle 2 pi k / 64, x cos,
-                                 * z sin */
+                                 * z sin; with sides: k 64ths of the way
+                                 * round from corner 0 */
+    int sides;                  /* 0 = a circle, else 3 to RING_SIDES: straight
+                                 * sides instead, radius = the farthest corner */
+    float corner[RING_SIDES][2];        /* x z from the middle, in order */
 } RingParams;
 
 /* The ring over the eye's rectangle of colour view rtv, hidden behind what

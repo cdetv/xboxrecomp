@@ -16,6 +16,10 @@
  *              the ground as the ground is, also between the 64 points, and
  *              on the feet of whoever stands on it
  *
+ * With straight sides (RingParams.sides) the wall is one upright plane a side
+ * and the band goes by the nearest side; all else is the same, "round" being
+ * the share of the way along the sides.
+ *
  * Laid over the frame, what is behind it dimmed where it is bright: only added,
  * it was nearly gone on sunlit snow (the game doubles that). Never thinner than
  * a pixel far away. The time only moves a slow pulse and a slow drift.
@@ -33,8 +37,10 @@ HOSTFX_EYE_HLSL
 "cbuffer C : register(b0) {\n"
 "    float4 at;      /* the middle; the radius */\n"
 "    float4 look;    /* the wall's height, strength, pulse, drift */\n"
-"    float4 col;\n"
+"    float4 col;     /* .w: how many straight sides, 0 = a circle */\n"
 "    float4 gh[16];  /* the ground over the middle at the 64 points */\n"
+"    float4 side[16];  /* a side's first corner from the middle (x z), its\n"
+"                       * place and its length as shares of the whole way */\n"
 "};\n"
 "Texture2D<float> t_z : register(t0);\n"
 "static const float k_turn = 6.2831853;\n"
@@ -42,21 +48,23 @@ HOSTFX_EYE_HLSL
 "    uint4 w = uint4(0, 1, 2, 3) == (i & 3u);\n"
 "    return dot(gh[(i & 63u) >> 2], (float4)w);\n"
 "}\n"
-/* The ground under the circle's line in direction d from the middle (world
- * height); a: the angle in turns. */
-"float ground(float2 d, out float a) {\n"
-"    a = atan2(d.y, d.x) / k_turn;\n"
-"    a -= floor(a);\n"
+/* The ground under the line at the share a of the way round (world height). */
+"float ground(float a) {\n"
 "    float u = a * 64.0, i = floor(u);\n"
 "    return at.y + lerp(g_at((uint)i), g_at((uint)i + 1u), u - i);\n"
 "}\n"
+/* The circle's share in direction d from the middle. */
+"float turn(float2 d) {\n"
+"    float a = atan2(d.y, d.x) / k_turn;\n"
+"    return a - floor(a);\n"
+"}\n"
 /* The wall at t (in front of the camera) along ray v from eye e; zs the
- * scene's distance there. */
-"float wall(float3 e, float3 v, float t, float zs) {\n"
+ * scene's distance there; a the share of the way round, n the wall's own
+ * direction outwards (seen from above, length 1). */
+"float wall(float3 e, float3 v, float t, float zs, float a, float2 n) {\n"
 "    if (t <= 0.0 || zs + 8.0 + 0.004 * t < t) return 0.0;\n"
 "    float3 p = e + v * t;\n"
-"    float2 d = p.xz - at.xz;\n"
-"    float a, y = (p.y - ground(d, a)) / look.x;\n"
+"    float y = (p.y - ground(a)) / look.x;\n"
 "    if (y >= 1.0 || y < -1.0) return 0.0;\n"
 "    float up = 1.0 - max(y, 0.0);\n"
 "    float hid = saturate(1.0 + (zs - t) / (8.0 + 0.004 * t));\n"
@@ -65,10 +73,59 @@ HOSTFX_EYE_HLSL
 "    float r = 0.5 + 0.5 * sin(k_turn * (a * 5.0 - look.w * 2.0) + 1.7);\n"
 /* Seen along its side more of it lies behind a pixel: brighter edges. */
 "    float2 vh = v.xz / sqrt(max(dot(v.xz, v.xz), 1e-9));\n"
-"    float side = abs(dot(vh, d)) / at.w;\n"
-"    float edge = min(1.0 / max(side, 0.05), 1.5);\n"
+"    float across = abs(dot(vh, n));\n"
+"    float edge = min(1.0 / max(across, 0.05), 1.5);\n"
 "    float nr = smoothstep(30.0, 160.0, t);\n"
 "    return up * up * (0.55 + 0.25 * s + 0.20 * r) * edge * hid * nr;\n"
+"}\n"
+/* The wall of a circle: the ray against the cylinder, A t^2 + 2 B t + C = 0
+ * seen from above. */
+"float round_wall(float3 e, float3 v, float2 o, float zs, float px) {\n"
+"    float A = max(dot(v.xz, v.xz), 1e-9), B = dot(o, v.xz);\n"
+"    float C = dot(o, o) - at.w * at.w, D = B * B - A * C;\n"
+"    if (D <= 0.0) return 0.0;\n"
+"    float q = sqrt(D), t0 = (-B - q) / A, t1 = (-B + q) / A;\n"
+"    float2 d0 = o + v.xz * t0, d1 = o + v.xz * t1;\n"
+/* Its left and right edges, soft. */
+"    float tm = max(-B / A, 0.0);\n"
+"    float miss = at.w - sqrt(max(dot(o + v.xz * tm, o + v.xz * tm), 0));\n"
+"    float soft = C > 0.0 ? smoothstep(0.0, max(1.5 * px * tm, 14.0), miss) : 1.0;\n"
+"    return (wall(e, v, t0, zs, turn(d0), d0 / at.w)\n"
+"            + wall(e, v, t1, zs, turn(d1), d1 / at.w)) * soft;\n"
+"}\n"
+/* The walls of straight sides: o + t v = c + u s. */
+"float side_walls(float3 e, float3 v, float2 o, float zs) {\n"
+"    float w = 0.0;\n"
+"    uint n = (uint)col.w;\n"
+"    [loop] for (uint i = 0u; i < n; i++) {\n"
+"        float2 c = side[i].xy, s = side[i + 1u < n ? i + 1u : 0u].xy - c;\n"
+"        float2 q = c - o;\n"
+"        float den = v.x * s.y - v.z * s.x;\n"
+"        if (abs(den) > 1e-6) {\n"
+"            float t = (q.x * s.y - q.y * s.x) / den;\n"
+"            float u = (q.x * v.z - q.y * v.x) / den;\n"
+"            if (u >= 0.0 && u <= 1.0)\n"
+"                w += wall(e, v, t, zs, side[i].z + u * side[i].w,\n"
+"                          float2(s.y, -s.x) / max(length(s), 1.0));\n"
+"        }\n"
+"    }\n"
+"    return min(w, 2.0);\n"
+"}\n"
+/* How far r (from the middle) is from the nearest side; a its share there. */
+"float side_near(float2 r, out float a) {\n"
+"    float best = 1e9;\n"
+"    uint n = (uint)col.w;\n"
+"    a = 0.0;\n"
+"    [loop] for (uint i = 0u; i < n; i++) {\n"
+"        float2 c = side[i].xy, s = side[i + 1u < n ? i + 1u : 0u].xy - c;\n"
+"        float u = saturate(dot(r - c, s) / max(dot(s, s), 1.0));\n"
+"        float d = length(r - c - s * u);\n"
+"        if (d < best) {\n"
+"            best = d;\n"
+"            a = side[i].z + u * side[i].w;\n"
+"        }\n"
+"    }\n"
+"    return best;\n"
 "}\n"
 "float4 ps_ring(float4 pos : SV_Position) : SV_Target {\n"
 "    if (eye_o.y == 0.0) return float4(0, 0, 0, 0);\n"
@@ -78,25 +135,21 @@ HOSTFX_EYE_HLSL
 "    float3 v = eye_world(pos.xy, 1.0) - e;\n"
 "    float2 o = e.xz - at.xz;\n"
 "    float px = 2.0 * eye_p.z * eye_r.z;      /* a pixel's width at 1 */\n"
-/* The ray against the cylinder: A t^2 + 2 B t + C = 0, seen from above. */
-"    float A = max(dot(v.xz, v.xz), 1e-9), B = dot(o, v.xz);\n"
-"    float C = dot(o, o) - at.w * at.w, D = B * B - A * C;\n"
-"    float w = 0.0;\n"
-"    if (D > 0.0) {\n"
-"        float q = sqrt(D), t0 = (-B - q) / A, t1 = (-B + q) / A;\n"
-/* Its left and right edges, soft. */
-"        float tm = max(-B / A, 0.0);\n"
-"        float miss = at.w - sqrt(max(dot(o + v.xz * tm, o + v.xz * tm), 0));\n"
-"        float soft = C > 0.0 ? smoothstep(0.0, max(1.5 * px * tm, 14.0), miss) : 1.0;\n"
-"        w = (wall(e, v, t0, zs) + wall(e, v, t1, zs)) * soft;\n"
-"    }\n"
+"    float w;\n"
+"    [branch] if (col.w > 0.0) w = side_walls(e, v, o, zs);\n"
+"    else w = round_wall(e, v, o, zs, px);\n"
 /* The band on what the pixel shows. */
 "    float b = 0.0, core = 0.0;\n"
 "    if (zs < 1e8) {\n"
 "        float3 p = e + v * zs;\n"
 "        float2 r = p.xz - at.xz;\n"
-"        float len = sqrt(max(dot(r, r), 1e-6)), a;\n"
-"        float off = abs(len - at.w), g = abs(p.y - ground(r, a));\n"
+"        float off, a;\n"
+"        [branch] if (col.w > 0.0) off = side_near(r, a);\n"
+"        else {\n"
+"            off = abs(sqrt(max(dot(r, r), 1e-6)) - at.w);\n"
+"            a = turn(r);\n"
+"        }\n"
+"        float g = abs(p.y - ground(a));\n"
 "        float flat_ = max(abs(v.y) / sqrt(dot(v, v)), 0.05);\n"
 "        float wide = max(11.0, 0.8 * px * zs / flat_);\n"
 "        float on = smoothstep(80.0, 30.0, g);\n"
@@ -118,7 +171,7 @@ static int setup(ID3D11Device *dev)
     if (s_tried)
         return s_ps != NULL;
     s_tried = 1;
-    if (!hfx_common(dev, &s_c, s_hlsl, "ring_d3d11", 19u * 16u)
+    if (!hfx_common(dev, &s_c, s_hlsl, "ring_d3d11", 35u * 16u)
         || !hfx_blend(dev, D3D11_BLEND_INV_SRC_ALPHA, &s_bs)
         || !hfx_ps(dev, s_hlsl, "ring_d3d11", "ps_ring", &s_ps)) {
         fprintf(stderr, "[GPU] ring: could not be set up; not drawn%c", 10);
@@ -178,8 +231,9 @@ int ring_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
               ID3D11RenderTargetView *rtv, ID3D11ShaderResourceView *depth,
               const HfxEye *eye, const RingParams *p)
 {
-    float k[76];
+    float k[140], way = 0.0f;
     D3D11_RECT sc;
+    int i;
 
     if (!rtv || !depth || !(eye->w >= 1.0f && eye->h >= 1.0f)
         || !(p->radius > 1.0f) || !(p->height > 1.0f) || !setup(dev))
@@ -198,8 +252,22 @@ int ring_draw(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     k[8] = p->colour[0];
     k[9] = p->colour[1];
     k[10] = p->colour[2];
-    k[11] = 0.0f;
+    k[11] = (float)p->sides;
     memcpy(k + 12, p->ground, sizeof p->ground);
+    memset(k + 76, 0, 64u * sizeof k[0]);
+    for (i = 0; i < p->sides; i++) {
+        const float *c = p->corner[i], *d = p->corner[(i + 1) % p->sides];
+        const float x = d[0] - c[0], z = d[1] - c[1];
+        k[76 + 4 * i] = c[0];
+        k[77 + 4 * i] = c[1];
+        k[78 + 4 * i] = way;
+        k[79 + 4 * i] = sqrtf(x * x + z * z);
+        way += k[79 + 4 * i];
+    }
+    for (i = 0; i < p->sides && way > 0.0f; i++) {
+        k[78 + 4 * i] /= way;
+        k[79 + 4 * i] /= way;
+    }
     if (!hfx_fill(ctx, &s_c, k, sizeof k))
         return 0;
     hfx_pass(ctx, &s_c, s_ps, rtv, s_bs, &depth, 1, (UINT)eye->x0,

@@ -7,7 +7,8 @@
  *
  *   ring         pixels on its line are lit; one whose place on it a wall
  *                hides is not; strength 0 or a ring behind the camera changes
- *                nothing
+ *                nothing; with straight sides (an L) its line is lit and the
+ *                ground inside, away from the sides, is not
  *   shafts       a view without sky, and a sun behind the camera, change
  *                nothing; a sun in the sky makes no pixel darker
  *   reflections  an empty mask changes nothing; every water pixel whose
@@ -454,6 +455,7 @@ static RingParams ring_at(double x, double z, float r, float g, float b, float t
 {
     RingParams p;
     int i;
+    p.sides = 0;
     p.at[0] = (float)x; p.at[2] = (float)z;
     p.at[1] = (float)hill(x, z);
     p.radius = 300; p.height = 70; p.strength = 1; p.time = time;
@@ -463,6 +465,104 @@ static RingParams ring_at(double x, double z, float r, float g, float b, float t
         p.ground[i] = (float)(hill(x + 300 * cos(a), z + 300 * sin(a)) - p.at[1]);
     }
     return p;
+}
+
+/* The place at the share a of the way round p's sides, from its middle. */
+static void sides_at(const RingParams *p, double a, double *x, double *z)
+{
+    double way = 0, go;
+    int i, pass;
+    for (pass = 0, go = 0; pass < 2; pass++)
+        for (i = 0; i < p->sides; i++) {
+            const float *c = p->corner[i], *d = p->corner[(i + 1) % p->sides];
+            const double l = hypot(d[0] - c[0], d[1] - c[1]);
+            if (!pass)
+                way += l;
+            else if (go + l >= a * way || i == p->sides - 1) {
+                const double u = (a * way - go) / l;
+                *x = c[0] + u * (d[0] - c[0]);
+                *z = c[1] + u * (d[1] - c[1]);
+                return;
+            } else
+                go += l;
+        }
+}
+
+static RingParams sides_ring(double x, double z, const float (*c)[2], int n, float time)
+{
+    RingParams p = ring_at(x, z, 0.10f, 1.0f, 0.25f, time);
+    int i;
+    p.sides = n;
+    p.radius = 0;
+    for (i = 0; i < n; i++) {
+        const float r = (float)hypot(c[i][0], c[i][1]);
+        p.corner[i][0] = c[i][0];
+        p.corner[i][1] = c[i][1];
+        p.radius = r > p.radius ? r : p.radius;
+    }
+    for (i = 0; i < RING_POINTS; i++) {
+        double dx = 0, dz = 0;
+        sides_at(&p, (double)i / RING_POINTS, &dx, &dz);
+        p.ground[i] = (float)(hill(x + dx, z + dz) - p.at[1]);
+    }
+    return p;
+}
+
+static void test_sides(void)
+{
+    static const float L[6][2] = { { -400, -300 }, { 400, -300 }, { 400, 100 }, { 0, 100 }, { 0, 400 }, { -400, 400 } };
+    const V3 at = { 900, 0, 2050 };
+    RingParams p = sides_ring(at.x, at.z, L, 6, 3.0f);
+    int view;
+
+    for (view = 0; view < 2; view++) {  /* from outside over it; standing in it */
+        View *v = view ? view_make(1280, 720, 0, 0, 1280, 720, v3(700, hill(700, 1950) + 130, 1950), v3(1100, hill(1100, 2100) + 20, 2100), 70, 0, 1)
+                       : view_make(1344, 760, 32, 20, 1280, 720, v3(300, hill(300, 1050) + 420, 1050), v3(at.x - 40, hill(at.x, at.z), at.z), 55, 0, 1);
+        int bad, n, i, on = 0, lit = 0, in = 0, in_lit = 0;
+        view_reset(v, 0);
+        ring_draw(s_dev, s_ctx, v->rtv, v->zsrv, &v->e, &p);
+        view_read(v);
+        dump(v, view ? "sides_inside" : "sides_green", v->out);
+        n = changed(v, &bad);
+        check(!bad, "sides: alpha and the rest of the surface untouched", bad);
+        for (i = 0; i < 820; i++) {     /* 720 on the line, then 100 well inside, where the wall is not before them */
+            double dx = 0, dz = 0, z, t;
+            V3 w, d, c;
+            int x, y, k;
+            if (i < 720)
+                sides_at(&p, i / 720.0, &dx, &dz);
+            else {
+                dx = -300 + (i - 720) % 10 * 20;
+                dz = -150 + (i - 720) / 10 * 40;
+            }
+            w = v3(at.x + dx, 0, at.z + dz);
+            w.y = hill(w.x, w.z) + 2;
+            d = add(w, mul(v->eye, -1));
+            z = dot3(d, v->f);
+            x = (int)(v->x0 + (dot3(d, v->r) / z * v->m00 * 0.5 + 0.5) * v->w);
+            y = (int)(v->y0 + (0.5 - dot3(d, v->u) / z * v->m11 * 0.5) * v->h);
+            if (z < ZN || x < v->x0 || y < v->y0 || x >= v->x0 + v->w || y >= v->y0 + v->h)
+                continue;
+            k = trace(v->eye, mul(d, 1 / z), z + 500, &t, &c);
+            if (k != H_SKY && t <= z - 8)
+                continue;
+            {
+                const size_t q = ((size_t)y * v->tw + x) * 4;
+                const int g = v->out[q + 1] - v->col[q + 1];
+                if (i < 720) {
+                    on++;
+                    lit += g > 40 || v->out[q + 1] > 200;
+                } else {
+                    in++;
+                    in_lit += g > 60;
+                }
+            }
+        }
+        check(on > 100 && lit > on * 97 / 100, "sides: their line is lit", (double)lit / (on ? on : 1));
+        check((view || in > 10) && in_lit <= in / 4, "sides: the ground inside is not", (double)in_lit / (in ? in : 1));
+        printf("      %d of 720 points on them in view, %d inside (%d bright), %d pixels changed\n", on, in, in_lit, n);
+        view_free(v);
+    }
 }
 
 static void test_ring(void)
@@ -786,6 +886,7 @@ int main(int argc, char **argv)
         return 0;
     }
     test_ring();
+    test_sides();
     test_shafts();
     test_reflect();
     printf(s_fail ? "%d FAILED\n" : "all passed\n", s_fail);
