@@ -1067,6 +1067,12 @@ NV2A_D3D11_HLSL_LIT_MATHS
  * first 40 world units of depth bring them in) and far away (wk.zw). Behind
  * its own #ifdef too.
  *
+ * K_REFL (reflections, WATER_W_REFL; NV_HOST_FX_REFLECT, clear water only):
+ * the entry ps_water_r, ps_water with a second target (ssr_d3d11.c's mask):
+ * the surface's slope (the title's swirl, the ripples, the rings), its
+ * distance, and how much it reflects: less on a fast current and in the
+ * first few units at the bank, none seen from below. Behind its own #ifdef.
+ *
  * Every variant first asks w_below: where the eye is below the surface (a
  * free or photo camera under the water while the title still draws as if
  * above it) the title's look is kept (ps), as the copy behind the surface
@@ -1093,6 +1099,16 @@ static const char s_hlsl_tint[] =
 "  a *= saturate(1.0 - (d / max(c.b, 0.0001) - own - 0.06) / 0.12);\n"
 "  o.rgb = saturate(c + a * (tint_to.rgb - tint_base.rgb));\n"
 "  return o;\n"
+"}\n";
+
+/* NV_HOST_FX_NEARCUT: the setup's own shader, nothing of it nearer than
+ * near_cut.w (the clip w, as SV_Position hands it over). Tint's buffer: the
+ * two are never on together. */
+static const char s_hlsl_near[] =
+"cbuffer Tint : register(b8) { float4 near_cut; float4 near_unused; };\n"
+"float4 ps_near(V i) : SV_Target {\n"
+"  if (i.p.w < near_cut.w) discard;\n"
+"  return ps(i);\n"
 "}\n";
 
 static const char s_hlsl_water[] =
@@ -1150,6 +1166,9 @@ HOSTFX_CAUSTICS_HLSL
 "  return cau_light(b, d, cau_foot(b, zb), wq, wv) * wq.z\n"
 "         * smoothstep(0.0, 40.0, d) * (1.0 - ff);\n"
 "}\n"
+"#endif\n"
+"#ifdef K_REFL\n"
+"static float4 W_RF = float4(0, 0, 0, 0);\n"
 "#endif\n"
 "#define W_CS (K_WATER & 3u)\n"
 "float4 w_texel(uint st, float2 c, float4 g) {\n"
@@ -1393,6 +1412,14 @@ HOSTFX_CAUSTICS_HLSL
 "  if (tnear.y != 0.0 && i.p.z > nearz.Load(int3(int2(i.p.xy), 0)))\n"
 "    discard;\n"
 "  float t = max(zb - zs, 0.0) * rl;\n"
+"#ifdef K_REFL\n"
+"  W_RF = float4((float2(du, dv) - rb + rip) * 0.06, zs,\n"
+"                (1.0 - 0.3 * smoothstep(0.5, 3.0, length(fv) * 20.0))\n"
+"                * smoothstep(0.0, 6.0, max(w_dist(tp) - zs, 0.0) * rl));\n"
+"#ifdef K_RING\n"
+"  W_RF.xy += rg;\n"
+"#endif\n"
+"#endif\n"
 "  float f = max(1.0 - exp(-t * wk.x), wk.y);\n"
 "  float ff = saturate((zs - wk.z) / max(wk.w - wk.z, 1.0));\n"
 "  f = lerp(f, 1.0, ff);\n"
@@ -1461,6 +1488,13 @@ HOSTFX_CAUSTICS_HLSL
 "  float2 wp;\n"
 "  float2 rg = w_ring(i.p.xy, zs, wp);\n"
 "#endif\n"
+"#ifdef K_REFL\n"
+"  W_RF = float4(float2(du, dv) * 0.06, zs,\n"
+"                smoothstep(0.0, 6.0, max(w_dist(tp) - zs, 0.0)));\n"
+"#ifdef K_RING\n"
+"  W_RF.xy += rg;\n"
+"#endif\n"
+"#endif\n"
 "  float4 o = ps(i);\n"
 "  if (tnear.x != 0.0) return o;\n"
 "  if (wt.w == 1.0) return float4(f, f, f, o.a);\n"
@@ -1476,6 +1510,15 @@ HOSTFX_CAUSTICS_HLSL
 "  o.rgb = saturate(w_ringshade(o.rgb, rg, wp,\n"
 "      1.0 - saturate((zs - wk.z) / max(wk.w - wk.z, 1.0)), saturate(i.fog)));\n"
 "#endif\n"
+"  return o;\n"
+"}\n"
+"#endif\n"
+"#ifdef K_REFL\n"
+"struct WR2 { float4 c : SV_Target0; float4 m : SV_Target1; };\n"
+"WR2 ps_water_r(V i) {\n"
+"  WR2 o;\n"
+"  o.c = ps_water(i);\n"
+"  o.m = W_RF;\n"
 "  return o;\n"
 "}\n"
 "#endif\n";

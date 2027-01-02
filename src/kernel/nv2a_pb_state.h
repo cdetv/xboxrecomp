@@ -657,6 +657,59 @@ typedef struct {
  *                     stay. Combiner draws only; a setup's first moments
  *                     (its shader still being made) are drawn as they are.
  *                     Off again at every present. Draws nothing.
+ *   NV_HOST_FX_NEARCUT the draws that follow leave out every pixel nearer to
+ *                     the camera than p1 (a float, the clip w: the distance
+ *                     ahead in world units), until the next one: p0 1 = on,
+ *                     0 = off. For thin scenery a camera passes through (a
+ *                     strand of wire fills the picture for a moment).
+ *                     Combiner draws only, not lit ones or water; a setup's
+ *                     first moments are drawn whole. Off again at every
+ *                     present. Draws nothing.
+ *   NV_HOST_FX_TEXLOOK the textures of the draws that follow in another look,
+ *                     until the next one: p0 a key, 0 = off. Where the title
+ *                     has an editor or layers (tex_replace.h) for a texture's
+ *                     hash xor the key, the picture is that one; the others
+ *                     are as they are. One texture, two looks at once (the
+ *                     same model for two things). Off again at every present.
+ *                     Draws nothing.
+ *   NV_HOST_FX_RING   a ring of light on the ground (ring_d3d11.c) now, over
+ *                     the eye's rectangle (NV_HOST_FX_EYE; none known:
+ *                     nothing), hidden behind what the depth buffer holds
+ *                     nearer: ask for it when the view's 3D picture is done.
+ *                     p0-p2 its middle in the world, p3 its radius, p4 the
+ *                     height of its wall of light (world units), p5 the
+ *                     strength (1 = our own), p6 the title's clock in
+ *                     seconds (the pulse and drift), p7 the colour
+ *                     (0xRRGGBB, a whole number), p8 one step of the heights
+ *                     (world units), p9-p30 the ground over p1 at 64 points
+ *                     of the circle (point k at angle 2 pi k / 64: x + r cos,
+ *                     z + r sin), three a parameter from bit 0, 10 bits
+ *                     each: the height is (value - 512) x p8. Floats: p0-p6,
+ *                     p8.
+ *   NV_HOST_FX_SUNSHAFTS beams of light from the title's sun or moon past
+ *                     what stands before the sky (sunshafts_d3d11.c) now,
+ *                     over the eye's rectangle (none known: nothing): ask
+ *                     for it when the view's 3D picture is done, before the
+ *                     HUD. The sky is where the depth buffer is at its far
+ *                     end. p0-p2 the world direction towards the sun (any
+ *                     length), p3-p5 the beams' colour times their strength
+ *                     (red green blue, 0..1), p6 a sky this bright (0..1)
+ *                     counts in full, darker ones less, p7 flags
+ *                     (NV_HOST_SHAFTS_VIEW: a cross where the sun stands).
+ *                     All floats but p7.
+ *   NV_HOST_FX_REFLECT reflections on clear water (ssr_d3d11.c). p0 = 1:
+ *                     ahead of a view's water (before its
+ *                     NV_HOST_FX_WATER_COPY): from here on the back end's
+ *                     clear water batches also mark which pixels are water
+ *                     and how it lies; p0 = 2: the reflections now, over the
+ *                     eye's rectangle (NV_HOST_FX_EYE; none known, or no
+ *                     water marked since: nothing), when the view's 3D
+ *                     picture is done. p1 the quality (1 low: half size, 24
+ *                     steps; 2 high: full size, 48), p2 (a float) the
+ *                     water's slopes times this, p3 flags
+ *                     (NV_HOST_REFLECT_MASK: the marks as grey instead, a
+ *                     debug view; _ALONE: the reflections alone). Without
+ *                     p0 = 1 in a view its water is drawn as ever.
  * Numbers 5..7 are taken on the frame-interpolation branch: a new effect
  * takes 16 or more. */
 #define NV_HOST_SUBCH    7u
@@ -695,10 +748,18 @@ typedef struct {
 #define NV_HOST_FX_EYE   18u
 #define NV_HOST_FX_CHAR_LOOK 19u
 #define NV_HOST_FX_CAUSTICS 20u
-#define NV_HOST_FX_CLOCK 23u            /* 21, 22: kept for Conker's plans */
+#define NV_HOST_FX_SUNSHAFTS 21u
+#define NV_HOST_SHAFTS_VIEW 1u          /* NV_HOST_FX_SUNSHAFTS p7 bits */
+#define NV_HOST_FX_REFLECT 22u
+#define NV_HOST_REFLECT_MASK  1u        /* NV_HOST_FX_REFLECT p3 bits */
+#define NV_HOST_REFLECT_ALONE 2u
+#define NV_HOST_FX_CLOCK 23u
 #define NV_HOST_FX_PROBE 24u
 #define NV_HOST_FX_WHO   25u
 #define NV_HOST_FX_TINT  26u
+#define NV_HOST_FX_RING  27u
+#define NV_HOST_FX_NEARCUT 28u
+#define NV_HOST_FX_TEXLOOK 29u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;
