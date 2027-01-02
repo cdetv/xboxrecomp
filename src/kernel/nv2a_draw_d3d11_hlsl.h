@@ -1101,6 +1101,16 @@ static const char s_hlsl_tint[] =
 "  return o;\n"
 "}\n";
 
+/* NV_HOST_FX_NEARCUT: the setup's own shader, nothing of it nearer than
+ * near_cut.w (the clip w, as SV_Position hands it over). Tint's buffer: the
+ * two are never on together. */
+static const char s_hlsl_near[] =
+"cbuffer Tint : register(b8) { float4 near_cut; float4 near_unused; };\n"
+"float4 ps_near(V i) : SV_Target {\n"
+"  if (i.p.w < near_cut.w) discard;\n"
+"  return ps(i);\n"
+"}\n";
+
 static const char s_hlsl_water[] =
 HOSTFX_VIEW_HLSL
 "Texture2D<float> wz : register(t5);\n"

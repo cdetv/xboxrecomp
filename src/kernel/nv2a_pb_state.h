@@ -657,6 +657,14 @@ typedef struct {
  *                     stay. Combiner draws only; a setup's first moments
  *                     (its shader still being made) are drawn as they are.
  *                     Off again at every present. Draws nothing.
+ *   NV_HOST_FX_NEARCUT the draws that follow leave out every pixel nearer to
+ *                     the camera than p1 (a float, the clip w: the distance
+ *                     ahead in world units), until the next one: p0 1 = on,
+ *                     0 = off. For thin scenery a camera passes through (a
+ *                     strand of wire fills the picture for a moment).
+ *                     Combiner draws only, not lit ones or water; a setup's
+ *                     first moments are drawn whole. Off again at every
+ *                     present. Draws nothing.
  *   NV_HOST_FX_RING   a ring of light on the ground (ring_d3d11.c) now, over
  *                     the eye's rectangle (NV_HOST_FX_EYE; none known:
  *                     nothing), hidden behind what the depth buffer holds
@@ -743,6 +751,7 @@ typedef struct {
 #define NV_HOST_FX_WHO   25u
 #define NV_HOST_FX_TINT  26u
 #define NV_HOST_FX_RING  27u
+#define NV_HOST_FX_NEARCUT 28u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;

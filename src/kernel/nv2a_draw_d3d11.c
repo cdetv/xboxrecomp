@@ -2405,15 +2405,18 @@ static char *ps_spec_source_water(const PsKey *k, uint32_t water)
 /* The source and entry of a table entry's shader. */
 #define PS_W_TINT 0x80000000u           /* a table entry's water word: no water, NV_HOST_FX_TINT's variant */
 
-static char *ps_spec_source_tint(const PsKey *k)
+#define PS_W_NEAR 0x40000000u           /* ... NV_HOST_FX_NEARCUT's */
+
+/* k's plain source and another piece after it. */
+static char *ps_spec_source_with(const PsKey *k, const char *more, size_t mn)
 {
     char *base = ps_spec_source(k), *src;
     const size_t bn = base ? strlen(base) : 0;
 
-    src = base ? (char *)malloc(bn + sizeof s_hlsl_tint) : NULL;
+    src = base ? (char *)malloc(bn + mn) : NULL;
     if (src) {
         memcpy(src, base, bn);
-        memcpy(src + bn, s_hlsl_tint, sizeof s_hlsl_tint);
+        memcpy(src + bn, more, mn);
     }
     free(base);
     return src;
@@ -2424,7 +2427,11 @@ static char *ps_entry_source(const PsKey *k, uint32_t lit, uint32_t water,
 {
     if (water == PS_W_TINT) {
         *entry = "ps_tint";
-        return ps_spec_source_tint(k);
+        return ps_spec_source_with(k, s_hlsl_tint, sizeof s_hlsl_tint);
+    }
+    if (water == PS_W_NEAR) {
+        *entry = "ps_near";
+        return ps_spec_source_with(k, s_hlsl_near, sizeof s_hlsl_near);
     }
     *entry = (water & WATER_W_REFL) ? "ps_water_r" : water ? "ps_water"
              : lit ? "ps_lit" : "ps";
@@ -2816,6 +2823,13 @@ static ID3D11PixelShader *ps_spec_tint(const GpuConsts *k)
 {
     static PsSpec *last;
     return ps_spec_for(k, 0, PS_W_TINT, &last);
+}
+
+/* NV_HOST_FX_NEARCUT's. */
+static ID3D11PixelShader *ps_spec_near(const GpuConsts *k)
+{
+    static PsSpec *last;
+    return ps_spec_for(k, 0, PS_W_NEAR, &last);
 }
 
 static ID3D11PixelShader *ps_spec_for(const GpuConsts *k, uint32_t lit,
@@ -6406,6 +6420,7 @@ static int s_layout_on, s_layout_abs, s_layout_box;
 /* NV_HOST_FX_TINT: on, the wanted colour and the title's (cbuffer Tint, b8,
  * made and written when a draw wants it). */
 static int s_tint_on, s_tint_new;
+static int s_near_on;                   /* NV_HOST_FX_NEARCUT: its distance in s_tint[3] */
 static float s_tint[8];
 static ID3D11Buffer *s_tint_cb;
 
@@ -10382,6 +10397,7 @@ static void d3d_draw(void)
         ID3D11PixelShader *sp = water_ps ? water_ps : mask_ps ? mask_ps
                               : lit_ps ? lit_ps
                               : s_tint_on && tint_bind() ? ps_spec_tint(&k)
+                              : s_near_on && tint_bind() ? ps_spec_near(&k)
                               : NULL;
         if (!sp)                        /* also a tinted setup still being made */
             sp = ps_spec(&k);
@@ -11844,7 +11860,7 @@ static void d3d_debug_drain(void)
 static void d3d_present(void)
 {
     s_layout_on = 0;
-    s_tint_on = 0;
+    s_tint_on = s_near_on = 0;
     d3d_debug_drain();
     heavy_report();
     gpu_mem_log();
@@ -13032,6 +13048,15 @@ static void d3d_host_effect(uint32_t id, const uint32_t *p)
                 s_tint[at] = v;
                 s_tint_new = 1;
             }
+        }
+        return;
+    }
+    if (id == NV_HOST_FX_NEARCUT) {
+        const float v = host_float(p[1]);
+        s_near_on = p[0] != 0;
+        if (s_near_on && s_tint[3] != v) {
+            s_tint[3] = v;
+            s_tint_new = 1;
         }
         return;
     }
