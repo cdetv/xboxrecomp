@@ -686,6 +686,13 @@ typedef struct {
  *                     z + r sin), three a parameter from bit 0, 10 bits
  *                     each: the height is (value - 512) x p8. Floats: p0-p6,
  *                     p8.
+ *   NV_HOST_FX_RING_SIDES the next NV_HOST_FX_RING has straight sides, no
+ *                     circle: p0 how many (3 to 16), p1.. its corners in
+ *                     order, whole world units from its middle, x in the low
+ *                     and z in the high 16 bits (signed). The ring's p3 is
+ *                     then its farthest corner's distance, and its heights
+ *                     stand 1/64 of the whole way round apart, from corner 0
+ *                     towards corner 1. For that one ring. Draws nothing.
  *   NV_HOST_FX_SUNSHAFTS beams of light from the title's sun or moon past
  *                     what stands before the sky (sunshafts_d3d11.c) now,
  *                     over the eye's rectangle (none known: nothing): ask
@@ -760,6 +767,7 @@ typedef struct {
 #define NV_HOST_FX_RING  27u
 #define NV_HOST_FX_NEARCUT 28u
 #define NV_HOST_FX_TEXLOOK 29u
+#define NV_HOST_FX_RING_SIDES 30u
 #define NV_HOST_RINGS_MAX 13u           /* rings in one WATER_RINGS */
 
 extern const Nv2aPbBackend nv2a_pb_backend_sw;
